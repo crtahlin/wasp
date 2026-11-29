@@ -69,5 +69,5 @@ func (r *Revealer) ReplayReveal(ctx context.Context, round uint64) (bool, error)
 func (r *Revealer) ReplaySendInPhase(ctx context.Context, name string, round, end uint64,
 	send func(ctx context.Context, hook transaction.BeforeBroadcastFunc) (common.Hash, error),
 ) (common.Hash, error) {
-	return r.sendInPhase(ctx, name, round, end, send, nil)
+	return r.sendInPhase(ctx, name, round, end, send, nil, nil)
 }
