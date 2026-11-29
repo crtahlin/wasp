@@ -241,6 +241,15 @@ type revealerMetrics struct {
 	// RevealOwedBehindBlockedNonce is 1 while a reveal is owed and a
 	// blocked transaction of the node has a lower nonce (wasp #819).
 	RevealOwedBehindBlockedNonce prometheus.Gauge
+	// RevealNotOwed counts rounds whose commit was not mined in the
+	// commit phase, so no reveal was sent (wasp #845).
+	RevealNotOwed prometheus.Counter
+	// LateLotteryCancellations counts lottery transactions cancelled
+	// because their phase was over, by phase (wasp #845).
+	LateLotteryCancellations *prometheus.CounterVec
+	// RevealLastChanceSends counts reveals sent with the fallback gas
+	// limit although their gas estimate kept reverting (wasp #851).
+	RevealLastChanceSends prometheus.Counter
 }
 
 func newRevealerMetrics() revealerMetrics {
@@ -250,6 +259,24 @@ func newRevealerMetrics() revealerMetrics {
 			Subsystem: "storageincentives",
 			Name:      "reveal_owed_behind_blocked_nonce",
 			Help:      "1 while a reveal is owed and a blocked pending transaction with a lower nonce holds it back; a missed reveal freezes the stake (wasp #819).",
+		}),
+		RevealNotOwed: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: m.Namespace,
+			Subsystem: "storageincentives",
+			Name:      "reveal_not_owed",
+			Help:      "Rounds with a commit key whose commit was not mined in the commit phase, so no reveal was sent (wasp #845).",
+		}),
+		LateLotteryCancellations: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: m.Namespace,
+			Subsystem: "storageincentives",
+			Name:      "late_lottery_cancellations",
+			Help:      "Lottery transactions still pending after their phase, cancelled with a zero-value transfer to the node's own address, by phase (wasp #845).",
+		}, []string{"phase"}),
+		RevealLastChanceSends: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: m.Namespace,
+			Subsystem: "storageincentives",
+			Name:      "reveal_last_chance_sends",
+			Help:      "Reveals sent once with the fallback gas limit close to the claim phase because their gas estimate kept reverting (wasp #851).",
 		}),
 	}
 }

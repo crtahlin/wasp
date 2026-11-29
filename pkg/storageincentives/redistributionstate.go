@@ -71,8 +71,18 @@ type RoundData struct {
 	SampleData  *SampleData
 	HasRevealed bool
 	// CommitTx is the commit's signed transaction hash, stored before the
-	// transaction is sent; zero while not known.
+	// transaction is sent; zero while not known. It is the newest of
+	// CommitTxs.
 	CommitTx common.Hash
+	// CommitTxs lists every commit transaction hash sent in the round, the
+	// first send and each replacement, oldest first, each stored before its
+	// broadcast (#845). Empty in data stored by an older build, which reads
+	// CommitTx only.
+	CommitTxs []common.Hash
+	// CommitConfirmed is set when the contract answered the commit's gas
+	// estimate with AlreadyCommitted(): the node's overlay has a commit in
+	// the round, so a reveal is owed (#845).
+	CommitConfirmed bool
 	// RevealTxs lists every reveal transaction hash sent in the round, each
 	// stored before its send.
 	RevealTxs []common.Hash
@@ -313,22 +323,45 @@ func (r *RedistributionState) SetCommitKey(round uint64, commitKey []byte) error
 	return r.updateRoundSync(round, func(rd *RoundData) {
 		rd.CommitKey = commitKey
 		rd.CommitTx = common.Hash{}
+		rd.CommitTxs = nil
+		rd.CommitConfirmed = false
 	})
 }
 
-// SetCommitTx stores the commit's signed hash with a synced write.
+// SetCommitTx lists the commit's signed hash with a synced write, before
+// its broadcast: CommitTx becomes it, and it is appended to CommitTxs.
 func (r *RedistributionState) SetCommitTx(round uint64, txHash common.Hash) error {
 	return r.updateRoundSync(round, func(rd *RoundData) {
 		rd.CommitTx = txHash
+		rd.CommitTxs = append(append([]common.Hash(nil), rd.CommitTxs...), txHash)
 	})
 }
 
-// RemoveCommitKey removes the round's commit key and commit hash: the commit
-// was not broadcast, or it reverted.
+// SetCommitConfirmed records with a synced write that the contract
+// answered the round's commit with AlreadyCommitted().
+func (r *RedistributionState) SetCommitConfirmed(round uint64) error {
+	return r.updateRoundSync(round, func(rd *RoundData) {
+		rd.CommitConfirmed = true
+	})
+}
+
+// CommitConfirmed reports whether the contract confirmed the round's
+// commit (SetCommitConfirmed).
+func (r *RedistributionState) CommitConfirmed(round uint64) bool {
+	r.mtx.Lock()
+	defer r.mtx.Unlock()
+	return r.status.RoundData[round].CommitConfirmed
+}
+
+// RemoveCommitKey removes the round's commit key and commit hashes: the
+// commit was not broadcast, or it reverted, or it was not mined in its
+// phase.
 func (r *RedistributionState) RemoveCommitKey(round uint64) error {
 	return r.updateRoundSync(round, func(rd *RoundData) {
 		rd.CommitKey = nil
 		rd.CommitTx = common.Hash{}
+		rd.CommitTxs = nil
+		rd.CommitConfirmed = false
 	})
 }
 
@@ -345,6 +378,22 @@ func (r *RedistributionState) CommitTx(round uint64) common.Hash {
 	r.mtx.Lock()
 	defer r.mtx.Unlock()
 	return r.status.RoundData[round].CommitTx
+}
+
+// CommitTxs returns the round's listed commit hashes, oldest first; for
+// data stored by an older build, which kept only the newest, CommitTx
+// alone.
+func (r *RedistributionState) CommitTxs(round uint64) []common.Hash {
+	r.mtx.Lock()
+	defer r.mtx.Unlock()
+	rd := r.status.RoundData[round]
+	if len(rd.CommitTxs) == 0 {
+		if rd.CommitTx == (common.Hash{}) {
+			return nil
+		}
+		return []common.Hash{rd.CommitTx}
+	}
+	return append([]common.Hash(nil), rd.CommitTxs...)
 }
 
 // RevealTxs returns the listed reveal hashes, oldest first, and the block

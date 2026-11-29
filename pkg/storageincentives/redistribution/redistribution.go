@@ -153,7 +153,7 @@ func (c *contract) Claim(ctx context.Context, proofs ChunkInclusionProofs, befor
 		Value:                big.NewInt(0),
 		Description:          "claim win transaction",
 	}
-	lotteryPricing(request)
+	lotteryPricing(ctx, request)
 	txHash, err := c.sendAndWait(ctx, request, BoostTipPercent, waitOnAmbiguous, beforeBroadcast)
 	if err != nil {
 		return txHash, fmt.Errorf("claim: %w", err)
@@ -177,7 +177,7 @@ func (c *contract) Commit(ctx context.Context, obfusHash []byte, round uint64, b
 		Value:                big.NewInt(0),
 		Description:          "commit transaction",
 	}
-	lotteryPricing(request)
+	lotteryPricing(ctx, request)
 	txHash, err := c.sendAndWait(ctx, request, BoostTipPercent, waitOnAmbiguous, beforeBroadcast)
 	if err != nil {
 		return txHash, fmt.Errorf("commit: obfusHash %v: %w", common.BytesToHash(obfusHash), err)
@@ -201,7 +201,7 @@ func (c *contract) Reveal(ctx context.Context, storageDepth uint8, reserveCommit
 		Value:                big.NewInt(0),
 		Description:          "reveal transaction",
 	}
-	lotteryPricing(request)
+	lotteryPricing(ctx, request)
 	txHash, err := c.sendAndWait(ctx, request, BoostTipPercent, failOnAmbiguous, beforeBroadcast)
 	if err != nil {
 		return txHash, fmt.Errorf("reveal: storageDepth %d reserveCommitmentHash %v RandomNonce %v: %w", storageDepth, common.BytesToHash(reserveCommitmentHash), common.BytesToHash(RandomNonce), err)
@@ -214,11 +214,14 @@ func (c *contract) Reveal(ctx context.Context, storageDepth uint8, reserveCommit
 // the tip from what recent blocks included (#796, #846), a fee cap of
 // RevealBaseFeeMultiple times the base fee (#793), and replacements left to
 // the sender, which replaces each of them within its phase; the transaction
-// watchdog sends them again but never replaces them.
-func lotteryPricing(request *transaction.TxRequest) {
+// watchdog sends them again but never replaces them. A transaction whose
+// gas estimate reverts is not sent (#851), unless ctx carries
+// WithEstimateRevertFallback.
+func lotteryPricing(ctx context.Context, request *transaction.TxRequest) {
 	request.TipFromHistory = true
 	request.MinBaseFeeMultiple = RevealBaseFeeMultiple
 	request.SelfReplacing = true
+	request.NoSendOnEstimateRevert = !EstimateRevertFallback(ctx)
 }
 
 // ReserveSalt provides the current round anchor by transacting on the blockchain.
