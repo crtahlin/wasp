@@ -30,6 +30,7 @@ type transactionServiceMock struct {
 	blockedBefore        func(nonce uint64) []transaction.BlockedTransaction
 	isLottery            func(txHash common.Hash) bool
 	cancelForReveal      func(ctx context.Context, txHash common.Hash, round uint64) (common.Hash, error)
+	cancelLateLottery    func(ctx context.Context, txHash common.Hash, round uint64, phase string) (common.Hash, error)
 	storedTransaction    func(txHash common.Hash) (*transaction.StoredTransaction, error)
 	cancelTransaction    func(ctx context.Context, originalTxHash common.Hash) (common.Hash, error)
 	transactionFee       func(ctx context.Context, txHash common.Hash) (*big.Int, error)
@@ -175,6 +176,13 @@ func (m *transactionServiceMock) CancelForReveal(ctx context.Context, txHash com
 	return common.Hash{}, errors.New("not implemented")
 }
 
+func (m *transactionServiceMock) CancelLateLottery(ctx context.Context, txHash common.Hash, round uint64, phase string) (common.Hash, error) {
+	if m.cancelLateLottery != nil {
+		return m.cancelLateLottery(ctx, txHash, round, phase)
+	}
+	return common.Hash{}, errors.New("not implemented")
+}
+
 func (m *transactionServiceMock) StoredTransaction(txHash common.Hash) (*transaction.StoredTransaction, error) {
 	if m.storedTransaction != nil {
 		return m.storedTransaction(txHash)
@@ -277,6 +285,12 @@ func WithIsLotteryTransactionFunc(f func(txHash common.Hash) bool) Option {
 func WithCancelForRevealFunc(f func(ctx context.Context, txHash common.Hash, round uint64) (common.Hash, error)) Option {
 	return optionFunc(func(s *transactionServiceMock) {
 		s.cancelForReveal = f
+	})
+}
+
+func WithCancelLateLotteryFunc(f func(ctx context.Context, txHash common.Hash, round uint64, phase string) (common.Hash, error)) Option {
+	return optionFunc(func(s *transactionServiceMock) {
+		s.cancelLateLottery = f
 	})
 }
 

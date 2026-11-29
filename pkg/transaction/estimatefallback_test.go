@@ -31,19 +31,31 @@ import (
 func TestEstimateErrorGasLimit(t *testing.T) {
 	t.Parallel()
 
+	transport := errors.New("estimate failure")
 	for _, tc := range []struct {
 		name     string
 		fallback uint64 // gas-limit-fallback; 0 is the default, 900,000
 		minimum  uint64
 		flag     bool
 		want     uint64
+		answer   error // the estimate's error; nil is a transport error
+		noSend   bool  // NoSendOnEstimateRevert, as lottery requests set it
 	}{
-		{"chequebook, default fallback", 0, 175_000, true, transaction.FallbackGasLimit},
-		{"chequebook, fallback set", 1_500_000, 175_000, true, 1_500_000},
-		{"chequebook, fallback below the minimum", 100_000, 175_000, true, 175_000},
-		{"lottery call, default fallback", 0, 800_000, false, 800_000},
-		{"lottery call, fallback set", 1_500_000, 800_000, false, 800_000},
-		{"no minimum", 1_200_000, 0, false, 1_200_000},
+		{"chequebook, default fallback", 0, 175_000, true, transaction.FallbackGasLimit, nil, false},
+		{"chequebook, fallback set", 1_500_000, 175_000, true, 1_500_000, nil, false},
+		{"chequebook, fallback below the minimum", 100_000, 175_000, true, 175_000, nil, false},
+		{"lottery call, default fallback", 0, 800_000, false, 800_000, nil, false},
+		{"lottery call, fallback set", 1_500_000, 800_000, false, 800_000, nil, false},
+		{"no minimum", 1_200_000, 0, false, 1_200_000, nil, false},
+		// reveal-owed spec test 14: a revert answer for a request without
+		// NoSendOnEstimateRevert keeps today's fallback; a transport error
+		// for a lottery request is sent with its minimum
+		{"chequebook, revert with data", 0, 175_000, true, transaction.FallbackGasLimit, errRevertWithData, false},
+		{"chequebook, revert by message", 0, 175_000, true, transaction.FallbackGasLimit, errRevertByMessage, false},
+		{"plain contract call, revert with data", 0, 0, false, transaction.FallbackGasLimit, errRevertWithData, false},
+		{"plain contract call, revert by message", 0, 0, false, transaction.FallbackGasLimit, errRevertByMessage, false},
+		{"lottery request, transport error", 0, 800_000, false, 800_000, nil, true},
+		{"lottery request, other JSON-RPC error", 0, 800_000, false, 800_000, estimateAnswerError{code: -32000, msg: "header not found"}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -63,7 +75,10 @@ func TestEstimateErrorGasLimit(t *testing.T) {
 				backendmock.New(
 					backendmock.WithSendTransactionFunc(func(context.Context, *types.Transaction) error { return nil }),
 					backendmock.WithEstimateGasFunc(func(context.Context, ethereum.CallMsg) (uint64, error) {
-						return 0, errors.New("estimate failure")
+						if tc.answer != nil {
+							return 0, tc.answer
+						}
+						return 0, transport
 					}),
 					backendmock.WithPendingNonceAtFunc(func(context.Context, common.Address) (uint64, error) { return 1, nil }),
 					backendmock.WithSuggestedFeeAndTipFunc(func(context.Context, *big.Int, int) (*big.Int, *big.Int, error) {
@@ -89,6 +104,7 @@ func TestEstimateErrorGasLimit(t *testing.T) {
 				Value:                   big.NewInt(0),
 				MinEstimatedGasLimit:    tc.minimum,
 				FallbackOnEstimateError: tc.flag,
+				NoSendOnEstimateRevert:  tc.noSend,
 			}, 0)
 			if err != nil {
 				t.Fatal(err)
