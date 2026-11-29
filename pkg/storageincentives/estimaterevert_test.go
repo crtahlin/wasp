@@ -148,6 +148,7 @@ func TestCommitRoundLongRevert(t *testing.T) {
 				if n := lines(logs, levelError, "commit not sent: the contract answers "+name+"() for the whole round"); n != 1 {
 					t.Fatalf("round-long line logged %d times\n%s", n, logs)
 				}
+				noOutcomeLine(t, logs) // #847 test 11
 				if _, ok := h.state.CommitKey(1); ok {
 					t.Fatal("commit key kept")
 				}
@@ -173,7 +174,7 @@ func TestCommitAlreadyCommittedKeepsKey(t *testing.T) {
 
 	synctest.Test(t, func(t *testing.T) {
 		already := contractRevert(t, "AlreadyCommitted")
-		h, _ := estimating(t, ptCommitStart, func(method string, _ int) error {
+		h, logs := estimating(t, ptCommitStart, func(method string, _ int) error {
 			if method == commit.String() {
 				return already
 			}
@@ -193,6 +194,7 @@ func TestCommitAlreadyCommittedKeepsKey(t *testing.T) {
 		if !h.state.CommitConfirmed(1) {
 			t.Fatal("CommitConfirmed not stored")
 		}
+		noOutcomeLine(t, logs) // #847 test 11
 		if got := gaugeValue(t, h.agent.metrics.ErrCommit); got != 0 {
 			t.Fatalf("commit_phase_errors %v, want 0", got)
 		}
@@ -267,6 +269,7 @@ func TestClaimAlreadyClaimed(t *testing.T) {
 		if n := lines(logs, levelInfo, "round already claimed; the reward goes to the winner whoever sent the claim"); n != 1 {
 			t.Fatalf("claimed line logged %d times\n%s", n, logs)
 		}
+		noOutcomeLine(t, logs) // #847 test 11
 		if n := lines(logs, "claimed win"); n != 0 {
 			t.Fatal("claimed win logged")
 		}

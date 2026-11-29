@@ -244,6 +244,17 @@ func (c *contract) ReserveSalt(ctx context.Context) ([]byte, error) {
 	return salt[:], nil
 }
 
+// SendError marks, in the error of a commit or claim whose send returned
+// an error after the transaction was stored, the send's own error, so
+// that the caller can tell it from the receipt wait's (#847). Its text is
+// the text of Err.
+type SendError struct {
+	Err error
+}
+
+func (e *SendError) Error() string { return e.Err.Error() }
+func (e *SendError) Unwrap() error { return e.Err }
+
 // ambiguousSend says what sendAndWait does when the send itself returned an
 // error after the transaction was stored, so that it may still reach the
 // network (#772).
@@ -280,7 +291,7 @@ func (c *contract) sendAndWait(ctx context.Context, request *transaction.TxReque
 		sendErr := err
 		receipt, err := c.txService.WaitForReceipt(ctx, txHash)
 		if err != nil {
-			return txHash, errors.Join(sendErr, err)
+			return txHash, errors.Join(&SendError{Err: sendErr}, err)
 		}
 		if receipt.Status == 0 {
 			return txHash, transaction.ErrTransactionReverted

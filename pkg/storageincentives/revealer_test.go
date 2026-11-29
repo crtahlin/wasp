@@ -14,6 +14,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethersphere/bee/v2/pkg/log"
@@ -68,16 +69,24 @@ func (c *fakeChain) BlockNumber(context.Context) (uint64, error) {
 	return c.block(), nil
 }
 
-func (c *fakeChain) HeaderByNumber(context.Context, *big.Int) (*types.Header, error) {
+func (c *fakeChain) HeaderByNumber(_ context.Context, at *big.Int) (*types.Header, error) {
 	number := c.block()
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	lag := min(c.headLag, number)
+	if at != nil {
+		// a given block: its own base fee, no head lag
+		if at.Uint64() > number {
+			return nil, ethereum.NotFound
+		}
+		number, lag = at.Uint64(), 0
+	}
 	baseFee := c.baseFee
 	if c.baseFeeAt != nil {
 		baseFee = c.baseFeeAt(number)
 	}
 	return &types.Header{
-		Number:  new(big.Int).SetUint64(number - min(c.headLag, number)),
+		Number:  new(big.Int).SetUint64(number - lag),
 		Time:    uint64(time.Now().Add(-c.lag).Unix()),
 		BaseFee: baseFee,
 	}, nil

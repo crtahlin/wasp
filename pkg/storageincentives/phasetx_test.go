@@ -7,6 +7,7 @@ package storageincentives
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math/big"
 	"sync"
 	"testing"
@@ -85,6 +86,28 @@ type lotteryChain struct {
 	reverted     map[common.Hash]bool
 	// receiptCalls counts receipt lookups per hash.
 	receiptCalls map[common.Hash]int
+	// sendErr, if set, answers the n-th eth_sendRawTransaction (from 1).
+	sendErr   func(n int) error
+	sendCalls int
+	// feeErr, if set, fails the fee suggestion, before any signing;
+	// feeCalls counts the suggestions.
+	feeErr   error
+	feeCalls int
+	// receiptErr, if set, fails a receipt lookup when it answers an
+	// error.
+	receiptErr func() error
+}
+
+// endpointErr is an error as a failover endpoint returns it, naming the
+// endpoint (#847).
+func endpointErr(cause string) error {
+	return fmt.Errorf("Post %q: %s", "http://endpoint.test", cause)
+}
+
+func (c *lotteryChain) mine(h common.Hash) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.mined[h] = true
 }
 
 func (c *lotteryChain) setHistoryTip(v *big.Int) {
@@ -140,6 +163,13 @@ func (c *lotteryChain) backend() transaction.Backend {
 			return 0, nil
 		}),
 		backendmock.WithSuggestedFeeAndTipFunc(func(ctx context.Context, _ *big.Int, _ int) (*big.Int, *big.Int, error) {
+			c.mu.Lock()
+			c.feeCalls++
+			feeErr := c.feeErr
+			c.mu.Unlock()
+			if feeErr != nil {
+				return nil, nil, feeErr
+			}
 			header, _ := c.chain.HeaderByNumber(ctx, nil)
 			fee := new(big.Int).Mul(header.BaseFee, big.NewInt(2))
 			return fee.Add(fee, big.NewInt(1)), big.NewInt(1), nil
@@ -157,7 +187,15 @@ func (c *lotteryChain) backend() transaction.Backend {
 			}
 			return h, nil
 		}),
-		backendmock.WithSendTransactionFunc(func(context.Context, *types.Transaction) error { return nil }),
+		backendmock.WithSendTransactionFunc(func(context.Context, *types.Transaction) error {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			c.sendCalls++
+			if c.sendErr != nil {
+				return c.sendErr(c.sendCalls)
+			}
+			return nil
+		}),
 		backendmock.WithBalanceAt(func(context.Context, common.Address, *big.Int) (*big.Int, error) {
 			return big.NewInt(1_000_000_000), nil
 		}),
@@ -165,6 +203,11 @@ func (c *lotteryChain) backend() transaction.Backend {
 			c.mu.Lock()
 			defer c.mu.Unlock()
 			c.receiptCalls[h]++
+			if c.receiptErr != nil {
+				if err := c.receiptErr(); err != nil {
+					return nil, err
+				}
+			}
 			if c.mined[h] {
 				status := types.ReceiptStatusSuccessful
 				if c.reverted[h] {
@@ -192,7 +235,12 @@ func (c *lotteryChain) backend() transaction.Backend {
 			}
 			return nil, false, ethereum.NotFound
 		}),
-		backendmock.WithCallContractFunc(func(context.Context, ethereum.CallMsg, *big.Int) ([]byte, error) {
+		backendmock.WithCallContractFunc(func(ctx context.Context, _ ethereum.CallMsg, _ *big.Int) ([]byte, error) {
+			if err := ctx.Err(); err != nil {
+				// as a failover endpoint answers a call with an ended
+				// context (#847)
+				return nil, endpointErr(err.Error())
+			}
 			return nil, errors.New("no contract")
 		}),
 	)
@@ -648,13 +696,16 @@ func TestCommitLoopEnds(t *testing.T) {
 		},
 		{
 			name: "nothing sent in the phase", pre: true,
-			want: transaction.ErrNotBroadcast, keepKey: false,
+			// logged at the phase's end, so the round is skipped (#847)
+			want: errSkipCommit, keepKey: false,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
 				f := ptFixture(t, ptCommitStart)
+				logs := &lockedBuffer{}
+				f.revealer.logger = log.NewLogger(t.Name(), log.WithSink(logs), log.WithVerbosity(log.VerbosityAll)).Build()
 				var mu sync.Mutex
 				var first common.Hash
 				pendingCommit(f, &first, &mu)
@@ -687,6 +738,13 @@ func TestCommitLoopEnds(t *testing.T) {
 				if commits, _ := f.contract.counts(); tc.pre && commits != 0 {
 					t.Fatalf("%d commits sent", commits)
 				}
+				// #847 test 12: a definite outcome logs no outcome line;
+				// nothing sent logs the one "not sent" line
+				if tc.pre {
+					lineWith(t, logs, commitNotSentMsg)
+				} else {
+					noOutcomeLine(t, logs)
+				}
 			})
 		})
 	}
@@ -699,6 +757,8 @@ func TestCommitMinedInLastBlock(t *testing.T) {
 
 	synctest.Test(t, func(t *testing.T) {
 		f := ptFixture(t, ptCommitStart)
+		logs := &lockedBuffer{}
+		f.revealer.logger = log.NewLogger(t.Name(), log.WithSink(logs), log.WithVerbosity(log.VerbosityAll)).Build()
 		var mu sync.Mutex
 		var first common.Hash
 		pendingCommit(f, &first, &mu)
@@ -715,6 +775,7 @@ func TestCommitMinedInLastBlock(t *testing.T) {
 		if err := f.agent.commit(roundCtx(t), sample, 1); err != nil {
 			t.Fatalf("commit: %v", err)
 		}
+		noOutcomeLine(t, logs) // #847 test 12
 	})
 }
 
