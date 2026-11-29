@@ -645,11 +645,14 @@ func (r *Revealer) cancelLateCommit(ctx context.Context, round uint64, commitTx 
 		r.logger.Error(err, "cancelling the late commit failed; it reverts if it is mined", "round", round, "tx", commitTx)
 		return
 	}
-	r.metrics.LateLotteryCancellations.WithLabelValues(commit.String()).Inc()
 	if err != nil {
-		r.logger.Warning("cancelled the late commit; sending the cancellation returned an error", "round", round, "tx", commitTx, "cancellation", cancellation, "error", err)
+		// stored, but the send was refused or failed, for example nonce
+		// too low because the commit was mined late: not counted as a
+		// cancellation; the watchdog still sends the stored bytes again
+		r.logger.Warning("the late commit's cancellation was not accepted", "round", round, "tx", commitTx, "cancellation", cancellation, "error", err)
 		return
 	}
+	r.metrics.LateLotteryCancellations.WithLabelValues(commit.String()).Inc()
 	r.logger.Info("cancelled the late commit", "round", round, "tx", commitTx, "cancellation", cancellation)
 }
 

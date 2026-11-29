@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -45,8 +46,9 @@ type owedFixture struct {
 	*revealFixture
 	logs *lockedBuffer
 
-	mu      sync.Mutex
-	cancels []lateCancel
+	mu        sync.Mutex
+	cancels   []lateCancel
+	cancelErr error // returned with the cancellation's hash, as a refused send is
 }
 
 // newOwedFixture builds the fixture with the chain at head, the round's
@@ -60,7 +62,7 @@ func newOwedFixture(t *testing.T, head uint64, nonce func() (uint64, error), sta
 		o.mu.Lock()
 		defer o.mu.Unlock()
 		o.cancels = append(o.cancels, lateCancel{h, round, phase})
-		return common.Hash{0xcc, byte(len(o.cancels))}, nil
+		return common.Hash{0xcc, byte(len(o.cancels))}, o.cancelErr
 	})}
 	o.revealFixture = newRevealFixture(t, mock.NewStateStore(), newFakeChain(head), txs)
 	logger := log.NewLogger(t.Name(), log.WithSink(o.logs), log.WithVerbosity(log.VerbosityAll)).Build()
@@ -475,4 +477,33 @@ func TestRevealDecisionOnOlderRoundData(t *testing.T) {
 			})
 		})
 	}
+}
+
+// A late commit's cancellation that is stored but whose send is refused,
+// for example nonce too low because the commit was mined late, is not
+// counted and not logged as cancelled; one line says it was not accepted,
+// with the error (#845).
+func TestLateCancellationNotAccepted(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		o, commits := newOwedFixture(t, owedRevealStart+commitSettleBlocks, atNonceUnused, transaction.TxPending)
+		o.cancelErr = errors.New("nonce too low")
+
+		if done := o.step(t, 2); !done || o.hasKey() {
+			t.Fatalf("done %v, key kept %v; want the commit not owed", done, o.hasKey())
+		}
+		if got := o.lateCancels(); len(got) != 1 || got[0].tx != commits[0] {
+			t.Fatalf("cancellations %v, want one of %s", got, commits[0])
+		}
+		if got := gaugeValue(t, o.revealer.metrics.LateLotteryCancellations.WithLabelValues(commit.String())); got != 0 {
+			t.Fatalf("late_lottery_cancellations{commit} %v, want 0 for a refused send", got)
+		}
+		if n := o.logs.count("the late commit's cancellation was not accepted"); n != 1 || !strings.Contains(o.logs.String(), "nonce too low") {
+			t.Fatalf("not-accepted line logged %d times, or without the error\n%s", n, o.logs)
+		}
+		if n := o.logs.count("cancelled the late commit"); n != 0 {
+			t.Fatalf("logged as cancelled %d times", n)
+		}
+	})
 }

@@ -241,8 +241,9 @@ type revealerMetrics struct {
 	// RevealOwedBehindBlockedNonce is 1 while a reveal is owed and a
 	// blocked transaction of the node has a lower nonce (wasp #819).
 	RevealOwedBehindBlockedNonce prometheus.Gauge
-	// RevealNotOwed counts rounds whose commit was not mined in the
-	// commit phase, so no reveal was sent (wasp #845).
+	// RevealNotOwed counts rounds whose commit cannot be on chain, so no
+	// reveal was sent: a commit not mined in the commit phase, or one
+	// whose newest receipt reverted (wasp #845).
 	RevealNotOwed prometheus.Counter
 	// LateLotteryCancellations counts lottery transactions cancelled
 	// because their phase was over, by phase (wasp #845).
@@ -264,7 +265,7 @@ func newRevealerMetrics() revealerMetrics {
 			Namespace: m.Namespace,
 			Subsystem: "storageincentives",
 			Name:      "reveal_not_owed",
-			Help:      "Rounds with a commit key whose commit was not mined in the commit phase, so no reveal was sent (wasp #845).",
+			Help:      "Rounds with a commit key whose commit cannot be on chain, so no reveal was sent: not mined in the commit phase, or its newest receipt reverted (wasp #845).",
 		}),
 		LateLotteryCancellations: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Namespace: m.Namespace,
