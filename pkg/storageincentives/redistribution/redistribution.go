@@ -85,7 +85,7 @@ func (c *contract) IsPlaying(ctx context.Context, depth uint8) (bool, error) {
 
 	result, err := c.callTx(ctx, callData)
 	if err != nil {
-		return false, fmt.Errorf("IsPlaying: owner %v depth %d: %w", c.owner, depth, err)
+		return false, fmt.Errorf("IsPlaying: owner %v depth %d: %s%w", c.owner, depth, c.revertName(err), err)
 	}
 
 	results, err := c.incentivesContractABI.Unpack("isParticipatingInUpcomingRound", result)
@@ -105,7 +105,7 @@ func (c *contract) IsWinner(ctx context.Context) (isWinner bool, err error) {
 
 	result, err := c.callTx(ctx, callData)
 	if err != nil {
-		return false, fmt.Errorf("IsWinner: overlay %v : %w", common.BytesToHash(c.overlay.Bytes()), err)
+		return false, fmt.Errorf("IsWinner: overlay %v : %s%w", common.BytesToHash(c.overlay.Bytes()), c.revertName(err), err)
 	}
 
 	results, err := c.incentivesContractABI.Unpack("isWinner", result)
@@ -153,7 +153,7 @@ func (c *contract) Claim(ctx context.Context, proofs ChunkInclusionProofs, befor
 		Value:                big.NewInt(0),
 		Description:          "claim win transaction",
 	}
-	lotteryPricing(request)
+	lotteryPricing(ctx, request)
 	txHash, err := c.sendAndWait(ctx, request, BoostTipPercent, waitOnAmbiguous, beforeBroadcast)
 	if err != nil {
 		return txHash, fmt.Errorf("claim: %w", err)
@@ -177,7 +177,7 @@ func (c *contract) Commit(ctx context.Context, obfusHash []byte, round uint64, b
 		Value:                big.NewInt(0),
 		Description:          "commit transaction",
 	}
-	lotteryPricing(request)
+	lotteryPricing(ctx, request)
 	txHash, err := c.sendAndWait(ctx, request, BoostTipPercent, waitOnAmbiguous, beforeBroadcast)
 	if err != nil {
 		return txHash, fmt.Errorf("commit: obfusHash %v: %w", common.BytesToHash(obfusHash), err)
@@ -201,7 +201,7 @@ func (c *contract) Reveal(ctx context.Context, storageDepth uint8, reserveCommit
 		Value:                big.NewInt(0),
 		Description:          "reveal transaction",
 	}
-	lotteryPricing(request)
+	lotteryPricing(ctx, request)
 	txHash, err := c.sendAndWait(ctx, request, BoostTipPercent, failOnAmbiguous, beforeBroadcast)
 	if err != nil {
 		return txHash, fmt.Errorf("reveal: storageDepth %d reserveCommitmentHash %v RandomNonce %v: %w", storageDepth, common.BytesToHash(reserveCommitmentHash), common.BytesToHash(RandomNonce), err)
@@ -214,11 +214,14 @@ func (c *contract) Reveal(ctx context.Context, storageDepth uint8, reserveCommit
 // the tip from what recent blocks included (#796, #846), a fee cap of
 // RevealBaseFeeMultiple times the base fee (#793), and replacements left to
 // the sender, which replaces each of them within its phase; the transaction
-// watchdog sends them again but never replaces them.
-func lotteryPricing(request *transaction.TxRequest) {
+// watchdog sends them again but never replaces them. A transaction whose
+// gas estimate reverts is not sent (#851), unless ctx carries
+// WithEstimateRevertFallback.
+func lotteryPricing(ctx context.Context, request *transaction.TxRequest) {
 	request.TipFromHistory = true
 	request.MinBaseFeeMultiple = RevealBaseFeeMultiple
 	request.SelfReplacing = true
+	request.NoSendOnEstimateRevert = !EstimateRevertFallback(ctx)
 }
 
 // ReserveSalt provides the current round anchor by transacting on the blockchain.
@@ -293,6 +296,24 @@ func (c *contract) sendAndWait(ctx context.Context, request *transaction.TxReque
 		return txHash, transaction.ErrTransactionReverted
 	}
 	return txHash, nil
+}
+
+// revertName returns "Name() 0x<selector>: " when err carries revert data
+// whose selector is one of the Redistribution contract's errors, so that a
+// log line names the error instead of showing only the selector (#855). It
+// returns "" for any other error.
+func (c *contract) revertName(err error) string {
+	data, ok := revertData(err)
+	if !ok || len(data) < 4 {
+		return ""
+	}
+	var id [4]byte
+	copy(id[:], data[:4])
+	abiErr, lookupErr := c.incentivesContractABI.ErrorByID(id)
+	if lookupErr != nil {
+		return ""
+	}
+	return fmt.Sprintf("%s 0x%x: ", abiErr.Sig, id)
 }
 
 // callTx simulates a transaction based on tx request.
