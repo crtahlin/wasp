@@ -102,6 +102,11 @@ type lotteryChain struct {
 	release     chan struct{}
 	// lost makes every transaction unknown to the endpoint.
 	lost bool
+	// persistentOnly, if set and answering true, fails a receipt lookup
+	// with an endpoint error unless its context carries persistent
+	// calls: a failover call that is persistent would have asked the
+	// next endpoint, which answers.
+	persistentOnly func() bool
 }
 
 // endpointErr is an error as a failover endpoint returns it, naming the
@@ -227,6 +232,11 @@ func (c *lotteryChain) backend() transaction.Backend {
 			}
 			c.mu.Lock()
 			defer c.mu.Unlock()
+			if c.persistentOnly != nil && c.persistentOnly() {
+				if _, ok := transaction.PersistentCalls(ctx); !ok {
+					return nil, endpointErr("context deadline exceeded")
+				}
+			}
 			c.receiptCalls[h]++
 			if c.receiptErr != nil {
 				if err := c.receiptErr(); err != nil {

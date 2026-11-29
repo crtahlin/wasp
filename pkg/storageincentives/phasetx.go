@@ -476,16 +476,27 @@ func (r *Revealer) sendInPhase(ctx context.Context, name string, round, end uint
 		return tx.result(ctx, false)
 	}
 
-	// The phase context may be cancelled already: the outcome is read
-	// with a detached one, not persistent, bounded by outcomeReadTimeout.
+	// The phase context may be cancelled already: the outcome is then
+	// read with a detached one, not persistent, bounded by
+	// outcomeReadTimeout. The line's own reads always use it, so a hung
+	// endpoint delays the line by at most that.
 	octx, cancel := context.WithTimeout(transaction.WithPersistentCalls(context.WithoutCancel(ctx), 0), outcomeReadTimeout)
 	defer cancel()
 
 	var newest newestStatus
 	if len(tx.txs) > 0 {
-		// mined in the phase's last blocks, after the last step looked
+		// mined in the phase's last blocks, after the last step looked.
+		// While the phase context is live the scan uses it, with its
+		// persistent calls, as the steps do; a scan it cut short is
+		// made again with the detached context.
 		var mined common.Hash
-		if mined, newest = tx.finalScan(octx); mined != (common.Hash{}) {
+		if ctx.Err() == nil {
+			mined, newest = tx.finalScan(ctx)
+		}
+		if mined == (common.Hash{}) && ctx.Err() != nil {
+			mined, newest = tx.finalScan(octx)
+		}
+		if mined != (common.Hash{}) {
 			tx.finish(mined, nil)
 			return tx.result(ctx, false)
 		}

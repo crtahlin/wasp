@@ -653,8 +653,10 @@ func TestPhaseStepsLevels(t *testing.T) {
 }
 
 // The outcome reads are bounded by outcomeReadTimeout together: with a
-// status read that never answers, the commit returns within that time of
-// the phase end and releases the commit lock (#847, review).
+// status read that never answers, the final scan waits with the phase
+// context until the Agent cancels it, one block into the reveal phase,
+// and the commit then returns within outcomeReadTimeout and releases the
+// commit lock (#847, review).
 func TestOutcomeReadsBounded(t *testing.T) {
 	t.Parallel()
 
@@ -668,9 +670,12 @@ func TestOutcomeReadsBounded(t *testing.T) {
 		h.chain.receiptHang = func() bool { return h.chain.chain.block() >= ptRevealStart }
 		h.chain.mu.Unlock()
 
+		ctx, cancel := context.WithCancel(roundCtx(t))
+		defer cancel()
+		cancelAt(cancel, ptBlocksPerPhase+1)
 		done := make(chan error, 1)
-		go func() { done <- h.agent.handleCommit(roundCtx(t), 1) }()
-		limit := time.Duration(ptBlocksPerPhase+2)*testBlockTime + outcomeReadTimeout
+		go func() { done <- h.agent.handleCommit(ctx, 1) }()
+		limit := time.Duration(ptBlocksPerPhase+3)*testBlockTime + outcomeReadTimeout
 		select {
 		case err := <-done:
 			if err != nil {
@@ -755,5 +760,95 @@ func TestCommitRevertedAfterLastStep(t *testing.T) {
 		if _, ok := h.state.CommitKey(1); ok {
 			t.Fatal("commit key kept")
 		}
+	})
+}
+
+// A claim mined in the phase's last block, after the last step looked,
+// with the phase context still live at the final scan: the scan uses the
+// phase context's persistent calls, as the steps do, so an active
+// endpoint that does not answer is passed over and the claim is found
+// mined: "claimed win", no outcome line (#847, review).
+func TestClaimMinedLastBlockPersistentScan(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		h, logs := notMinedHarness(t, ptClaimStart)
+		claimHarness(t, h)
+		h.chain.mu.Lock()
+		h.chain.persistentOnly = func() bool { return h.chain.chain.block() >= ptRoundEnd }
+		h.chain.mu.Unlock()
+		go func() {
+			// after the last step at 71.5
+			time.Sleep(time.Duration((ptBlocksPerPhase - 0.4) * float64(testBlockTime)))
+			h.chain.mine(h.chain.signedTxs()[0].tx.Hash())
+		}()
+		time.Sleep(testBlockTime / 2)
+
+		ctx := transaction.WithPersistentCalls(roundCtx(t), lotteryAttemptTimeout)
+		if err := h.agent.handleClaim(ctx, 1); err != nil {
+			t.Fatalf("handleClaim: %v", err)
+		}
+		noOutcomeLine(t, logs)
+		if n := lines(logs, "claimed win"); n != 1 {
+			t.Fatalf("claimed win logged %d times\n%s", n, logs)
+		}
+		if got := gaugeValue(t, h.agent.metrics.ErrClaim); got != 0 {
+			t.Fatalf("claim_phase_errors %v, want 0", got)
+		}
+	})
+}
+
+// A replacement that fails before its broadcast, at its price read, after
+// a listed send that was accepted: the newest broadcast is still the
+// accepted one, so the line has no send_error (#847, review).
+func TestCommitReplacementNotBroadcast(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		h, logs := notMinedHarness(t, ptCommitStart)
+		h.chain.afterSign = func(int) {
+			h.chain.mu.Lock()
+			h.chain.feeErr = endpointErr("connection refused")
+			h.chain.mu.Unlock()
+		}
+
+		_ = h.agent.commit(roundCtx(t), h.sample(t), 1)
+		h.chain.mu.Lock()
+		fees := h.chain.feeCalls
+		h.chain.mu.Unlock()
+		if n := len(h.chain.signedTxs()); n != 1 || fees < 2 {
+			t.Fatalf("signed %d, price reads %d; want one signed and failed replacements", n, fees)
+		}
+		line := lineWith(t, logs, commitNotMinedMsg)
+		checkFields(t, line, map[string]string{"replacements": "0"})
+		if strings.Contains(line, "send_error") {
+			t.Fatalf("send_error from a replacement that was not broadcast:\n%s", line)
+		}
+	})
+}
+
+// The newest commit reads as cancelled at the final scan, its nonce used
+// by another transaction after the last step looked. At a step a cancel
+// is decided only on a synced backend after a second scan; the final
+// scan ends only on mined or reverted, so it reaches the line as
+// status=cancelled (#847, review).
+func TestCommitCancelledAfterLastStep(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		h, logs := notMinedHarness(t, ptCommitStart)
+		go func() {
+			// after the last step at 47.5: another transaction uses the
+			// nonce, and the endpoint no longer knows the commits
+			time.Sleep(time.Duration((ptBlocksPerPhase - 0.4) * float64(testBlockTime)))
+			h.chain.mine(common.Hash{0x01})
+			h.chain.mu.Lock()
+			h.chain.lost = true
+			h.chain.mu.Unlock()
+		}()
+		time.Sleep(testBlockTime / 2)
+
+		_ = h.agent.commit(roundCtx(t), h.sample(t), 1)
+		checkFields(t, lineWith(t, logs, commitNotMinedMsg), map[string]string{"status": `"cancelled"`})
 	})
 }
