@@ -104,6 +104,8 @@ missed transaction.
   tip (`lateCancelBaseFeeMultiple`), and it is not `SelfReplacing`, so the
   watchdog raises its fee, and that raise drops to twice the base fee.
   (Read from the diff of the open pull request #866, not from `main`.)
+  This spec does not change the watchdog; see "Not covered: the watchdog"
+  below.
 - The replay's `main` build is not `main`'s code. It is the branch code with
   the history tip, and the commit and claim loop, switched off
   (`asMain` in the replay). Its reveal keeps `MinBaseFeeMultiple`, so once
@@ -117,7 +119,7 @@ missed transaction.
 ## Hypothesis
 
 A replacement should keep the headroom its original asked for. If the
-stored transaction keeps the multiple and every replacement path applies it
+stored transaction keeps the multiple and `ReplaceTransaction` applies it
 to the latest base fee, a lottery transaction in a run of full blocks needs
 fewer fee-at-risk replacements, and pays a lower highest tip, with no
 change in which transactions are mined in their phase.
@@ -190,53 +192,18 @@ This adds one `HeaderByNumber` call per replacement of a transaction with a
 multiple; `SuggestedFeeAndTip` already reads the header once.
 `prepareTransaction` pays the same second read on the first send today.
 
-### Part 3: the watchdog's `replaceWithin` applies it, within its limit
-
-The watchdog path is covered by this spec, because it is the same defect in
-the second place that builds replacements. In `replaceWithin`, after the
-existing check against `limit`:
-
-```go
-if stored.MinBaseFeeMultiple > 0 {
-	gasFeeCap = bigMin(t.raiseFeeCap(ctx, gasFeeCap, gasTipCap, stored.MinBaseFeeMultiple), limit)
-}
-```
-
-and pass `minBaseFeeMultiple: stored.MinBaseFeeMultiple` in its `storeMeta`.
-`bigMin` is a new helper next to `bigMax`.
-
-The limit check stays where it is, on the cap without the multiple: the
-entry is blocked with `fee raise limit reached` exactly when it is blocked
-today. The multiple then raises the cap, but never above `limit`. Without
-that clamp, applying the multiple would block an entry earlier than today:
-the floor of 4 x the new base fee passes 4 x the original cap once the base
-fee has risen about 4 x, while today's 2 x passes it only after about 8 x.
-The multiple adds headroom; it must not move the point at which the
-watchdog gives up.
-
-`replaceWithin` asks for no fixed gas price (it passes nil to
-`SuggestedFeeAndTip`), so there is no gas-price condition here.
-
-Coordination with [#864](https://github.com/crtahlin/wasp/issues/864): that
-issue copies `CancelReason` and `TipFromHistory` into the same `storeMeta`
-literal in `replaceWithin`. This spec adds only `minBaseFeeMultiple` there,
-and does not copy `CancelReason` or `TipFromHistory`, nor price the
-watchdog's replacement from the history. The two changes touch adjacent
-lines of one struct literal; whichever merges second resolves that. Neither
-test list depends on the other.
-
-### Part 4: cancellations
+### Part 3: cancellations
 
 - `CancelForReveal` and `CancelTransaction` (the API's cancellation) store
   no multiple, as today. They are not lottery transactions and no request
   asks for headroom on them.
 - `CancelLateLottery` ([#866](https://github.com/crtahlin/wasp/pull/866))
-  signs with `lateCancelBaseFeeMultiple` through `cancelAtNonce`. Its
-  `storeMeta` must carry `minBaseFeeMultiple: baseFeeMultiple`, so that the
-  watchdog's fee raise keeps it (part 3). Whichever of #866 and this change
-  merges second adds that line and test 13.
+  signs with `lateCancelBaseFeeMultiple` through `cancelAtNonce`. Only the
+  watchdog replaces that cancellation, and this spec does not change the
+  watchdog, so whether `cancelAtNonce` stores the multiple is decided with
+  the watchdog's pricing in #864, not here.
 
-### Part 5: the replay
+### Part 4: the replay
 
 Update the comment of `docs/experiments/lottery-fee-pricing/replay/main.go`
 that describes the `main` build: from this change on, that build's
@@ -247,13 +214,53 @@ harness code does not change.
 ### What stays the same
 
 - The fee paid: still the base fee plus the tip.
-- The tip, in both paths, and the history tip.
+- The tip of a replacement, and the history tip.
 - When the revealer, the commit and claim loop and the watchdog decide to
   replace, and `maxFeeRaise`.
+- The watchdog's replacement (`replaceWithin`): its fee cap, its tip, its
+  stored fields and its raise limit.
 - The watchdog never replaces a `SelfReplacing` transaction
   (`resendOverdue`).
 - Every transaction without a multiple: postage, staking, chequebook, swap,
   and the cancellations above.
+
+### Not covered: the watchdog
+
+An earlier version of this spec also applied the multiple in the watchdog's
+`replaceWithin`, clamped to its raise limit of `maxFeeRaise` (4) times the
+original's fee cap. That part is removed. Two results, derived from the
+constants and not run, show that the clamp does not keep the watchdog's
+behaviour as the earlier version claimed:
+
+- **With a multiple of at least `maxFeeRaise`, a `below_base_fee` raise
+  always goes to the limit.** The original's cap C0 is at least 4 x B0 plus
+  the tip, and the limit is 4 x C0. The watchdog raises for
+  `below_base_fee` only when the base fee B is above the entry's cap,
+  which is at least C0, so the floor 4 x B plus the tip is above 4 x C0,
+  the limit. The clamp then always
+  binds, and the replacement's cap is exactly the limit. A test asking for
+  a cap of at least 4 x B plus the tip and at most the limit cannot pass.
+- **Over a sequence of raises, the multiple spends the raise budget
+  sooner.** The limit check is on the cap without the multiple, but that
+  cap includes the stored cap plus 12 %, and the stored cap is higher
+  because of the multiple. Example: base fee 1 gwei and tip 1 gwei at the
+  send, so the original cap is 5 gwei and the limit 20 gwei; then an
+  endpoint refusing the transaction as underpriced at a base fee of
+  4.5 gwei. Today the raises go 10, then 11.2, then on by 12 % until the
+  cap reaches 20 gwei. With the multiple the first raise goes to
+  19.12 gwei, and the second, at 21.4 gwei, is above the limit, so the
+  entry is blocked.
+
+So applying the multiple in the watchdog is a choice about how fast the
+watchdog may spend its raise budget, not a fix with no side effect. Today
+it would affect no lottery transaction, since the watchdog never replaces
+a `SelfReplacing` one. It would affect the late cancellation of
+[#866](https://github.com/crtahlin/wasp/pull/866), which is not
+`SelfReplacing` and asks for a fee cap of four times the base fee. How the
+watchdog prices a transaction with a multiple, and whether
+`cancelAtNonce` stores it, is left to
+[#864](https://github.com/crtahlin/wasp/issues/864), which already changes
+the fields the watchdog's replacement keeps.
 
 ### Tests (written before the change)
 
@@ -261,9 +268,7 @@ Tests 1 to 9 are in `pkg/transaction`, in the style of
 `TestSendMinBaseFeeMultiple` (`basefee_multiple_test.go`): a
 `backendmock` whose suggestion is `2 x base fee + tip` and whose header
 returns a base fee the test changes, and a signer mock that records the
-signed transaction. Tests 10 to 12 use the watchdog harness of
-`sendeverywhere_test.go` (`newRefusing`, `h.chain.SetBaseFee`,
-`h.clock.advanceBlocks`, `h.check`).
+signed transaction.
 
 **Fails on main** means it fails on `origin/main` with a message (or does
 not compile, where it reads the new field). **Guard** means it passes on
@@ -312,34 +317,11 @@ that must make it fail.
    multiple 4: `StoredTransaction` returns `MinBaseFeeMultiple` 4; without
    one, 0. **Fails on main** (does not compile). Mutation: leave it out of
    `SendWithHook`'s `storeMeta`.
-10. **Watchdog, base fee rose.** A request with multiple 4 and not
-    `SelfReplacing`, sent at base fee B; the base fee then set above its
-    cap, and the entry overdue: the watchdog's replacement has a cap of at
-    least `4 x new base fee + tip`, and at most `maxFeeRaise` times the
-    original cap. **Fails on main.** Mutation: remove the `raiseFeeCap`
-    call in `replaceWithin`.
-11. **Watchdog, the multiple never brings the limit closer.** As 10, with
-    the new base fee chosen so that `4 x base fee + tip` is above the limit
-    while the cap without the multiple is below it: the replacement is sent
-    with a cap equal to the limit, and the entry is not blocked. A second
-    case, where the cap without the multiple is already above the limit:
-    blocked with `fee raise limit reached`, as today. **Fails on main**
-    (the first case's cap is below the limit). Mutation: drop the `bigMin`
-    clamp (the first case is then blocked).
-12. **Watchdog keeps the multiple.** As 10: the replacement's stored
-    `MinBaseFeeMultiple` is 4. **Fails on main** (does not compile).
-    Mutation: leave it out of `replaceWithin`'s `storeMeta`.
-13. **Late cancellation keeps its multiple (with #866).** A late
-    cancellation of a pending commit, overdue, with the base fee above its
-    cap: the watchdog's replacement has a cap of at least `4 x new base fee
-    + tip` (within the limit), and `MinBaseFeeMultiple` 4 stored on both.
-    Added by whichever of #866 and this change merges second. Mutation:
-    `cancelAtNonce` stores multiple 0.
 
 Existing guards that must stay green: `TestSendMinBaseFeeMultiple` (the
 first send), `TestNoFeeRaiseWithoutAFeeReason` (the watchdog never raises
 the fee of a reveal), `TestReplacementBelowTheBaseFeeAndTheRaiseLimit` (the
-raise limit), `TestTipFromHistoryAtReplacement` and
+watchdog's raise limit, unchanged), `TestTipFromHistoryAtReplacement` and
 `TestRecentTipAtReplacement` (the replacement's tip).
 
 ## Protocol impact
@@ -352,7 +334,7 @@ calls.
 
 ## Measurement
 
-- **Unit:** tests 1 to 12 (and 13 with #866), each mutation-checked: apply
+- **Unit:** tests 1 to 9, each mutation-checked: apply
   the named mutation and confirm the test fails with a message, not a hang.
 - **Code-level replay, before the merge.** Run
   `docs/experiments/lottery-fee-pricing/replay` with the same fee history
@@ -381,8 +363,8 @@ calls.
   blocks through the node's own transaction service and phase loop. A
   private-chain run would measure the same comparison with fewer rounds.
   The pool's replacement rule (a 10 % raise of both cap and tip) is not
-  touched, since the cap only rises and the tip is unchanged; tests 3 and
-  11 pin that. If the replay shows an unexplained difference, that is the
+  touched, since the cap only rises and the tip is unchanged; test 3 pins
+  that. If the replay shows an unexplained difference, that is the
   reason to run the private chain of the lottery fee-pricing spec.
 - **Production, after the merge.** The Info lines `reveal: replacing a
   pending reveal with raised fees` and `commit: replacing a pending
@@ -433,8 +415,7 @@ replacement path.
 ## Configuration
 
 None. The multiple is the one the original request asked for
-(`RevealBaseFeeMultiple`, 4, for lottery transactions;
-`lateCancelBaseFeeMultiple`, 4, for the late cancellation of #866), and
+(`RevealBaseFeeMultiple`, 4, for lottery transactions), and
 `maxFeeRaise` is unchanged. No new constant and no new setting (rule 8).
 
 What it costs other nodes: nothing. The fee paid is unchanged, and a
@@ -445,9 +426,9 @@ replacement priced this way is sent no more often than today.
 - Should `CancelForReveal` also ask for a multiple? It protects a reveal,
   so its headroom may matter as much as the late cancellation's. It is not
   part of #854 and would need its own issue with evidence.
-- Should the watchdog's replacement also price from the fee history when
-  `TipFromHistory` is stored? #864 copies the flag but does not ask for
-  that. Today it would affect no lottery transaction, since the watchdog
-  does not replace them.
+- Should the watchdog's replacement keep the multiple, and also price from
+  the fee history when `TipFromHistory` is stored? Both are left to #864
+  (see "Not covered: the watchdog"). Today they would affect no lottery
+  transaction, since the watchdog does not replace them.
 
 Generated with help of AI.

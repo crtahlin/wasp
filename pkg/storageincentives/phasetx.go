@@ -14,12 +14,21 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethersphere/bee/v2/pkg/log"
+	"github.com/ethersphere/bee/v2/pkg/storageincentives/redistribution"
 	"github.com/ethersphere/bee/v2/pkg/transaction"
 )
 
-// errNotMinedInPhase: a commit or claim was sent but none of its
-// transactions was mined before its phase ended.
-var errNotMinedInPhase = errors.New("not mined in its phase")
+var (
+	// errNotMinedInPhase: a commit or claim was sent but none of its
+	// transactions was mined before its phase ended.
+	errNotMinedInPhase = errors.New("not mined in its phase")
+	// errRoundLongRevert: a commit or claim was not sent because its gas
+	// estimate answered a revert that holds for the whole round (#851).
+	errRoundLongRevert = errors.New("the contract answers a revert for the whole round")
+	// errClaimedByOther: a claim was not sent because the contract
+	// answered AlreadyClaimed() (#851).
+	errClaimedByOther = errors.New("round already claimed")
+)
 
 // stepBackend is the part of the chain backend the phase steps read.
 type stepBackend interface {
@@ -118,6 +127,7 @@ func feeAtRisk(ctx context.Context, txService transaction.Service, backend stepB
 // claim is sent again from the start.
 type phaseTx struct {
 	name      string
+	round     uint64
 	txService transaction.Service
 	backend   stepBackend
 	logger    log.Logger
@@ -128,6 +138,11 @@ type phaseTx struct {
 	// send and of every replacement before it is broadcast; an error
 	// stops that broadcast.
 	beforeBroadcast func(txHash common.Hash) error
+	// onConfirmed, if not nil, is called when the contract answers the
+	// gas estimate with AlreadyCommitted(); the commit passes it.
+	onConfirmed func() error
+
+	revertLog revertLog // the estimate reverts logged in the phase
 
 	block     uint64        // the block of the current step
 	txs       []common.Hash // sent, oldest first
@@ -175,6 +190,8 @@ func (p *phaseTx) step(ctx context.Context, block uint64) (bool, error) {
 		case errors.Is(err, transaction.ErrTransactionReverted):
 			p.finish(txHash, err)
 			return true, nil
+		case len(p.txs) == 0 && errors.Is(err, transaction.ErrEstimateReverted):
+			return p.estimateReverted(err)
 		case len(p.txs) == 0:
 			// nothing was broadcast, for example because the reads
 			// before the signing outlasted the step: send again at the
@@ -190,7 +207,7 @@ func (p *phaseTx) step(ctx context.Context, block uint64) (bool, error) {
 	}
 
 	// any sent transaction mined: done, whichever it is
-	if mined, _, _ := p.scan(ctx); mined != (common.Hash{}) {
+	if mined, _, _ := scanSent(ctx, p.txService, p.txs); mined != (common.Hash{}) {
 		p.finish(mined, nil)
 		return true, nil
 	}
@@ -233,7 +250,7 @@ func (p *phaseTx) step(ctx context.Context, block uint64) (bool, error) {
 		// every send shares one nonce: look at the others again, as one
 		// can have been mined since the scan above, and decide only when
 		// every lookup answered
-		mined, reverted, failed := p.scan(ctx)
+		mined, reverted, failed := scanSent(ctx, p.txService, p.txs)
 		switch {
 		case mined != (common.Hash{}):
 			p.finish(mined, nil)
@@ -252,12 +269,69 @@ func (p *phaseTx) step(ctx context.Context, block uint64) (bool, error) {
 	return false, nil
 }
 
-// scan looks every sent transaction up and returns one that is mined and
-// one that reverted, each zero when there is none, and whether a lookup
-// failed.
-func (p *phaseTx) scan(ctx context.Context) (mined, reverted common.Hash, failed bool) {
-	for _, txHash := range p.txs {
-		st, err := p.txService.TransactionStatus(ctx, txHash)
+// estimateReverted ends or continues the transaction after its first send
+// was not sent because the gas estimate reverted (#851): a revert that
+// holds for the whole round ends it with the error, which wraps
+// transaction.ErrNotBroadcast; AlreadyCommitted() ends a commit as
+// committed; AlreadyClaimed() ends a claim with errClaimedByOther; any
+// other revert is asked again at the next block.
+func (p *phaseTx) estimateReverted(err error) (bool, error) {
+	kind, revert := redistribution.EstimateRevert(err)
+	switch {
+	case kind == redistribution.RevertRoundLong:
+		p.logger.Error(err, fmt.Sprintf("%s not sent: the contract answers %s for the whole round", p.name, revert), "round", p.round)
+		p.finish(common.Hash{}, fmt.Errorf("%w: %w", errRoundLongRevert, err))
+		return true, nil
+	case kind == redistribution.RevertCommitted && p.name == commit.String():
+		// The node's overlay has a commit in this round. Removing the key
+		// would skip a reveal the commit may be owed, and a commit
+		// without a reveal freezes the stake, so the commit ends as
+		// committed and the reveal phase reveals with the stored key.
+		// Nothing of this round was listed, because only the first send
+		// estimates; so the commit on chain was sent with another key
+		// (state lost or restored, or a second node instance on the same
+		// wallet), and that reveal is expected to revert. Keeping the key
+		// costs at most that revert and the last-chance send.
+		if p.onConfirmed != nil {
+			if cErr := p.onConfirmed(); cErr != nil {
+				p.logger.Error(cErr, "storing the contract's commit confirmation", "round", p.round)
+			}
+		}
+		p.logger.Info("commit not sent: the contract answers AlreadyCommitted(); revealing in the reveal phase", "round", p.round)
+		p.finish(p.newest(), nil)
+		return true, nil
+	case kind == redistribution.RevertClaimed && p.name == claim.String():
+		p.finish(common.Hash{}, fmt.Errorf("%w: %w", errClaimedByOther, err))
+		return true, nil
+	}
+	p.revertLog.log(p.logger, p.name, p.round, err)
+	return false, nil
+}
+
+// revertLog logs a gas estimate revert that is asked again at the next
+// block: the first one of the phase at error level, repeats of the same
+// text at debug level, so a revert at a phase boundary costs one error
+// line, not one per block (#851).
+type revertLog struct {
+	last string
+}
+
+func (l *revertLog) log(logger log.Logger, name string, round uint64, err error) {
+	msg := name + " not sent: the gas estimate reverts; asking again at the next block"
+	if text := err.Error(); text != l.last {
+		l.last = text
+		logger.Error(err, msg, "round", round)
+		return
+	}
+	logger.Debug(msg, "round", round, "error", err)
+}
+
+// scanSent looks every listed transaction up and returns one that is mined
+// and one that reverted, each zero when there is none, and whether a
+// lookup failed. The commit, the claim and the reveal share it.
+func scanSent(ctx context.Context, txService transaction.Service, hashes []common.Hash) (mined, reverted common.Hash, failed bool) {
+	for _, txHash := range hashes {
+		st, err := txService.TransactionStatus(ctx, txHash)
 		if err != nil {
 			failed = true
 			continue
@@ -311,18 +385,22 @@ func (p *phaseTx) newest() common.Hash {
 // sendInPhase sends a commit or a claim of round at once, as before, and
 // replaces it until one of its transactions is mined or block end, where
 // its phase ends (#796). It returns the mined hash, or the newest sent hash
-// and why none was mined.
+// and why none was mined. onConfirmed, if not nil, is called when the
+// contract answers the commit's estimate with AlreadyCommitted() (#851).
 func (r *Revealer) sendInPhase(ctx context.Context, name string, round, end uint64,
 	send func(ctx context.Context, hook transaction.BeforeBroadcastFunc) (common.Hash, error),
 	beforeBroadcast func(txHash common.Hash) error,
+	onConfirmed func() error,
 ) (common.Hash, error) {
 	tx := &phaseTx{
 		name:            name,
+		round:           round,
 		txService:       r.txService,
 		backend:         r.backend,
 		logger:          r.logger,
 		send:            send,
 		beforeBroadcast: beforeBroadcast,
+		onConfirmed:     onConfirmed,
 	}
 	phaseSteps{
 		backend:   r.backend,
@@ -335,7 +413,7 @@ func (r *Revealer) sendInPhase(ctx context.Context, name string, round, end uint
 	}.run(ctx)
 	if !tx.done && len(tx.txs) > 0 && ctx.Err() == nil {
 		// mined in the phase's last blocks, after the last step looked
-		if mined, _, _ := tx.scan(ctx); mined != (common.Hash{}) {
+		if mined, _, _ := scanSent(ctx, tx.txService, tx.txs); mined != (common.Hash{}) {
 			tx.finish(mined, nil)
 		}
 	}

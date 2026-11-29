@@ -154,6 +154,13 @@ type TxRequest struct {
 	// replacement; a replacement's tip also follows the last few blocks
 	// (the recent tip). Only lottery transactions set it (#796, #846).
 	TipFromHistory bool
+	// NoSendOnEstimateRevert: when the gas estimate answers that the call
+	// reverts, the transaction is not sent; the error wraps
+	// ErrEstimateReverted and ErrNotBroadcast, and the estimate's own error,
+	// so its revert data stays readable with errors.As. Any other estimate
+	// error keeps the fallback. Not stored: a replacement reuses the stored
+	// gas limit and does not estimate (#851).
+	NoSendOnEstimateRevert bool
 }
 
 type StoredTransaction struct {
@@ -192,6 +199,10 @@ type StoredTransaction struct {
 // CancelReasonReveal is the CancelReason of a cancellation sent to protect
 // a reveal owed behind a blocked nonce (#819).
 const CancelReasonReveal = "reveal"
+
+// CancelReasonLate is the CancelReason of a cancellation of a lottery
+// transaction that can no longer succeed because its phase is over (#845).
+const CancelReasonLate = "late"
 
 // pendingTransaction is the value stored under the pending key.
 type pendingTransaction struct {
@@ -292,6 +303,11 @@ type Service interface {
 	// it is sent, to protect the reveal of round. See
 	// docs/experiments/send-everywhere/spec.md, part 6.
 	CancelForReveal(ctx context.Context, txHash common.Hash, round uint64) (common.Hash, error)
+	// CancelLateLottery replaces a lottery transaction that can no longer
+	// succeed, because its phase is over, with a zero-value transfer to the
+	// node's own address at the same nonce. See
+	// docs/experiments/reveal-owed/spec.md, part 2.
+	CancelLateLottery(ctx context.Context, txHash common.Hash, round uint64, phase string) (common.Hash, error)
 	// CancelTransaction cancels a previously sent transaction by double-spending its nonce with zero-transfer one
 	CancelTransaction(ctx context.Context, originalTxHash common.Hash) (common.Hash, error)
 	// TransactionFee retrieves the transaction fee
@@ -599,6 +615,9 @@ func (t *transactionService) prepareTransaction(ctx context.Context, request *Tx
 		})
 
 		if err != nil {
+			if request.NoSendOnEstimateRevert && IsEstimateRevert(err) {
+				return nil, fmt.Errorf("%w: %w", ErrEstimateReverted, err)
+			}
 			t.logger.Warning("gas estimation failed, using fallback",
 				"error", err,
 				"description", request.Description,

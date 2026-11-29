@@ -73,23 +73,84 @@ func CancellationFees(suggestedFeeCap, suggestedTip *big.Int, blocker *StoredTra
 // nonce is not released: the entry is removed only when the chain nonce
 // passes it.
 func (t *transactionService) CancelForReveal(ctx context.Context, txHash common.Hash, round uint64) (common.Hash, error) {
+	var blockedReason string
+	stored, newHash, err := t.cancelAtNonce(ctx, txHash, 0,
+		func(stored *StoredTransaction) storeMeta {
+			if p, err := t.getPending(txHash); err == nil {
+				blockedReason = p.BlockedReason
+			}
+			return storeMeta{
+				description:  fmt.Sprintf("cancellation to protect the reveal of round %d", round),
+				replaces:     txHash,
+				cancelReason: CancelReasonReveal,
+			}
+		},
+		func(stored *StoredTransaction) error {
+			stored.CancelledForReveal = true
+			return t.store.Put(storedTransactionKey(txHash), *stored)
+		})
+	if newHash == (common.Hash{}) {
+		return newHash, err
+	}
+	t.metrics.CancelledForReveal.Inc()
+	t.logger.Error(nil, fmt.Sprintf("cancelled transaction %s at nonce %d to protect the reveal of round %d", txHash, stored.Nonce, round),
+		"tx", txHash, "cancellation", newHash, "nonce", stored.Nonce, "round", round,
+		"description", stored.Description, "blocked_reason", blockedReason)
+	return newHash, err
+}
+
+// lateCancelBaseFeeMultiple is the fee cap of a late cancellation in
+// multiples of the latest base fee (plus the tip), as for a lottery
+// transaction: the nonce it frees holds back the node's next commit. The
+// fee paid is still the base fee plus the tip (#845).
+const lateCancelBaseFeeMultiple = 4
+
+// CancelLateLottery implements Service. The cancellation is priced as
+// CancelForReveal's, with the fee cap raised to at least
+// lateCancelBaseFeeMultiple times the latest base fee plus the tip, and
+// stored, with Replaces set and CancelReason CancelReasonLate, before it is
+// sent. It is neither SelfReplacing nor a lottery transaction, so the
+// watchdog sends it again and raises its fee as for any pending
+// transaction (#819).
+func (t *transactionService) CancelLateLottery(ctx context.Context, txHash common.Hash, round uint64, phase string) (common.Hash, error) {
+	_, newHash, err := t.cancelAtNonce(ctx, txHash, lateCancelBaseFeeMultiple,
+		func(*StoredTransaction) storeMeta {
+			return storeMeta{
+				description:  fmt.Sprintf("cancellation of the %s of round %d, not mined in its phase", phase, round),
+				replaces:     txHash,
+				cancelReason: CancelReasonLate,
+			}
+		}, nil)
+	return newHash, err
+}
+
+// cancelAtNonce signs a zero-value transfer to the node's own address at
+// the stored transaction's nonce, its fee cap and tip from
+// CancellationFees, the fee cap raised to baseFeeMultiple times the latest
+// base fee plus the tip when baseFeeMultiple is above 0. It stores it with
+// the meta built from the stored transaction, calls markBlocker (if not
+// nil) before the broadcast, and sends it (storeAndBroadcast). It returns
+// the stored transaction, the cancellation's hash and the send's error.
+func (t *transactionService) cancelAtNonce(ctx context.Context, txHash common.Hash, baseFeeMultiple uint64,
+	meta func(*StoredTransaction) storeMeta, markBlocker func(*StoredTransaction) error,
+) (*StoredTransaction, common.Hash, error) {
 	t.lock.Lock()
 	defer t.lock.Unlock()
 
 	stored, err := t.StoredTransaction(txHash)
 	if err != nil {
-		return common.Hash{}, notBroadcast(err)
+		return nil, common.Hash{}, notBroadcast(err)
 	}
-	var blockedReason string
-	if p, err := t.getPending(txHash); err == nil {
-		blockedReason = p.BlockedReason
-	}
+	m := meta(stored)
 
 	gasFeeCap, gasTipCap, err := t.backend.SuggestedFeeAndTip(ctx, nil, 0)
 	if err != nil {
-		return common.Hash{}, notBroadcast(err)
+		return stored, common.Hash{}, notBroadcast(err)
 	}
 	gasFeeCap, gasTipCap = CancellationFees(gasFeeCap, gasTipCap, stored)
+	if baseFeeMultiple > 0 {
+		gasFeeCap = t.raiseFeeCap(ctx, gasFeeCap, gasTipCap, baseFeeMultiple)
+	}
 
 	signedTx, err := t.signer.SignTx(types.NewTx(&types.DynamicFeeTx{
 		Nonce:     stored.Nonce,
@@ -102,24 +163,13 @@ func (t *transactionService) CancelForReveal(ctx context.Context, txHash common.
 		Data:      []byte{},
 	}), t.chainID)
 	if err != nil {
-		return common.Hash{}, notBroadcast(err)
+		return stored, common.Hash{}, notBroadcast(err)
 	}
 
-	markBlocker := func(common.Hash) error {
-		stored.CancelledForReveal = true
-		return t.store.Put(storedTransactionKey(txHash), *stored)
+	var hook BeforeBroadcastFunc
+	if markBlocker != nil {
+		hook = func(common.Hash) error { return markBlocker(stored) }
 	}
-	newHash, err := t.storeAndBroadcast(ctx, signedTx, storeMeta{
-		description:  fmt.Sprintf("cancellation to protect the reveal of round %d", round),
-		replaces:     txHash,
-		cancelReason: CancelReasonReveal,
-	}, markBlocker)
-	if newHash == (common.Hash{}) {
-		return newHash, err
-	}
-	t.metrics.CancelledForReveal.Inc()
-	t.logger.Error(nil, fmt.Sprintf("cancelled transaction %s at nonce %d to protect the reveal of round %d", txHash, stored.Nonce, round),
-		"tx", txHash, "cancellation", newHash, "nonce", stored.Nonce, "round", round,
-		"description", stored.Description, "blocked_reason", blockedReason)
-	return newHash, err
+	newHash, err := t.storeAndBroadcast(ctx, signedTx, m, hook)
+	return stored, newHash, err
 }

@@ -368,6 +368,9 @@ func TestCommitKeyStoredBeforeSend(t *testing.T) {
 				f := newRevealFixture(t, mock.NewStateStore(), newFakeChain(13), newFakeTxs())
 				const round = 1
 				f.setSample(round)
+				// the commit was mined in time: its nonce is used at the
+				// last commit block, its receipt is not seen (#845)
+				f.chain.setNonceAt(func(uint64) (uint64, error) { return 1, nil })
 
 				f.contract.commitResult = func(ctx context.Context, h common.Hash) error {
 					f.txs.set(h, transaction.TxPending) // broadcast, receipt not in yet
@@ -589,7 +592,9 @@ func TestRevealSkipOnlyWhenDefinite(t *testing.T) {
 		{"not found, synced", transaction.TxNotFound, nil, 0, false, 2},
 		{"not found, not synced", transaction.TxNotFound, nil, time.Hour, true, 1},
 		{"lookup error", 0, errors.New("rpc down"), 0, true, 1},
-		{"pending", transaction.TxPending, nil, 0, true, 1},
+		// a pending commit whose nonce is unused at the last commit
+		// block was not mined in the commit phase (#845 test 1)
+		{"pending", transaction.TxPending, nil, 0, false, 2},
 		{"mined", transaction.TxMined, nil, 0, true, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1471,7 +1476,8 @@ func TestCommitMissingPinnedToNonce(t *testing.T) {
 	t.Parallel()
 
 	revealStart := uint64(testBlocksPerRound + testBlocksPerPhase)
-	commitEnd := revealStart - 1
+	// the last block the contract accepts a commit in (#845)
+	commitEnd := revealStart - 2
 	const commitNonce = 5
 	errNonce := errors.New("block not available")
 

@@ -49,6 +49,11 @@ const (
 	// whether the node plays the coming round when the answer is an error
 	// that may pass a block later (#773).
 	playCheckAttempts = 6
+
+	// winnerCheckAttempts is how many times handleClaim asks the contract
+	// whether the node won when the answer is an error that may pass a block
+	// later (#855).
+	winnerCheckAttempts = 6
 )
 
 type ChainBackend interface {
@@ -412,8 +417,10 @@ func (a *Agent) handleReveal(ctx context.Context, round uint64) error {
 	a.metrics.RevealPhase.Inc()
 
 	if !a.revealer.revealUntil(ctx, round) {
-		a.metrics.ErrReveal.Inc()
+		// a round whose key the reveal steps removed owed no reveal
+		// (#845): not a reveal-phase error
 		if _, exists := a.state.CommitKey(round); exists {
+			a.metrics.ErrReveal.Inc()
 			return fmt.Errorf("reveal of round %d not mined", round)
 		}
 	}
@@ -432,7 +439,7 @@ func (a *Agent) handleClaim(ctx context.Context, round uint64) error {
 
 	a.metrics.ClaimPhase.Inc()
 
-	isWinner, err := a.contract.IsWinner(ctx)
+	isWinner, err := a.isWinner(ctx)
 	if err != nil {
 		a.metrics.ErrWinner.Inc()
 		return err
@@ -482,7 +489,18 @@ func (a *Agent) handleClaim(ctx context.Context, round uint64) error {
 	}
 
 	txHash, err := a.claim(ctx, round, proofs)
-	if err != nil {
+	switch {
+	case errors.Is(err, errClaimedByOther):
+		// claim() pays winner.owner whoever sends it (#851); after a
+		// restart in the claim phase the node's own mined claim answers
+		// the same
+		a.logger.Info("round already claimed; the reward goes to the winner whoever sent the claim", "round", round)
+		return nil
+	case errors.Is(err, errRoundLongRevert):
+		// logged once by the claim loop
+		a.metrics.ErrClaim.Inc()
+		return nil
+	case err != nil:
 		a.metrics.ErrClaim.Inc()
 		return fmt.Errorf("claiming win: %w", err)
 	}
@@ -509,7 +527,46 @@ func (a *Agent) claim(ctx context.Context, round uint64, proofs redistribution.C
 	return r.sendInPhase(ctx, "claim", round, (round+1)*r.blocksPerRound,
 		func(ctx context.Context, hook transaction.BeforeBroadcastFunc) (common.Hash, error) {
 			return a.contract.Claim(ctx, proofs, hook)
-		}, nil)
+		}, nil, nil)
+}
+
+// isWinner asks the contract whether the node won the round. An error that
+// may pass a block later (redistribution.WinnerCheckRetryable), such as the
+// NotClaimPhase() revert of a call that lands on the last reveal block, is
+// asked again after one block time, up to winnerCheckAttempts calls, instead
+// of losing the claim on the first failure (#855). A true or false answer is
+// returned at once. Any other error is returned at once. When every attempt
+// fails, or the phase ends first, the last error is returned with one
+// warning; the caller counts it once.
+func (a *Agent) isWinner(ctx context.Context) (bool, error) {
+	for attempt := 1; ; attempt++ {
+		won, err := a.contract.IsWinner(ctx)
+		if err == nil {
+			if attempt > 1 {
+				a.metrics.WinnerCheckRecovered.Inc()
+			}
+			return won, nil
+		}
+		if !redistribution.WinnerCheckRetryable(err) {
+			return false, err
+		}
+		giveUp := attempt >= winnerCheckAttempts
+		if !giveUp {
+			a.metrics.WinnerCheckRetries.Inc()
+			a.logger.Debug("winner check failed, asking again after one block", "attempt", attempt, "error", err)
+			timer := time.NewTimer(a.blockTime())
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				giveUp = true
+			case <-timer.C:
+			}
+		}
+		if giveUp {
+			a.logger.Warning("winner check failed after retries", "attempts", attempt, "error", err)
+			return false, err
+		}
+	}
 }
 
 // isPlaying asks the contract whether the node plays the coming round. An
@@ -773,13 +830,24 @@ func (a *Agent) commit(ctx context.Context, sample SampleData, round uint64) err
 		},
 		func(txHash common.Hash) error {
 			return a.state.SetCommitTx(round, txHash)
+		},
+		func() error {
+			return a.state.SetCommitConfirmed(round)
 		})
 	a.revealer.endCommit(round, err)
+	if errors.Is(err, errRoundLongRevert) {
+		// logged once by the commit loop; the round is not played
+		a.metrics.ErrCommit.Inc()
+		return errSkipCommit
+	}
 	if err != nil {
 		a.metrics.ErrCommit.Inc()
 		return err
 	}
-	a.state.AddFee(ctx, txHash)
+	if txHash != (common.Hash{}) {
+		// zero for a commit the contract confirmed at its gas estimate
+		a.state.AddFee(ctx, txHash)
+	}
 
 	return nil
 }
