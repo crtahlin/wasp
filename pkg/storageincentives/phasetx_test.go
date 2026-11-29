@@ -75,6 +75,16 @@ type lotteryChain struct {
 	mineOnSign func(n int) bool
 	// afterSign, if set, is called after the n-th signing.
 	afterSign func(n int)
+	// estimate, if set, answers eth_estimateGas; estimateCalls counts the
+	// calls. Only a contract built with gas limit 0 estimates.
+	estimate      func(msg ethereum.CallMsg) (uint64, error)
+	estimateCalls int
+	// revertOnSign, if set, makes a transaction mined by mineOnSign
+	// revert.
+	revertOnSign func(n int) bool
+	reverted     map[common.Hash]bool
+	// receiptCalls counts receipt lookups per hash.
+	receiptCalls map[common.Hash]int
 }
 
 func (c *lotteryChain) setHistoryTip(v *big.Int) {
@@ -95,6 +105,9 @@ func (c *lotteryChain) sign(tx *types.Transaction, _ *big.Int) (*types.Transacti
 	n := len(c.signed)
 	if c.mineOnSign != nil && c.mineOnSign(n) {
 		c.mined[tx.Hash()] = true
+		if c.revertOnSign != nil && c.revertOnSign(n) {
+			c.reverted[tx.Hash()] = true
+		}
 	}
 	after := c.afterSign
 	c.mu.Unlock()
@@ -151,10 +164,25 @@ func (c *lotteryChain) backend() transaction.Backend {
 		backendmock.WithTransactionReceiptFunc(func(_ context.Context, h common.Hash) (*types.Receipt, error) {
 			c.mu.Lock()
 			defer c.mu.Unlock()
+			c.receiptCalls[h]++
 			if c.mined[h] {
-				return &types.Receipt{Status: types.ReceiptStatusSuccessful, TxHash: h, BlockNumber: big.NewInt(1)}, nil
+				status := types.ReceiptStatusSuccessful
+				if c.reverted[h] {
+					status = types.ReceiptStatusFailed
+				}
+				return &types.Receipt{Status: status, TxHash: h, BlockNumber: big.NewInt(1)}, nil
 			}
 			return nil, ethereum.NotFound
+		}),
+		backendmock.WithEstimateGasFunc(func(_ context.Context, msg ethereum.CallMsg) (uint64, error) {
+			c.mu.Lock()
+			c.estimateCalls++
+			estimate := c.estimate
+			c.mu.Unlock()
+			if estimate == nil {
+				return 0, errors.New("estimate not set")
+			}
+			return estimate(msg)
 		}),
 		backendmock.WithTransactionByHashFunc(func(_ context.Context, h common.Hash) (*types.Transaction, bool, error) {
 			c.mu.Lock()
@@ -180,7 +208,17 @@ type lotteryHarness struct {
 
 func newLotteryHarness(t *testing.T, block uint64) *lotteryHarness {
 	t.Helper()
-	c := &lotteryChain{chain: newFakeChain(block), historyTip: big.NewInt(2_000_000), mined: make(map[common.Hash]bool)}
+	return newLotteryHarnessGas(t, block, 1_000_000)
+}
+
+// newLotteryHarnessGas is newLotteryHarness with the contract's gas
+// limit; 0, the default setting, makes every first send estimate.
+func newLotteryHarnessGas(t *testing.T, block, gasLimit uint64) *lotteryHarness {
+	t.Helper()
+	c := &lotteryChain{
+		chain: newFakeChain(block), historyTip: big.NewInt(2_000_000), mined: make(map[common.Hash]bool),
+		reverted: make(map[common.Hash]bool), receiptCalls: make(map[common.Hash]int),
+	}
 	svc, err := transaction.NewService(log.Noop, common.Address{}, c.backend(), signermock.New(signermock.WithSignTxFunc(c.sign)),
 		mock.NewStateStore(), big.NewInt(5),
 		monitormock.New(monitormock.WithWatchTransactionFunc(func(common.Hash, uint64) (<-chan types.Receipt, <-chan error, error) {
@@ -190,7 +228,7 @@ func newLotteryHarness(t *testing.T, block uint64) *lotteryHarness {
 		t.Fatal(err)
 	}
 	testutil.CleanupCloser(t, svc)
-	contract := redistribution.New(swarm.RandAddress(t), common.Address{}, log.Noop, svc, common.HexToAddress("0xffff"), lotteryABI, 1_000_000)
+	contract := redistribution.New(swarm.RandAddress(t), common.Address{}, log.Noop, svc, common.HexToAddress("0xffff"), lotteryABI, gasLimit)
 	state, err := NewRedistributionState(log.Noop, common.Address{}, mock.NewStateStore(), erc20mock.New(), svc)
 	if err != nil {
 		t.Fatal(err)
