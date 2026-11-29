@@ -7,6 +7,7 @@ package storageincentives
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math/big"
 	"strconv"
 	"strings"
@@ -593,6 +594,22 @@ func TestPhaseStepsLevels(t *testing.T) {
 			},
 		},
 		{
+			// a single endpoint's dial timeout matches
+			// context.DeadlineExceeded; the step's own context is live,
+			// so it is the endpoint's failure, not the phase's
+			name: "endpoint timeout in the last step, step context live", stepName: "commit", block: 8,
+			step: func(context.CancelFunc) func(context.Context, uint64) (bool, error) {
+				n := 0
+				return func(context.Context, uint64) (bool, error) {
+					n++
+					if n > 1 {
+						return true, nil
+					}
+					return false, fmt.Errorf("dial tcp 10.0.0.1:8545: %w", context.DeadlineExceeded)
+				}
+			},
+		},
+		{
 			name: "the reveal's last step cut by its phase end", stepName: "reveal", block: 8,
 			step: func(context.CancelFunc) func(context.Context, uint64) (bool, error) {
 				return func(ctx context.Context, _ uint64) (bool, error) {
@@ -633,4 +650,110 @@ func TestPhaseStepsLevels(t *testing.T) {
 			})
 		})
 	}
+}
+
+// The outcome reads are bounded by outcomeReadTimeout together: with a
+// status read that never answers, the commit returns within that time of
+// the phase end and releases the commit lock (#847, review).
+func TestOutcomeReadsBounded(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		h, logs := notMinedHarness(t, ptCommitStart)
+		release := make(chan struct{})
+		defer close(release)
+		h.chain.mu.Lock()
+		h.chain.release = release
+		h.chain.receiptHang = func() bool { return h.chain.chain.block() >= ptRevealStart }
+		h.chain.mu.Unlock()
+
+		done := make(chan error, 1)
+		go func() { done <- h.agent.handleCommit(roundCtx(t), 1) }()
+		limit := time.Duration(ptBlocksPerPhase+2)*testBlockTime + outcomeReadTimeout
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("handleCommit: %v", err)
+			}
+		case <-time.After(limit - time.Since(start)):
+			t.Fatalf("handleCommit still running %s after the commit phase started; the outcome reads are not bounded by %s", limit, outcomeReadTimeout)
+		}
+		if !h.agent.commitLock.TryLock() {
+			t.Fatal("commit lock held")
+		}
+		h.agent.commitLock.Unlock()
+		line := lineWith(t, logs, commitNotMinedMsg)
+		checkFields(t, line, map[string]string{"status": `"unknown"`})
+		if !strings.Contains(line, "read_error") {
+			t.Fatalf("no read_error:\n%s", line)
+		}
+	})
+}
+
+// A lost commit's rebroadcast, the newest broadcast, returns an endpoint
+// error: the outcome line carries it as send_error (#847, review).
+func TestCommitRebroadcastSendError(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		// sent at block 42, waited for to 45, then lost and rebroadcast
+		// at 45, 46 and 47, before revealReplaceAfterBlocks
+		h, logs := notMinedHarness(t, ptRevealStart-6)
+		h.chain.sendErr = func(n int) error {
+			if n == 1 {
+				return nil
+			}
+			return endpointErr("connection refused")
+		}
+		h.chain.afterSign = func(int) {
+			h.chain.mu.Lock()
+			h.chain.lost = true
+			h.chain.mu.Unlock()
+		}
+
+		_ = h.agent.commit(roundCtx(t), h.sample(t), 1)
+		if n := len(h.chain.signedTxs()); n != 1 {
+			t.Fatalf("%d transactions signed, want the first only", n)
+		}
+		h.chain.mu.Lock()
+		sends := h.chain.sendCalls
+		h.chain.mu.Unlock()
+		if sends < 2 {
+			t.Fatalf("%d sends, want rebroadcasts", sends)
+		}
+		line := lineWith(t, logs, commitNotMinedMsg)
+		checkFields(t, line, map[string]string{"status": `"not_found"`})
+		if !strings.Contains(line, `"send_error"="Post \"http://endpoint.test\": connection refused"`) {
+			t.Fatalf("send_error is not the rebroadcast's error:\n%s", line)
+		}
+	})
+}
+
+// The newest commit reverts in the phase's last block, after the last
+// step looked: the final scan ends it as the step would, with
+// ErrTransactionReverted and the key removed, and no not-mined line
+// (#847, review).
+func TestCommitRevertedAfterLastStep(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		h, logs := notMinedHarness(t, ptCommitStart)
+		go func() {
+			// after the last step at 47.5
+			time.Sleep(time.Duration((ptBlocksPerPhase - 0.4) * float64(testBlockTime)))
+			signed := h.chain.signedTxs()
+			h.chain.revert(signed[len(signed)-1].tx.Hash())
+		}()
+		time.Sleep(testBlockTime / 2)
+
+		err := h.agent.commit(roundCtx(t), h.sample(t), 1)
+		if !errors.Is(err, transaction.ErrTransactionReverted) {
+			t.Fatalf("commit: %v, want %v", err, transaction.ErrTransactionReverted)
+		}
+		noOutcomeLine(t, logs)
+		if _, ok := h.state.CommitKey(1); ok {
+			t.Fatal("commit key kept")
+		}
+	})
 }

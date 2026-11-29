@@ -96,6 +96,12 @@ type lotteryChain struct {
 	// receiptErr, if set, fails a receipt lookup when it answers an
 	// error.
 	receiptErr func() error
+	// receiptHang, if set, makes a receipt lookup wait until its context
+	// ends or release is closed when it answers true.
+	receiptHang func() bool
+	release     chan struct{}
+	// lost makes every transaction unknown to the endpoint.
+	lost bool
 }
 
 // endpointErr is an error as a failover endpoint returns it, naming the
@@ -108,6 +114,14 @@ func (c *lotteryChain) mine(h common.Hash) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.mined[h] = true
+}
+
+// revert mines h with a failed receipt.
+func (c *lotteryChain) revert(h common.Hash) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.mined[h] = true
+	c.reverted[h] = true
 }
 
 func (c *lotteryChain) setHistoryTip(v *big.Int) {
@@ -199,7 +213,18 @@ func (c *lotteryChain) backend() transaction.Backend {
 		backendmock.WithBalanceAt(func(context.Context, common.Address, *big.Int) (*big.Int, error) {
 			return big.NewInt(1_000_000_000), nil
 		}),
-		backendmock.WithTransactionReceiptFunc(func(_ context.Context, h common.Hash) (*types.Receipt, error) {
+		backendmock.WithTransactionReceiptFunc(func(ctx context.Context, h common.Hash) (*types.Receipt, error) {
+			c.mu.Lock()
+			hang, release := c.receiptHang, c.release
+			c.mu.Unlock()
+			if hang != nil && hang() {
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				case <-release:
+					return nil, errors.New("released")
+				}
+			}
 			c.mu.Lock()
 			defer c.mu.Unlock()
 			c.receiptCalls[h]++
@@ -230,6 +255,9 @@ func (c *lotteryChain) backend() transaction.Backend {
 		backendmock.WithTransactionByHashFunc(func(_ context.Context, h common.Hash) (*types.Transaction, bool, error) {
 			c.mu.Lock()
 			defer c.mu.Unlock()
+			if c.lost {
+				return nil, false, ethereum.NotFound
+			}
 			if tx, mined := c.find(h); tx != nil {
 				return tx, !mined, nil
 			}

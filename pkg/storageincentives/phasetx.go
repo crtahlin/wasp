@@ -86,12 +86,17 @@ func (p phaseSteps) run(ctx context.Context) (endSeen bool) {
 			until := min(p.end, block+revealStepBlocks)
 			stepCtx, cancel := context.WithTimeout(ctx, time.Duration(until-block)*p.blockTime())
 			done, err := p.step(stepCtx, block)
-			bounded := until < p.end && ctx.Err() == nil && errors.Is(stepCtx.Err(), context.DeadlineExceeded)
+			// the step's own deadline ended it; an error of the step
+			// that matches context.DeadlineExceeded while stepCtx was
+			// live, such as an endpoint's dial timeout, is the
+			// endpoint's and not the phase's
+			stepTimedOut := errors.Is(stepCtx.Err(), context.DeadlineExceeded)
+			bounded := until < p.end && ctx.Err() == nil && stepTimedOut
 			cancel()
 			switch {
 			case err != nil && bounded && errors.Is(err, context.DeadlineExceeded):
 				p.logger.Debug(p.name+" not mined within the step; checking it again", "round", p.round)
-			case err != nil && (ctx.Err() != nil || (until == p.end && errors.Is(err, context.DeadlineExceeded))):
+			case err != nil && (ctx.Err() != nil || (until == p.end && stepTimedOut && errors.Is(err, context.DeadlineExceeded))):
 				// the phase ended the step, not a failure of the step;
 				// the outcome is logged once at the phase's end (#847)
 				p.logger.Debug(p.name+" step ended with the phase", "round", p.round, "error", err)
@@ -484,6 +489,13 @@ func (r *Revealer) sendInPhase(ctx context.Context, name string, round, end uint
 			tx.finish(mined, nil)
 			return tx.result(ctx, false)
 		}
+		if newest.err == nil && newest.state == transaction.TxReverted {
+			// reverted after the last step looked: a definite outcome,
+			// as at a step
+			txHash := tx.newest()
+			tx.finish(txHash, fmt.Errorf("%w: %s", transaction.ErrTransactionReverted, txHash))
+			return tx.result(ctx, false)
+		}
 	}
 
 	ended := endSeen
@@ -601,8 +613,6 @@ func statusName(st transaction.TxState) string {
 		return "not_found"
 	case transaction.TxCancelled:
 		return "cancelled"
-	case transaction.TxReverted:
-		return "reverted"
 	}
 	return unknownValue
 }
