@@ -480,3 +480,49 @@ func TestRecentTipAtReplacement(t *testing.T) {
 		t.Fatalf("%d fee history reads for a send and a replacement in one block, want 1", calls)
 	}
 }
+
+// IncludedTip is the median of the per-block 10th-percentile tips without
+// the margin a send adds; in a block where a send read the fee history it
+// makes no second eth_feeHistory call; a history error is returned
+// (#847 test 15).
+func TestIncludedTip(t *testing.T) {
+	t.Parallel()
+
+	c := &historyChain{tip: big.NewInt(1)}
+	// 20 blocks, 10th percentiles 1..20 shuffled: median (10+11)/2 = 10
+	rewards := make([]*big.Int, 20)
+	for i := range rewards {
+		rewards[i] = big.NewInt(int64((i*7)%20 + 1))
+	}
+	c.setRewardList(rewards)
+	svc := newHistoryService(t, c)
+
+	got, err := svc.IncludedTip(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Cmp(big.NewInt(10)) != 0 {
+		t.Fatalf("included tip %s, want the median 10 without the margin", got)
+	}
+
+	c.setRewards(big.NewInt(1_000_000))
+	if _, err := svc.Send(context.Background(), historyRequest(true), 0); err != nil {
+		t.Fatal(err)
+	}
+	calls := c.historyCalls()
+	got, err = svc.IncludedTip(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := c.historyCalls() - calls; n != 0 {
+		t.Fatalf("%d eth_feeHistory calls in the send's block, want none", n)
+	}
+	if got.Cmp(big.NewInt(1_000_000)) != 0 {
+		t.Fatalf("included tip %s, want 1000000", got)
+	}
+
+	c.setHistoryErr(errors.New("method not found"))
+	if got, err := svc.IncludedTip(context.Background()); err == nil {
+		t.Fatalf("included tip %s, want the history error", got)
+	}
+}

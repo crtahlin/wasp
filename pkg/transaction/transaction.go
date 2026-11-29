@@ -247,6 +247,12 @@ type Service interface {
 	// history is read at most once per block, shared with the sends and
 	// replacements (#796).
 	RaiseTipFromHistory(ctx context.Context, tip *big.Int) *big.Int
+	// IncludedTip returns the median over the latest historyTipBlocks
+	// blocks of each block's historyTipPercentile included tip, without
+	// the margin a send adds. It shares the per-block fee history read of
+	// the sends: in a block where one has read it, no eth_feeHistory call
+	// is made (#847).
+	IncludedTip(ctx context.Context) (*big.Int, error)
 	// TransactionStatus looks the transaction up on chain. It does not
 	// check whether the backend is synced; a caller acting on TxNotFound
 	// checks that with IsSynced.
@@ -1026,6 +1032,11 @@ func (t *transactionService) TransactionFee(ctx context.Context, txHash common.H
 func (t *transactionService) UnwrapABIError(ctx context.Context, req *TxRequest, err error, abiErrors map[string]abi.Error) error {
 	if err == nil {
 		return nil
+	}
+	if ctx.Err() != nil {
+		// a call with an ended context can only fail, and its failure
+		// names the endpoint, not the cause (#847)
+		return err
 	}
 
 	_, cErr := t.Call(ctx, req)
