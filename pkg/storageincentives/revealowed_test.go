@@ -5,7 +5,9 @@
 package storageincentives
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"slices"
 	"sync"
@@ -16,6 +18,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethersphere/bee/v2/pkg/log"
 	"github.com/ethersphere/bee/v2/pkg/statestore/mock"
+	"github.com/ethersphere/bee/v2/pkg/swarm"
 	"github.com/ethersphere/bee/v2/pkg/transaction"
 	transactionmock "github.com/ethersphere/bee/v2/pkg/transaction/mock"
 )
@@ -384,4 +387,92 @@ func TestRevealOwedWhenCommitLookupFails(t *testing.T) {
 			t.Fatalf("nonce reads %v, cancellations %v; want none", o.chain.nonceBlocks, o.lateCancels())
 		}
 	})
+}
+
+// oldRoundData is RoundData as a build before #845 stored it: no CommitTxs
+// and no CommitConfirmed.
+type oldRoundData struct {
+	CommitKey       []byte
+	SampleData      *SampleData
+	HasRevealed     bool
+	CommitTx        common.Hash
+	RevealTxs       []common.Hash
+	RevealSentBlock uint64
+}
+
+// Round data written by an older build, which kept only the newest commit
+// hash (CommitTx), is read through the real state store, and the reveal
+// decision uses that hash: a reverted commit is not owed and nothing is
+// sent; a mined one is revealed; a pending one whose nonce is unused at
+// the last commit block is not owed and is cancelled (#845).
+func TestRevealDecisionOnOlderRoundData(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name   string
+		state  transaction.TxState
+		steps  int
+		reveal bool
+		cancel bool
+	}{
+		{"reverted", transaction.TxReverted, 1, false, false},
+		{"mined", transaction.TxMined, 1, true, false},
+		{"pending, nonce unused", transaction.TxPending, 2, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				commitTx := common.Hash{0xc0, 0x77}
+				sample := &SampleData{ReserveSampleHash: swarm.NewAddress(make([]byte, swarm.HashSize)), StorageRadius: 1}
+				old, err := json.Marshal(map[string]any{
+					"Reward": 0, "Fees": 0,
+					"RoundData": map[string]oldRoundData{
+						"0": {SampleData: sample},
+						"1": {CommitKey: []byte("key"), CommitTx: commitTx},
+					},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if bytes.Contains(old, []byte("CommitTxs")) || bytes.Contains(old, []byte("CommitConfirmed")) {
+					t.Fatal("the stored data is not in the older format")
+				}
+				store := mock.NewStateStore()
+				if err := store.Put(redistributionStatusKey, json.RawMessage(old)); err != nil {
+					t.Fatal(err)
+				}
+
+				txs := newFakeTxs()
+				txs.set(commitTx, tc.state)
+				txs.nonces[commitTx] = owedCommitNonce
+				var cancels []common.Hash
+				txs.extra = []transactionmock.Option{transactionmock.WithCancelLateLotteryFunc(func(_ context.Context, h common.Hash, _ uint64, _ string) (common.Hash, error) {
+					cancels = append(cancels, h)
+					return common.Hash{0xcc}, nil
+				})}
+				chain := newFakeChain(owedRevealStart + commitSettleBlocks)
+				chain.setNonceAt(func(uint64) (uint64, error) { return owedCommitNonce, nil })
+				f := newRevealFixture(t, store, chain, txs)
+				if _, ok := f.state().CommitKey(owedRound); !ok {
+					t.Fatal("the older round data was not loaded")
+				}
+
+				var done bool
+				for i := range tc.steps {
+					if i > 0 {
+						time.Sleep(testBlockTime)
+					}
+					done, _ = f.revealer.Reveal(context.Background(), owedRound)
+				}
+				_, reveals := f.contract.counts()
+				_, hasKey := f.state().CommitKey(owedRound)
+				if !done || (reveals == 1) != tc.reveal || hasKey != tc.reveal {
+					t.Fatalf("done %v, reveals %d, key kept %v; want reveal %v", done, reveals, hasKey, tc.reveal)
+				}
+				if tc.cancel != (len(cancels) == 1 && cancels[0] == commitTx) || (!tc.cancel && len(cancels) != 0) {
+					t.Fatalf("cancellations %v, want cancel of %s: %v", cancels, commitTx, tc.cancel)
+				}
+			})
+		})
+	}
 }

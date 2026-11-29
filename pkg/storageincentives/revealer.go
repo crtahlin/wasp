@@ -721,6 +721,9 @@ func (r *Revealer) commitOnChain(ctx context.Context, round uint64) (commitCheck
 	if r.commitInProgress(round) {
 		return commitRecheck, commitTx, 0
 	}
+	// Deliberately before the newest commit's status: a listed commit
+	// that cannot be looked up may be the mined one, so a failed lookup
+	// wins over a reverted newest status, erring toward a reveal.
 	if failed {
 		delete(r.commitGoneAt, round)
 		return commitPossible, commitTx, 0
