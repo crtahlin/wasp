@@ -547,8 +547,8 @@ func (a *Agent) handleClaim(ctx context.Context, round uint64) error {
 		// the same
 		a.logger.Info("round already claimed; the reward goes to the winner whoever sent the claim", "round", round)
 		return nil
-	case errors.Is(err, errRoundLongRevert):
-		// logged once by the claim loop
+	case errors.Is(err, errRoundLongRevert), errors.Is(err, errNotMinedInPhase), errors.Is(err, errNotSentInPhase):
+		// logged once by the claim loop (#851, #847)
 		a.metrics.ErrClaim.Inc()
 		return nil
 	case err != nil:
@@ -886,8 +886,9 @@ func (a *Agent) commit(ctx context.Context, sample SampleData, round uint64) err
 			return a.state.SetCommitConfirmed(round)
 		})
 	a.revealer.endCommit(round, err)
-	if errors.Is(err, errRoundLongRevert) {
-		// logged once by the commit loop; the round is not played
+	if errors.Is(err, errRoundLongRevert) || errors.Is(err, errNotMinedInPhase) || errors.Is(err, errNotSentInPhase) {
+		// logged once by the commit loop (#851, #847); the round is not
+		// played
 		a.metrics.ErrCommit.Inc()
 		return errSkipCommit
 	}

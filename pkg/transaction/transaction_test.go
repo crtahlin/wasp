@@ -1456,6 +1456,61 @@ func TestTransactionService_UnwrapABIError(t *testing.T) {
 	}
 }
 
+// With an ended context, UnwrapABIError makes no call and returns the
+// error unchanged: such a call can only fail, and its failure named the
+// endpoint in place of the cause (#847 test 13). A live context still adds
+// the revert reason, as TestTransactionService_UnwrapABIError checks.
+func TestUnwrapABIErrorEndedContext(t *testing.T) {
+	t.Parallel()
+
+	var calls int
+	svc, err := transaction.NewService(log.Noop, common.HexToAddress("0xddff"),
+		backendmock.New(
+			backendmock.WithCallContractFunc(func(ctx context.Context, _ ethereum.CallMsg, _ *big.Int) ([]byte, error) {
+				calls++
+				return nil, fmt.Errorf("%s %q: %w", "Post", "http://endpoint.test", ctx.Err())
+			}),
+		),
+		signermock.New(),
+		storemock.NewStateStore(),
+		big.NewInt(5),
+		monitormock.New(),
+		0,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	testutil.CleanupCloser(t, svc)
+
+	recipient := common.HexToAddress("0xbbbddd")
+	request := &transaction.TxRequest{To: &recipient, Data: []byte{1}, Value: big.NewInt(0)}
+	for _, end := range []struct {
+		name string
+		ctx  func() context.Context
+	}{
+		{"cancelled", func() context.Context {
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			return ctx
+		}},
+		{"deadline exceeded", func() context.Context {
+			ctx, cancel := context.WithDeadline(context.Background(), time.Unix(0, 0))
+			t.Cleanup(cancel)
+			return ctx
+		}},
+	} {
+		calls = 0
+		origin := fmt.Errorf("commit: %w", context.Canceled)
+		got := svc.UnwrapABIError(end.ctx(), request, origin, nil)
+		if calls != 0 {
+			t.Fatalf("%s: %d calls, want none", end.name, calls)
+		}
+		if got != origin { //nolint:errorlint // the same error, unchanged
+			t.Fatalf("%s: got %q, want the error unchanged", end.name, got)
+		}
+	}
+}
+
 // TestTransactionService_UnwrapABIError_ShortRevertData is a regression test
 // for SLICE-03: an RPC provider that returns empty ("0x") or malformed revert
 // data yields a buffer shorter than the 4-byte error selector. The ABI-error

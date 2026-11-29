@@ -140,6 +140,22 @@ func (t *transactionService) raiseTipFromHistory(ctx context.Context, floor *big
 	return bigMax(floor, tip)
 }
 
+// IncludedTip returns the median of the per-block included tips of the
+// latest historyTipBlocks blocks, without historyTipMarginPercent and
+// without the maxHistoryTip cap: what blocks included, not a price. It
+// reads the service's per-block fee history.
+func (t *transactionService) IncludedTip(ctx context.Context) (*big.Int, error) {
+	history, err := t.history.get(ctx, t.backend)
+	if err != nil {
+		return nil, err
+	}
+	values := rewardValues(history)
+	if len(values) == 0 {
+		return nil, errNoFeeHistory
+	}
+	return median(values), nil
+}
+
 // RaiseTipFromHistory returns the higher of tip and the history tip,
 // capped at maxHistoryTip, or tip when the history is unavailable. It
 // shares the service's per-block fee history read.
@@ -176,12 +192,7 @@ func historyTip(ctx context.Context, backend FeeHistoryBackend) (*big.Int, error
 // historyTipMarginPercent, rounded up. Every block counts, full or not;
 // a block without a reward is skipped.
 func historyTips(history *ethereum.FeeHistory) (tip, recent *big.Int, err error) {
-	values := make([]*big.Int, 0, len(history.Reward))
-	for _, reward := range history.Reward {
-		if len(reward) > 0 && reward[0] != nil {
-			values = append(values, reward[0])
-		}
-	}
+	values := rewardValues(history)
 	if len(values) == 0 {
 		return nil, nil, errNoFeeHistory
 	}
@@ -189,18 +200,36 @@ func historyTips(history *ethereum.FeeHistory) (tip, recent *big.Int, err error)
 	return medianWithMargin(values), recent, nil
 }
 
-// medianWithMargin is the median of values, the mean of the two middle
-// ones for an even count, plus historyTipMarginPercent, rounded up. It
-// leaves values as they are.
-func medianWithMargin(values []*big.Int) *big.Int {
+// rewardValues returns each block's reward at the read percentile,
+// skipping a block without one.
+func rewardValues(history *ethereum.FeeHistory) []*big.Int {
+	values := make([]*big.Int, 0, len(history.Reward))
+	for _, reward := range history.Reward {
+		if len(reward) > 0 && reward[0] != nil {
+			values = append(values, reward[0])
+		}
+	}
+	return values
+}
+
+// median is the median of values, the mean of the two middle ones for an
+// even count, rounded down. It leaves values as they are.
+func median(values []*big.Int) *big.Int {
 	sorted := slices.Clone(values)
 	slices.SortFunc(sorted, func(a, b *big.Int) int { return a.Cmp(b) })
 	n := len(sorted)
-	median := new(big.Int).Set(sorted[n/2])
+	m := new(big.Int).Set(sorted[n/2])
 	if n%2 == 0 {
-		median.Add(median, sorted[n/2-1])
-		median.Rsh(median, 1)
+		m.Add(m, sorted[n/2-1])
+		m.Rsh(m, 1)
 	}
+	return m
+}
+
+// medianWithMargin is the median of values plus historyTipMarginPercent,
+// rounded up. It leaves values as they are.
+func medianWithMargin(values []*big.Int) *big.Int {
+	median := median(values)
 	median.Mul(median, big.NewInt(100+historyTipMarginPercent))
 	median.Add(median, big.NewInt(99))
 	return median.Div(median, big.NewInt(100))

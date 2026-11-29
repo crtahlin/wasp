@@ -39,6 +39,7 @@ type transactionServiceMock struct {
 	replace              func(ctx context.Context, txHash common.Hash, beforeBroadcast transaction.BeforeBroadcastFunc) (common.Hash, error)
 	transactionStatus    func(ctx context.Context, txHash common.Hash) (transaction.TxState, error)
 	raiseTipFromHistory  func(ctx context.Context, tip *big.Int) *big.Int
+	includedTip          func(ctx context.Context) (*big.Int, error)
 }
 
 // SendWithHook calls the function set with WithSendWithHookFunc. Without
@@ -88,6 +89,15 @@ func (m *transactionServiceMock) RaiseTipFromHistory(ctx context.Context, tip *b
 		return m.raiseTipFromHistory(ctx, tip)
 	}
 	return tip
+}
+
+// IncludedTip calls the function set with WithIncludedTipFunc. Without
+// one it returns an error, as the service does without a fee history.
+func (m *transactionServiceMock) IncludedTip(ctx context.Context) (*big.Int, error) {
+	if m.includedTip != nil {
+		return m.includedTip(ctx)
+	}
+	return nil, errors.New("not implemented")
 }
 
 func (m *transactionServiceMock) Send(ctx context.Context, request *transaction.TxRequest, boostPercent int) (txHash common.Hash, err error) {
@@ -333,6 +343,12 @@ func WithTransactionStatusFunc(f func(ctx context.Context, txHash common.Hash) (
 func WithRaiseTipFromHistoryFunc(f func(ctx context.Context, tip *big.Int) *big.Int) Option {
 	return optionFunc(func(s *transactionServiceMock) {
 		s.raiseTipFromHistory = f
+	})
+}
+
+func WithIncludedTipFunc(f func(ctx context.Context) (*big.Int, error)) Option {
+	return optionFunc(func(s *transactionServiceMock) {
+		s.includedTip = f
 	})
 }
 

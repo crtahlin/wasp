@@ -22,6 +22,10 @@ var (
 	// errNotMinedInPhase: a commit or claim was sent but none of its
 	// transactions was mined before its phase ended.
 	errNotMinedInPhase = errors.New("not mined in its phase")
+	// errNotSentInPhase: a commit or claim of which no transaction was
+	// broadcast before its phase ended. It is returned together with
+	// transaction.ErrNotBroadcast (#847).
+	errNotSentInPhase = errors.New("not sent in its phase")
 	// errRoundLongRevert: a commit or claim was not sent because its gas
 	// estimate answered a revert that holds for the whole round (#851).
 	errRoundLongRevert = errors.New("the contract answers a revert for the whole round")
@@ -58,12 +62,18 @@ type phaseSteps struct {
 	after func(ctx context.Context)
 }
 
+// outcomeReadTimeout bounds, together, the reads made after a commit or a
+// claim's phase to decide and log its outcome (#847): they use a context
+// detached from the phase's, which may already be cancelled.
+const outcomeReadTimeout = 5 * time.Second
+
 // run takes steps until one is done, stop answers true, the phase ends or
-// ctx is done.
-func (p phaseSteps) run(ctx context.Context) {
+// ctx is done. It reports whether it returned because it read a block at
+// or after end.
+func (p phaseSteps) run(ctx context.Context) (endSeen bool) {
 	for {
 		if p.stop != nil && p.stop() {
-			return
+			return false
 		}
 
 		block, err := p.backend.BlockNumber(ctx)
@@ -71,21 +81,30 @@ func (p phaseSteps) run(ctx context.Context) {
 		case err != nil:
 			p.logger.Debug(p.name+": reading block number", "error", err)
 		case block >= p.end:
-			return
+			return true
 		case block >= p.start:
 			until := min(p.end, block+revealStepBlocks)
 			stepCtx, cancel := context.WithTimeout(ctx, time.Duration(until-block)*p.blockTime())
 			done, err := p.step(stepCtx, block)
-			bounded := until < p.end && ctx.Err() == nil && errors.Is(stepCtx.Err(), context.DeadlineExceeded)
+			// the step's own deadline ended it; an error of the step
+			// that matches context.DeadlineExceeded while stepCtx was
+			// live, such as an endpoint's dial timeout, is the
+			// endpoint's and not the phase's
+			stepTimedOut := errors.Is(stepCtx.Err(), context.DeadlineExceeded)
+			bounded := until < p.end && ctx.Err() == nil && stepTimedOut
 			cancel()
 			switch {
 			case err != nil && bounded && errors.Is(err, context.DeadlineExceeded):
 				p.logger.Debug(p.name+" not mined within the step; checking it again", "round", p.round)
+			case err != nil && (ctx.Err() != nil || (until == p.end && stepTimedOut && errors.Is(err, context.DeadlineExceeded))):
+				// the phase ended the step, not a failure of the step;
+				// the outcome is logged once at the phase's end (#847)
+				p.logger.Debug(p.name+" step ended with the phase", "round", p.round, "error", err)
 			case err != nil:
 				p.logger.Error(err, p.name+" failed, retrying at the next block", "round", p.round)
 			}
 			if done {
-				return
+				return false
 			}
 			if p.after != nil {
 				p.after(ctx)
@@ -98,7 +117,7 @@ func (p phaseSteps) run(ctx context.Context) {
 
 		select {
 		case <-ctx.Done():
-			return
+			return false
 		case <-time.After(p.blockTime()):
 		}
 	}
@@ -144,9 +163,17 @@ type phaseTx struct {
 
 	revertLog revertLog // the estimate reverts logged in the phase
 
-	block     uint64        // the block of the current step
-	txs       []common.Hash // sent, oldest first
-	sentBlock uint64        // the block the newest was sent at
+	block          uint64        // the block of the current step
+	txs            []common.Hash // sent, oldest first
+	sentBlock      uint64        // the block the newest was sent at
+	firstSentBlock uint64        // the block the first was sent at
+
+	// sendErr is the error the newest broadcast returned, or nil (#847).
+	sendErr error
+	// attempts counts the first-send attempts, and lastSendErr keeps the
+	// last one's error, while nothing is listed (#847).
+	attempts    int
+	lastSendErr error
 
 	done  bool
 	mined common.Hash
@@ -159,6 +186,9 @@ func (p *phaseTx) listSent(txHash common.Hash) error {
 		if err := p.beforeBroadcast(txHash); err != nil {
 			return err
 		}
+	}
+	if len(p.txs) == 0 {
+		p.firstSentBlock = p.block
 	}
 	p.txs = append(p.txs, txHash)
 	p.sentBlock = p.block
@@ -182,7 +212,19 @@ func (p *phaseTx) step(ctx context.Context, block uint64) (bool, error) {
 	p.block = block
 
 	if len(p.txs) == 0 {
+		p.attempts++
 		txHash, err := p.send(ctx, p.listSent)
+		if len(p.txs) == 0 {
+			p.lastSendErr = err
+		} else {
+			// listed by this send: keep its send error, not the
+			// receipt wait's
+			p.sendErr = nil
+			var se *redistribution.SendError
+			if errors.As(err, &se) {
+				p.sendErr = se.Err
+			}
+		}
 		switch {
 		case err == nil:
 			p.finish(txHash, nil)
@@ -230,19 +272,19 @@ func (p *phaseTx) step(ctx context.Context, block uint64) (bool, error) {
 			return false, nil
 		}
 		p.logger.Info(p.name+": replacing a pending transaction with raised fees", "tx", newest)
-		_, err := p.txService.ReplaceTransaction(ctx, newest, p.listSent)
-		return false, err
+		return false, p.replace(ctx, newest)
 	case transaction.TxNotFound:
 		if !p.synced(ctx) {
 			return false, nil
 		}
 		if aged || feeAtRisk(ctx, p.txService, p.backend, newest) {
 			p.logger.Info(p.name+": replacing a lost transaction with raised fees", "tx", newest)
-			_, err := p.txService.ReplaceTransaction(ctx, newest, p.listSent)
-			return false, err
+			return false, p.replace(ctx, newest)
 		}
 		p.logger.Info(p.name+": rebroadcasting a lost transaction", "tx", newest)
-		return false, p.txService.RebroadcastTransaction(ctx, newest)
+		err = p.txService.RebroadcastTransaction(ctx, newest)
+		p.sendErr = err
+		return false, err
 	case transaction.TxCancelled:
 		if !p.synced(ctx) {
 			return false, nil
@@ -267,6 +309,17 @@ func (p *phaseTx) step(ctx context.Context, block uint64) (bool, error) {
 		return true, nil
 	}
 	return false, nil
+}
+
+// replace sends a replacement of newest with raised fees. A replacement
+// that was listed becomes the newest, and its send error, or nil, is kept.
+func (p *phaseTx) replace(ctx context.Context, newest common.Hash) error {
+	listed := len(p.txs)
+	_, err := p.txService.ReplaceTransaction(ctx, newest, p.listSent)
+	if len(p.txs) > listed {
+		p.sendErr = err
+	}
+	return err
 }
 
 // estimateReverted ends or continues the transaction after its first send
@@ -356,13 +409,21 @@ func (p *phaseTx) synced(ctx context.Context) bool {
 
 // result is the mined hash, or the newest sent hash with the reason none
 // was mined; an error wrapping transaction.ErrNotBroadcast when nothing was
-// sent.
-func (p *phaseTx) result(ctx context.Context) (common.Hash, error) {
+// sent. phaseEnded is true when the outcome was logged at the phase's end:
+// the error then wraps errNotMinedInPhase, or errNotSentInPhase, also when
+// ctx was cancelled.
+func (p *phaseTx) result(ctx context.Context, phaseEnded bool) (common.Hash, error) {
 	if p.done {
 		if p.err == nil {
 			return p.mined, nil
 		}
 		return p.newest(), p.err
+	}
+	if phaseEnded {
+		if len(p.txs) == 0 {
+			return common.Hash{}, fmt.Errorf("%s: %w: %w", p.name, errNotSentInPhase, transaction.ErrNotBroadcast)
+		}
+		return p.newest(), fmt.Errorf("%s: %w", p.name, errNotMinedInPhase)
 	}
 	cause := errNotMinedInPhase
 	if err := ctx.Err(); err != nil {
@@ -402,7 +463,7 @@ func (r *Revealer) sendInPhase(ctx context.Context, name string, round, end uint
 		beforeBroadcast: beforeBroadcast,
 		onConfirmed:     onConfirmed,
 	}
-	phaseSteps{
+	endSeen := phaseSteps{
 		backend:   r.backend,
 		blockTime: r.blockTime,
 		logger:    r.logger,
@@ -411,11 +472,158 @@ func (r *Revealer) sendInPhase(ctx context.Context, name string, round, end uint
 		end:       end,
 		step:      tx.step,
 	}.run(ctx)
-	if !tx.done && len(tx.txs) > 0 && ctx.Err() == nil {
-		// mined in the phase's last blocks, after the last step looked
-		if mined, _, _ := scanSent(ctx, tx.txService, tx.txs); mined != (common.Hash{}) {
+	if tx.done {
+		return tx.result(ctx, false)
+	}
+
+	// The phase context may be cancelled already: the outcome is then
+	// read with a detached one, not persistent, bounded by
+	// outcomeReadTimeout. The line's own reads always use it, so a hung
+	// endpoint delays the line by at most that.
+	octx, cancel := context.WithTimeout(transaction.WithPersistentCalls(context.WithoutCancel(ctx), 0), outcomeReadTimeout)
+	defer cancel()
+
+	var newest newestStatus
+	if len(tx.txs) > 0 {
+		// mined in the phase's last blocks, after the last step looked.
+		// While the phase context is live the scan uses it, with its
+		// persistent calls, as the steps do; a scan it cut short is
+		// made again with the detached context.
+		var mined common.Hash
+		if ctx.Err() == nil {
+			mined, newest = tx.finalScan(ctx)
+		}
+		if mined == (common.Hash{}) && ctx.Err() != nil {
+			mined, newest = tx.finalScan(octx)
+		}
+		if mined != (common.Hash{}) {
 			tx.finish(mined, nil)
+			return tx.result(ctx, false)
+		}
+		if newest.err == nil && newest.state == transaction.TxReverted {
+			// reverted after the last step looked: a definite outcome,
+			// as at a step
+			txHash := tx.newest()
+			tx.finish(txHash, fmt.Errorf("%w: %s", transaction.ErrTransactionReverted, txHash))
+			return tx.result(ctx, false)
 		}
 	}
-	return tx.result(ctx)
+
+	ended := endSeen
+	if !ended {
+		block, err := r.backend.BlockNumber(octx)
+		ended = err == nil && block >= end
+	}
+	if !ended {
+		// stopping within the phase, or the end could not be read
+		return tx.result(ctx, false)
+	}
+	tx.logOutcome(octx, end, r.blocksPerRound, newest)
+	return tx.result(ctx, true)
+}
+
+// newestStatus is what the final scan read for the newest listed hash.
+type newestStatus struct {
+	state transaction.TxState
+	err   error
+}
+
+// finalScan looks every listed transaction up once and returns one that
+// is mined, or zero, with what the lookup of the newest answered.
+func (p *phaseTx) finalScan(ctx context.Context) (mined common.Hash, newest newestStatus) {
+	last := len(p.txs) - 1
+	for i, txHash := range p.txs {
+		st, err := p.txService.TransactionStatus(ctx, txHash)
+		if i == last {
+			newest = newestStatus{state: st, err: err}
+		}
+		if err == nil && st == transaction.TxMined {
+			return txHash, newest
+		}
+	}
+	return common.Hash{}, newest
+}
+
+// unknownValue is logged for a value of the outcome line that could not
+// be read.
+const unknownValue = "unknown"
+
+// logOutcome logs, once, a commit or claim whose phase ended with none of
+// its transactions mined (#847): one sent and not mined, with its price
+// against the chain's, or one never sent, with the last attempt's error.
+// A commit not mined is a warning: the round is lost, and no reveal is
+// sent for it. A claim not mined, and a transaction never sent, are
+// errors.
+func (p *phaseTx) logOutcome(ctx context.Context, end, blocksPerRound uint64, newest newestStatus) {
+	if len(p.txs) == 0 {
+		p.logger.Error(p.lastSendErr, fmt.Sprintf("%s not sent in the %s phase", p.name, p.name), "round", p.round, "attempts", p.attempts)
+		return
+	}
+
+	txHash := p.newest()
+	var nonce, tip, feeCap, baseFee, included any = unknownValue, unknownValue, unknownValue, unknownValue, unknownValue
+	if stored, err := p.txService.StoredTransaction(txHash); err == nil {
+		nonce = stored.Nonce
+		if stored.GasTipCap != nil {
+			tip = stored.GasTipCap
+		}
+		if stored.GasFeeCap != nil {
+			feeCap = stored.GasFeeCap
+		}
+	}
+	if end > 0 {
+		if header, err := p.backend.HeaderByNumber(ctx, new(big.Int).SetUint64(end-1)); err == nil && header != nil && header.BaseFee != nil {
+			baseFee = header.BaseFee
+		}
+	}
+	if v, err := p.txService.IncludedTip(ctx); err == nil && v != nil {
+		included = v
+	}
+	status := unknownValue
+	if newest.err == nil {
+		status = statusName(newest.state)
+	}
+	if blocksPerRound == 0 {
+		blocksPerRound = 1
+	}
+
+	kv := []any{
+		"round", p.round,
+		"tx", txHash,
+		"nonce", nonce,
+		"tip", tip,
+		"fee_cap", feeCap,
+		"base_fee", baseFee,
+		"included_tip_p10", included,
+		"sent_at_phase_block", p.firstSentBlock % blocksPerRound,
+		"last_sent_at_phase_block", p.sentBlock % blocksPerRound,
+		"replacements", len(p.txs) - 1,
+		"status", status,
+	}
+	if p.sendErr != nil {
+		kv = append(kv, "send_error", p.sendErr)
+	}
+	if newest.err != nil {
+		kv = append(kv, "read_error", newest.err)
+	}
+	msg := fmt.Sprintf("%s sent but not mined by the end of the %s phase", p.name, p.name)
+	if p.name == commit.String() {
+		p.logger.Warning(msg, kv...)
+		return
+	}
+	p.logger.Error(nil, msg, kv...)
+}
+
+// statusName is the outcome line's name for the newest transaction's
+// state.
+func statusName(st transaction.TxState) string {
+	switch st {
+	case transaction.TxPending:
+		return "pending"
+	case transaction.TxNotFound:
+		return "not_found"
+	case transaction.TxCancelled:
+		return "cancelled"
+	}
+	return unknownValue
 }
