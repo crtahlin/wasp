@@ -178,6 +178,9 @@ type StoredTransaction struct {
 	// TipFromHistory is TxRequest.TipFromHistory, kept by its
 	// replacements, so a replacement is priced as the original was.
 	TipFromHistory bool
+	// MinBaseFeeMultiple is TxRequest.MinBaseFeeMultiple, kept by its
+	// replacements, so a replacement keeps the original's headroom.
+	MinBaseFeeMultiple uint64
 	// CancelReason is set on a cancellation the node sent itself:
 	// CancelReasonReveal for one that protects a reveal.
 	CancelReason string
@@ -436,6 +439,9 @@ func (t *transactionService) SendWithHook(ctx context.Context, request *TxReques
 		description:    request.Description,
 		selfReplacing:  request.SelfReplacing,
 		tipFromHistory: request.TipFromHistory,
+		// stored as requested; whether it applies is decided at each
+		// signing, as in prepareTransaction
+		minBaseFeeMultiple: request.MinBaseFeeMultiple,
 	}, beforeBroadcast)
 }
 
@@ -448,6 +454,8 @@ type storeMeta struct {
 	selfReplacing  bool
 	tipFromHistory bool
 	cancelReason   string
+	// minBaseFeeMultiple is StoredTransaction.MinBaseFeeMultiple.
+	minBaseFeeMultiple uint64
 }
 
 // storeTransaction stores the signed transaction, its bytes included, and
@@ -475,6 +483,8 @@ func (t *transactionService) storeTransaction(signedTx *types.Transaction, meta 
 		SelfReplacing:  meta.selfReplacing,
 		TipFromHistory: meta.tipFromHistory,
 		CancelReason:   meta.cancelReason,
+		// missing, and so 0, on a transaction stored by an older build
+		MinBaseFeeMultiple: meta.minBaseFeeMultiple,
 	})
 	if err != nil {
 		return err
@@ -822,6 +832,11 @@ func (t *transactionService) ReplaceTransaction(ctx context.Context, txHash comm
 	}
 	gasFeeCap = bigMax(gasFeeCap, bumped(stored.GasFeeCap))
 	gasTipCap = bigMax(gasTipCap, bumped(stored.GasTipCap))
+	if gasPrice == nil && stored.MinBaseFeeMultiple > 0 {
+		// keep the original's headroom over the latest base fee, with
+		// the tip that is signed (#854)
+		gasFeeCap = t.raiseFeeCap(ctx, gasFeeCap, gasTipCap, stored.MinBaseFeeMultiple)
+	}
 	gasFeeCap = bigMax(gasFeeCap, gasTipCap)
 
 	signedTx, err := t.signer.SignTx(types.NewTx(&types.DynamicFeeTx{
@@ -844,6 +859,8 @@ func (t *transactionService) ReplaceTransaction(ctx context.Context, txHash comm
 		replaces:       txHash,
 		selfReplacing:  stored.SelfReplacing,
 		tipFromHistory: stored.TipFromHistory,
+		// a replacement of a replacement keeps it too
+		minBaseFeeMultiple: stored.MinBaseFeeMultiple,
 	}, beforeBroadcast)
 }
 
