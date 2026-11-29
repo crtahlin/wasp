@@ -335,3 +335,53 @@ func TestRevealNotOwedCancellation(t *testing.T) {
 		})
 	}
 }
+
+// While a commit of the round is in progress, a commit that otherwise
+// reads as not owed (pending, nonce unused, settled heads) is checked again
+// at the next block: the key is kept, nothing is cancelled or revealed, and
+// the nonce is not read (#845, the in-progress rule).
+func TestRevealNoDecisionWhileCommitInProgress(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		o, _ := newOwedFixture(t, owedRevealStart+commitSettleBlocks, atNonceUnused, transaction.TxPending)
+		o.revealer.commitGate.Lock()
+		o.revealer.inProgress[owedRound] = struct{}{}
+		o.revealer.commitGate.Unlock()
+
+		if done := o.step(t, 3); done {
+			t.Fatal("a decision while the commit is in progress")
+		}
+		if !o.hasKey() || o.reveals() != 0 || len(o.lateCancels()) != 0 || len(o.chain.nonceBlocks) != 0 {
+			t.Fatalf("key kept %v, reveals %d, cancellations %v, nonce reads %v; want no decision",
+				o.hasKey(), o.reveals(), o.lateCancels(), o.chain.nonceBlocks)
+		}
+		if got := gaugeValue(t, o.revealer.metrics.RevealNotOwed); got != 0 {
+			t.Fatalf("reveal_not_owed %v, want 0", got)
+		}
+	})
+}
+
+// A listed commit whose lookup fails may be the mined one: the commit is
+// possibly on chain and the reveal is sent at once, without reading the
+// newest commit's status further or the nonce, although the newest reads
+// as pending and the nonce at the last commit block as unused (#845, the
+// failed-lookup rule of the scan).
+func TestRevealOwedWhenCommitLookupFails(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		o, commits := newOwedFixture(t, owedRevealStart+commitSettleBlocks, atNonceUnused,
+			transaction.TxPending, transaction.TxPending)
+		o.txs.mu.Lock()
+		o.txs.lookupErrs = map[common.Hash]error{commits[0]: errors.New("rpc down")}
+		o.txs.mu.Unlock()
+
+		if done := o.step(t, 1); !done || o.reveals() != 1 || !o.hasKey() {
+			t.Fatalf("done %v, reveals %d, key kept %v; want one reveal at once", done, o.reveals(), o.hasKey())
+		}
+		if len(o.chain.nonceBlocks) != 0 || len(o.lateCancels()) != 0 {
+			t.Fatalf("nonce reads %v, cancellations %v; want none", o.chain.nonceBlocks, o.lateCancels())
+		}
+	})
+}

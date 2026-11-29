@@ -486,8 +486,10 @@ func (a *Agent) handleClaim(ctx context.Context, round uint64) error {
 	txHash, err := a.claim(ctx, round, proofs)
 	switch {
 	case errors.Is(err, errClaimedByOther):
-		// claim() pays winner.owner whoever sends it (#851)
-		a.logger.Info("round already claimed by another transaction; the reward goes to the winner whoever sent it", "round", round)
+		// claim() pays winner.owner whoever sends it (#851); after a
+		// restart in the claim phase the node's own mined claim answers
+		// the same
+		a.logger.Info("round already claimed; the reward goes to the winner whoever sent the claim", "round", round)
 		return nil
 	case errors.Is(err, errRoundLongRevert):
 		// logged once by the claim loop

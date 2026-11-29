@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/big"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -22,6 +23,7 @@ import (
 	"github.com/ethersphere/bee/v2/pkg/storageincentives/redistribution"
 	"github.com/ethersphere/bee/v2/pkg/storer"
 	"github.com/ethersphere/bee/v2/pkg/swarm"
+	"github.com/ethersphere/bee/v2/pkg/transaction"
 	"github.com/ethersphere/bee/v2/pkg/util/testutil"
 )
 
@@ -163,7 +165,9 @@ func TestCommitRoundLongRevert(t *testing.T) {
 // Test 17, the freeze case: a commit whose estimate answers
 // AlreadyCommitted(): no commit sent, the key kept, CommitConfirmed
 // stored, ErrCommit 0, the round played; in the reveal phase the node
-// reveals with that key although no listed commit is mined.
+// reveals with that key although its listed commit is not mined and its
+// nonce reads unused at the last commit block, so only the confirmation
+// makes the reveal owed.
 func TestCommitAlreadyCommittedKeepsKey(t *testing.T) {
 	t.Parallel()
 
@@ -175,7 +179,9 @@ func TestCommitAlreadyCommittedKeepsKey(t *testing.T) {
 			}
 			return nil
 		})
-		h.chain.mineOnSign = func(int) bool { return true }
+		// the first signed transaction is the unmined commit listed
+		// below; the reveal after it is mined
+		h.chain.mineOnSign = func(n int) bool { return n > 1 }
 
 		if err := h.agent.handleCommit(roundCtx(t), 1); err != nil {
 			t.Fatalf("handleCommit: %v", err)
@@ -194,13 +200,25 @@ func TestCommitAlreadyCommittedKeepsKey(t *testing.T) {
 			t.Fatalf("last played round %d, want 1", st.LastPlayedRound)
 		}
 
-		time.Sleep(time.Duration(ptRevealStart-h.chain.chain.block()) * testBlockTime)
+		// A listed commit that no block includes, whose nonce stays
+		// unused at the last commit block (the fake chain answers 0): on
+		// its own, not owed.
+		to := common.HexToAddress("0x1234")
+		listed, err := h.agent.revealer.txService.Send(context.Background(), &transaction.TxRequest{To: &to, Value: big.NewInt(0), GasLimit: 21_000}, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := h.state.SetCommitTx(1, listed); err != nil {
+			t.Fatal(err)
+		}
+
+		time.Sleep(time.Duration(ptRevealStart+commitSettleBlocks-h.chain.chain.block()) * testBlockTime)
 		if !h.agent.revealer.revealUntil(roundCtx(t), 1) {
 			t.Fatal("not revealed")
 		}
 		signed := h.chain.signedTxs()
-		if len(signed) != 1 || !bytes.Contains(signed[0].tx.Data(), key) {
-			t.Fatalf("signed %d, want one reveal with the stored key", len(signed))
+		if len(signed) != 2 || !bytes.Contains(signed[1].tx.Data(), key) {
+			t.Fatalf("signed %d, want the listed commit and one reveal with the stored key", len(signed))
 		}
 	})
 }
@@ -246,7 +264,7 @@ func TestClaimAlreadyClaimed(t *testing.T) {
 		if n := len(h.chain.signedTxs()); n != 0 || h.chain.estimateCalls != 1 {
 			t.Fatalf("signed %d, estimates %d; want none and one", n, h.chain.estimateCalls)
 		}
-		if n := lines(logs, levelInfo, "round already claimed by another transaction; the reward goes to the winner whoever sent it"); n != 1 {
+		if n := lines(logs, levelInfo, "round already claimed; the reward goes to the winner whoever sent the claim"); n != 1 {
 			t.Fatalf("claimed line logged %d times\n%s", n, logs)
 		}
 		if n := lines(logs, "claimed win"); n != 0 {
