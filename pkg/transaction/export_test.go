@@ -64,3 +64,5 @@ func WatchdogMetrics(s Service) WatchdogMetricSet {
 
 // StoredTransactionPrefix is the state store prefix of stored transactions.
 const StoredTransactionPrefix = storedTransactionPrefix
+
+var PendingTransactionKey = pendingTransactionKey

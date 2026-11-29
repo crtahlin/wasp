@@ -28,6 +28,13 @@
 // ends, as on main; the reveal keeps its fee cap of four times the base
 // fee and its replacement loop, as on main.
 //
+// Since #854 a replacement keeps the stored fee-cap multiple, so this
+// build's reveal replacements are priced at four times the latest base
+// fee plus the tip, as main's are from that change on. Before #854 main
+// priced them at twice the base fee plus the tip, at least the stored
+// values plus 12 %; a figure this build gave before #854 is reproducible
+// only from a commit before it.
+//
 // Time is simulated (testing/synctest), so the program runs under
 // testing.Main and prints a PASS line at the end. It is built only with
 // the replay build tag:
