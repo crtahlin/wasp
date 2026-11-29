@@ -44,6 +44,8 @@ var (
 	errRevertWithData = estimateAnswerError{code: 3, msg: "execution reverted", data: "0x039f2e18"}
 	// as some endpoints answer a revert: no code 3, no data
 	errRevertByMessage = estimateAnswerError{code: -32000, msg: "execution reverted"}
+	// code 3 alone, with a message that does not say "execution reverted"
+	errRevertByCode = estimateAnswerError{code: 3, msg: "VM Exception while processing transaction: revert"}
 )
 
 // estimateService is a transaction service whose gas estimate answers
@@ -99,6 +101,7 @@ func TestEstimateRevertNotSent(t *testing.T) {
 	}{
 		{"code 3 with revert data", errRevertWithData},
 		{"code -32000, execution reverted", errRevertByMessage},
+		{"code 3 without execution reverted", errRevertByCode},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
