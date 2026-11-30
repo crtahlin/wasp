@@ -103,3 +103,70 @@ func TestCommittedDepthsBeforeFirstPass(t *testing.T) {
 		t.Fatal("a reading before the first pass")
 	}
 }
+
+// nearReserve is the mock reserve with only the listed peers within the
+// storage radius, so neighbours and all peers differ.
+type nearReserve struct {
+	*mockstorer.ReserveStore
+	near map[string]bool
+}
+
+func (r *nearReserve) IsWithinStorageRadius(addr swarm.Address) bool {
+	return r.near[addr.ByteString()]
+}
+
+// TestCommittedDepthsNeighboursAndPeers checks that the neighbour counts
+// come from the peers within the storage radius only, and the peer counts
+// from all peers (wasp #822): four neighbours, three of them at 11, and
+// four peers further away at 10, so the network agrees on 10 with five.
+func TestCommittedDepthsNeighboursAndPeers(t *testing.T) {
+	t.Parallel()
+
+	neighbours := []peer{
+		depthPeer(t, "full", 11), depthPeer(t, "full", 11), depthPeer(t, "full", 11),
+		depthPeer(t, "full", 10),
+	}
+	others := []peer{
+		depthPeer(t, "full", 10), depthPeer(t, "full", 10), depthPeer(t, "full", 10), depthPeer(t, "full", 10),
+	}
+	statusM := &statusMock{make(map[string]peer)}
+	reserve := &nearReserve{
+		ReserveStore: mockstorer.NewReserve(mockstorer.WithRadius(10), mockstorer.WithCapacityDoubling(1)),
+		near:         make(map[string]bool),
+	}
+	addrs := make([]swarm.Address, 0, len(neighbours)+len(others))
+	for _, p := range neighbours {
+		reserve.near[p.addr.ByteString()] = true
+	}
+	for _, p := range append(neighbours, others...) {
+		addrs = append(addrs, p.addr)
+		statusM.peers[p.addr.ByteString()] = p
+	}
+	topM := topMock.NewTopologyDriver(topMock.WithPeers(addrs...))
+
+	service := salud.New(statusM, topM, reserve, log.Noop, stabilmock.NewSubscriber(true), "full", 0.8, 0.8)
+	testutil.CleanupCloser(t, service)
+
+	var (
+		r  storer.DepthReading
+		ok bool
+	)
+	if err := spinlock.Wait(time.Minute, func() bool { r, ok = service.CommittedDepths(); return ok }); err != nil {
+		t.Fatal("no reading after the first pass")
+	}
+	if r.Neighbourhood != 11 || r.Network != 10 {
+		t.Fatalf("depths %d and %d, want neighbourhood 11 and network 10", r.Neighbourhood, r.Network)
+	}
+	if r.Neighbours != 4 || r.Peers != 8 {
+		t.Fatalf("counts %+v: %d neighbours and %d peers, want 4 neighbours (within the radius) and 8 peers (all)", r, r.Neighbours, r.Peers)
+	}
+	if r.NeighboursAgreeing != 3 || r.PeersAgreeing != 5 {
+		t.Fatalf("counts %+v: %d neighbours and %d peers agreeing, want 3 neighbours at 11 and 5 peers at 10", r, r.NeighboursAgreeing, r.PeersAgreeing)
+	}
+	if g := gauge(t, service.Metrics(), "neighborhood_depth_peers"); g != 4 {
+		t.Fatalf("neighborhood_depth_peers %v, want 4", g)
+	}
+	if g := gauge(t, service.Metrics(), "neighborhood_depth_agreeing"); g != 3 {
+		t.Fatalf("neighborhood_depth_agreeing %v, want 3", g)
+	}
+}

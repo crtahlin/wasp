@@ -435,6 +435,25 @@ func TestRadiusLiftToFloor(t *testing.T) {
 	})
 }
 
+// The floor never goes below the minimum radius, and a neighbourhood depth
+// below the doubling does not wrap round: with N = 0 and d = 1 the floor is
+// the minimum radius, so a node there is neither lifted nor lowered.
+func TestRadiusFloorAtMinimumRadius(t *testing.T) {
+	t.Parallel()
+	st, stub, _ := startFloorCase(t, floorCase{
+		doubling: 1, fill: underHalf(), fn: constant(robust(0, 0), true),
+		opts: func(o *storer.Options) { o.MinimumStorageRadius = floorStart },
+	})
+	stub.waitCalls(t, warmupChecks+7)
+	allAt(t, stub.timeline(), floorStart)
+	if st.RadiusLiftTotal() != 0 {
+		t.Fatalf("radius_lift_total %v with N below d, want 0: the floor wrapped round", st.RadiusLiftTotal())
+	}
+	if st.RadiusFloorGauge() != floorStart {
+		t.Fatalf("radius_floor %v, want the minimum radius %d", st.RadiusFloorGauge(), floorStart)
+	}
+}
+
 // Test 8: without doubling the reporter is ignored; the fit check applies.
 func TestNoFloorWithoutDoubling(t *testing.T) {
 	t.Parallel()
