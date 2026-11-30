@@ -12,7 +12,6 @@ import (
 
 	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
-
 	"github.com/ethersphere/bee/v2/pkg/log"
 	"github.com/ethersphere/bee/v2/pkg/sctx"
 	"github.com/ethersphere/bee/v2/pkg/swarm"
@@ -22,11 +21,12 @@ import (
 const (
 	loggerName      = "redistributionContract"
 	BoostTipPercent = 50
-	// RevealBaseFeeMultiple is the reveal's fee cap in multiples of the
-	// latest base fee (plus the tip), against twice for other transactions:
-	// a reveal that is not included in its phase freezes the stake, and a
-	// cap of four times stays above a base fee rising through about 11 full
-	// blocks. The fee paid is unchanged (#793).
+	// RevealBaseFeeMultiple is the fee cap of a commit, reveal or claim in
+	// multiples of the latest base fee (plus the tip), against twice for
+	// other transactions: a lottery transaction that is not included in
+	// its phase loses the round or freezes the stake, and a cap of four
+	// times stays above a base fee rising through about 11 full blocks.
+	// The fee paid is unchanged (#793, #796).
 	RevealBaseFeeMultiple = 4
 )
 
@@ -34,10 +34,10 @@ type Contract interface {
 	ReserveSalt(context.Context) ([]byte, error)
 	IsPlaying(context.Context, uint8) (bool, error)
 	IsWinner(context.Context) (bool, error)
-	Claim(context.Context, ChunkInclusionProofs) (common.Hash, error)
-	// Commit and Reveal call beforeBroadcast (if not nil) with the signed
-	// hash after the transaction is stored and before it is sent; see
-	// transaction.Service.SendWithHook.
+	// Claim, Commit and Reveal call beforeBroadcast (if not nil) with the
+	// signed hash after the transaction is stored and before it is sent;
+	// see transaction.Service.SendWithHook.
+	Claim(ctx context.Context, proofs ChunkInclusionProofs, beforeBroadcast transaction.BeforeBroadcastFunc) (common.Hash, error)
 	Commit(ctx context.Context, obfusHash []byte, round uint64, beforeBroadcast transaction.BeforeBroadcastFunc) (common.Hash, error)
 	Reveal(ctx context.Context, storageDepth uint8, reserveCommitmentHash []byte, randomNonce []byte, beforeBroadcast transaction.BeforeBroadcastFunc) (common.Hash, error)
 	// CurrentRound returns the round the contract is in. The node computes
@@ -85,7 +85,7 @@ func (c *contract) IsPlaying(ctx context.Context, depth uint8) (bool, error) {
 
 	result, err := c.callTx(ctx, callData)
 	if err != nil {
-		return false, fmt.Errorf("IsPlaying: owner %v depth %d: %w", c.owner, depth, err)
+		return false, fmt.Errorf("IsPlaying: owner %v depth %d: %s%w", c.owner, depth, c.revertName(err), err)
 	}
 
 	results, err := c.incentivesContractABI.Unpack("isParticipatingInUpcomingRound", result)
@@ -105,7 +105,7 @@ func (c *contract) IsWinner(ctx context.Context) (isWinner bool, err error) {
 
 	result, err := c.callTx(ctx, callData)
 	if err != nil {
-		return false, fmt.Errorf("IsWinner: overlay %v : %w", common.BytesToHash(c.overlay.Bytes()), err)
+		return false, fmt.Errorf("IsWinner: overlay %v : %s%w", common.BytesToHash(c.overlay.Bytes()), c.revertName(err), err)
 	}
 
 	results, err := c.incentivesContractABI.Unpack("isWinner", result)
@@ -139,7 +139,7 @@ func (c *contract) CurrentRound(ctx context.Context) (uint64, error) {
 }
 
 // Claim sends a transaction to blockchain if a win is claimed.
-func (c *contract) Claim(ctx context.Context, proofs ChunkInclusionProofs) (common.Hash, error) {
+func (c *contract) Claim(ctx context.Context, proofs ChunkInclusionProofs, beforeBroadcast transaction.BeforeBroadcastFunc) (common.Hash, error) {
 	callData, err := c.incentivesContractABI.Pack("claim", proofs.A, proofs.B, proofs.C)
 	if err != nil {
 		return common.Hash{}, err
@@ -153,7 +153,8 @@ func (c *contract) Claim(ctx context.Context, proofs ChunkInclusionProofs) (comm
 		Value:                big.NewInt(0),
 		Description:          "claim win transaction",
 	}
-	txHash, err := c.sendAndWait(ctx, request, BoostTipPercent, waitOnAmbiguous, nil)
+	lotteryPricing(ctx, request)
+	txHash, err := c.sendAndWait(ctx, request, BoostTipPercent, waitOnAmbiguous, beforeBroadcast)
 	if err != nil {
 		return txHash, fmt.Errorf("claim: %w", err)
 	}
@@ -176,6 +177,7 @@ func (c *contract) Commit(ctx context.Context, obfusHash []byte, round uint64, b
 		Value:                big.NewInt(0),
 		Description:          "commit transaction",
 	}
+	lotteryPricing(ctx, request)
 	txHash, err := c.sendAndWait(ctx, request, BoostTipPercent, waitOnAmbiguous, beforeBroadcast)
 	if err != nil {
 		return txHash, fmt.Errorf("commit: obfusHash %v: %w", common.BytesToHash(obfusHash), err)
@@ -196,16 +198,30 @@ func (c *contract) Reveal(ctx context.Context, storageDepth uint8, reserveCommit
 		GasPrice:             sctx.GetGasPrice(ctx),
 		GasLimit:             max(sctx.GetGasLimit(ctx), c.gasLimit),
 		MinEstimatedGasLimit: 800_000,
-		MinBaseFeeMultiple:   RevealBaseFeeMultiple,
 		Value:                big.NewInt(0),
 		Description:          "reveal transaction",
 	}
+	lotteryPricing(ctx, request)
 	txHash, err := c.sendAndWait(ctx, request, BoostTipPercent, failOnAmbiguous, beforeBroadcast)
 	if err != nil {
 		return txHash, fmt.Errorf("reveal: storageDepth %d reserveCommitmentHash %v RandomNonce %v: %w", storageDepth, common.BytesToHash(reserveCommitmentHash), common.BytesToHash(RandomNonce), err)
 	}
 
 	return txHash, nil
+}
+
+// lotteryPricing sets how a commit, reveal or claim is priced and replaced:
+// the tip from what recent blocks included (#796, #846), a fee cap of
+// RevealBaseFeeMultiple times the base fee (#793), and replacements left to
+// the sender, which replaces each of them within its phase; the transaction
+// watchdog sends them again but never replaces them. A transaction whose
+// gas estimate reverts is not sent (#851), unless ctx carries
+// WithEstimateRevertFallback.
+func lotteryPricing(ctx context.Context, request *transaction.TxRequest) {
+	request.TipFromHistory = true
+	request.MinBaseFeeMultiple = RevealBaseFeeMultiple
+	request.SelfReplacing = true
+	request.NoSendOnEstimateRevert = !EstimateRevertFallback(ctx)
 }
 
 // ReserveSalt provides the current round anchor by transacting on the blockchain.
@@ -227,6 +243,17 @@ func (c *contract) ReserveSalt(ctx context.Context) ([]byte, error) {
 	salt := results[0].([32]byte)
 	return salt[:], nil
 }
+
+// SendError marks, in the error of a commit or claim whose send returned
+// an error after the transaction was stored, the send's own error, so
+// that the caller can tell it from the receipt wait's (#847). Its text is
+// the text of Err.
+type SendError struct {
+	Err error
+}
+
+func (e *SendError) Error() string { return e.Err.Error() }
+func (e *SendError) Unwrap() error { return e.Err }
 
 // ambiguousSend says what sendAndWait does when the send itself returned an
 // error after the transaction was stored, so that it may still reach the
@@ -264,7 +291,7 @@ func (c *contract) sendAndWait(ctx context.Context, request *transaction.TxReque
 		sendErr := err
 		receipt, err := c.txService.WaitForReceipt(ctx, txHash)
 		if err != nil {
-			return txHash, errors.Join(sendErr, err)
+			return txHash, errors.Join(&SendError{Err: sendErr}, err)
 		}
 		if receipt.Status == 0 {
 			return txHash, transaction.ErrTransactionReverted
@@ -280,6 +307,24 @@ func (c *contract) sendAndWait(ctx context.Context, request *transaction.TxReque
 		return txHash, transaction.ErrTransactionReverted
 	}
 	return txHash, nil
+}
+
+// revertName returns "Name() 0x<selector>: " when err carries revert data
+// whose selector is one of the Redistribution contract's errors, so that a
+// log line names the error instead of showing only the selector (#855). It
+// returns "" for any other error.
+func (c *contract) revertName(err error) string {
+	data, ok := revertData(err)
+	if !ok || len(data) < 4 {
+		return ""
+	}
+	var id [4]byte
+	copy(id[:], data[:4])
+	abiErr, lookupErr := c.incentivesContractABI.ErrorByID(id)
+	if lookupErr != nil {
+		return ""
+	}
+	return fmt.Sprintf("%s 0x%x: ", abiErr.Sig, id)
 }
 
 // callTx simulates a transaction based on tx request.

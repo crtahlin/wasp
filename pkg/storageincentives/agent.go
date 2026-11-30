@@ -17,8 +17,6 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
-	"resenje.org/singleflight"
-
 	"github.com/ethersphere/bee/v2/pkg/crypto"
 	"github.com/ethersphere/bee/v2/pkg/log"
 	"github.com/ethersphere/bee/v2/pkg/postage"
@@ -29,6 +27,7 @@ import (
 	"github.com/ethersphere/bee/v2/pkg/storer"
 	"github.com/ethersphere/bee/v2/pkg/swarm"
 	"github.com/ethersphere/bee/v2/pkg/transaction"
+	"resenje.org/singleflight"
 )
 
 const loggerName = "storageincentives"
@@ -50,6 +49,16 @@ const (
 	// whether the node plays the coming round when the answer is an error
 	// that may pass a block later (#773).
 	playCheckAttempts = 6
+
+	// commitRoundAttempts is how many times handleCommit reads the
+	// contract's round while the contract still reports the previous one
+	// (#838).
+	commitRoundAttempts = 6
+
+	// winnerCheckAttempts is how many times handleClaim asks the contract
+	// whether the node won when the answer is an error that may pass a block
+	// later (#855).
+	winnerCheckAttempts = 6
 )
 
 type ChainBackend interface {
@@ -85,6 +94,11 @@ type Agent struct {
 	health                 Health
 	sampleFlight           singleflight.Group[string, sampleResult]
 	disabled               atomic.Bool
+
+	// blockedSkipLogged is the last round whose skip because of a blocked
+	// nonce was logged, by phase.
+	blockedSkipMu     sync.Mutex
+	blockedSkipLogged map[PhaseType]uint64
 }
 
 // New starts the agent on the node's shared Revealer and its state.
@@ -317,18 +331,32 @@ func (a *Agent) handleCommit(ctx context.Context, round uint64) error {
 	// gas; not committing costs nothing. A failed call is not a disagreement:
 	// the node plays as it always has.
 	//
-	// A difference of one round is tolerated. The node's block number is an
-	// estimate that can run a block ahead of the chain, so at the first block
-	// of a round the contract, asked at the latest block, still reports the
-	// previous round, and the commit would succeed once mined. A changed
-	// round length makes the two differ by far more than one.
-	contractRound, err := a.contract.CurrentRound(ctx)
+	// A difference of one round is not a disagreement. The node's block
+	// number is an estimate that can run a block ahead of the chain, so at
+	// the first block of a round the contract, asked at the latest block,
+	// still reports the previous round. A commit sent then can be mined in
+	// the last block of that round and revert with CommitRoundNotStarted(),
+	// so waitForCommitRound waits until the contract reports the node's
+	// round (#838). A changed round length makes the two differ by far more
+	// than one.
+	//
+	// The wait holds commitLock, for at most commitRoundAttempts-1 block
+	// times. A commit published again from the sample phase waits behind
+	// it, as it does behind a commit being sent.
+	contractRound, send, err := a.waitForCommitRound(ctx, round)
+	if !send {
+		return nil
+	}
 	switch {
 	case err != nil:
 		a.logger.Debug("could not read the contract's round, committing on the node's own", "round", round, "error", err)
 	case roundsDiffer(contractRound, round):
 		a.metrics.RoundMismatch.Inc()
 		a.logger.Error(nil, "the node's round disagrees with the redistribution contract's; not committing in this round", "node_round", round, "contract_round", contractRound)
+		return nil
+	}
+
+	if a.skipBehindBlockedNonce(commit, round) {
 		return nil
 	}
 
@@ -343,6 +371,81 @@ func (a *Agent) handleCommit(ctx context.Context, round uint64) error {
 	a.state.SetLastPlayedRound(round)
 
 	return nil
+}
+
+// skipBehindBlockedNonce reports whether a commit or claim must not be
+// signed because a nonce of the node is blocked (#819). Such a transaction
+// could only be mined after the blocked nonce is freed, past its phase, and
+// would revert and still cost gas. A skipped phase is logged once per round
+// and counted. The reveal never asks: a missed reveal freezes the stake.
+func (a *Agent) skipBehindBlockedNonce(phase PhaseType, round uint64) bool {
+	txService := a.transactionService()
+	if txService == nil {
+		return false
+	}
+	nonce, reason, blocked := txService.BlockedNonce()
+	if !blocked {
+		return false
+	}
+	a.blockedSkipMu.Lock()
+	if a.blockedSkipLogged == nil {
+		a.blockedSkipLogged = make(map[PhaseType]uint64)
+	}
+	last, logged := a.blockedSkipLogged[phase]
+	first := !logged || last != round
+	a.blockedSkipLogged[phase] = round
+	a.blockedSkipMu.Unlock()
+	if first {
+		a.metrics.SkippedBlockedNonce.WithLabelValues(phase.String()).Inc()
+		a.logger.Error(nil, fmt.Sprintf("skipping round %d: nonce %d blocked (%s)", round, nonce, reason),
+			"phase", phase.String(), "round", round, "nonce", nonce, "reason", reason)
+	}
+	return true
+}
+
+// transactionService is the Revealer's transaction service, the one the
+// node signs its lottery transactions with.
+func (a *Agent) transactionService() transaction.Service {
+	if a.revealer == nil {
+		return nil
+	}
+	return a.revealer.txService
+}
+
+// waitForCommitRound reads the contract's round before a commit. While the
+// contract reports exactly the round before the node's, the node is a block
+// ahead of the chain and a commit sent now could be mined in that round and
+// revert (#838), so it reads again after one block time, up to
+// commitRoundAttempts reads. It returns the last read's answer, and send
+// false when ctx ends during the wait, in which case no commit is sent. A
+// read error, a contract on the node's round, a contract ahead of it or a
+// contract more than one round away is returned at once. When every read
+// still reports the previous round, it returns that answer with one
+// warning: an endpoint lagging that long, not an early node, is the likely
+// cause, and the commit can still be mined in the right round.
+func (a *Agent) waitForCommitRound(ctx context.Context, round uint64) (contractRound uint64, send bool, err error) {
+	for attempt := 1; ; attempt++ {
+		contractRound, err = a.contract.CurrentRound(ctx)
+		if err != nil || contractRound+1 != round {
+			if err == nil && contractRound == round && attempt > 1 {
+				a.metrics.CommitRoundCaughtUp.Inc()
+			}
+			return contractRound, true, err
+		}
+		if attempt >= commitRoundAttempts {
+			a.logger.Warning("commit round wait ran out, committing", "round", round, "contract_round", contractRound, "attempts", attempt)
+			return contractRound, true, nil
+		}
+		a.metrics.CommitRoundWaits.Inc()
+		a.logger.Debug("contract still reports the previous round, reading again after one block", "round", round, "attempt", attempt)
+		timer := time.NewTimer(a.blockTime())
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return contractRound, false, nil
+		case <-timer.C:
+		}
+	}
 }
 
 // roundsDiffer reports whether the contract's round and the node's differ by
@@ -365,8 +468,10 @@ func (a *Agent) handleReveal(ctx context.Context, round uint64) error {
 	a.metrics.RevealPhase.Inc()
 
 	if !a.revealer.revealUntil(ctx, round) {
-		a.metrics.ErrReveal.Inc()
+		// a round whose key the reveal steps removed owed no reveal
+		// (#845): not a reveal-phase error
 		if _, exists := a.state.CommitKey(round); exists {
+			a.metrics.ErrReveal.Inc()
 			return fmt.Errorf("reveal of round %d not mined", round)
 		}
 	}
@@ -385,7 +490,7 @@ func (a *Agent) handleClaim(ctx context.Context, round uint64) error {
 
 	a.metrics.ClaimPhase.Inc()
 
-	isWinner, err := a.contract.IsWinner(ctx)
+	isWinner, err := a.isWinner(ctx)
 	if err != nil {
 		a.metrics.ErrWinner.Inc()
 		return err
@@ -399,6 +504,11 @@ func (a *Agent) handleClaim(ctx context.Context, round uint64) error {
 
 	a.state.SetLastWonRound(round)
 	a.metrics.Winner.Inc()
+
+	// before the batch expiry, which signs transactions too
+	if a.skipBehindBlockedNonce(claim, round) {
+		return nil
+	}
 
 	// In case when there are too many expired batches, Claim trx could runs out of gas.
 	// To prevent this, node should first expire batches before Claiming a reward.
@@ -429,8 +539,19 @@ func (a *Agent) handleClaim(ctx context.Context, round uint64) error {
 		return fmt.Errorf("making inclusion proofs: %w", err)
 	}
 
-	txHash, err := a.contract.Claim(ctx, proofs)
-	if err != nil {
+	txHash, err := a.claim(ctx, round, proofs)
+	switch {
+	case errors.Is(err, errClaimedByOther):
+		// claim() pays winner.owner whoever sends it (#851); after a
+		// restart in the claim phase the node's own mined claim answers
+		// the same
+		a.logger.Info("round already claimed; the reward goes to the winner whoever sent the claim", "round", round)
+		return nil
+	case errors.Is(err, errRoundLongRevert), errors.Is(err, errNotMinedInPhase), errors.Is(err, errNotSentInPhase):
+		// logged once by the claim loop (#851, #847)
+		a.metrics.ErrClaim.Inc()
+		return nil
+	case err != nil:
 		a.metrics.ErrClaim.Inc()
 		return fmt.Errorf("claiming win: %w", err)
 	}
@@ -447,6 +568,56 @@ func (a *Agent) handleClaim(ctx context.Context, round uint64) error {
 	a.state.AddFee(ctx, txHash)
 
 	return nil
+}
+
+// claim sends the round's claim and replaces it with raised fees within the
+// claim phase, like the reveal, until one of its transactions is mined
+// (#796).
+func (a *Agent) claim(ctx context.Context, round uint64, proofs redistribution.ChunkInclusionProofs) (common.Hash, error) {
+	r := a.revealer
+	return r.sendInPhase(ctx, "claim", round, (round+1)*r.blocksPerRound,
+		func(ctx context.Context, hook transaction.BeforeBroadcastFunc) (common.Hash, error) {
+			return a.contract.Claim(ctx, proofs, hook)
+		}, nil, nil)
+}
+
+// isWinner asks the contract whether the node won the round. An error that
+// may pass a block later (redistribution.WinnerCheckRetryable), such as the
+// NotClaimPhase() revert of a call that lands on the last reveal block, is
+// asked again after one block time, up to winnerCheckAttempts calls, instead
+// of losing the claim on the first failure (#855). A true or false answer is
+// returned at once. Any other error is returned at once. When every attempt
+// fails, or the phase ends first, the last error is returned with one
+// warning; the caller counts it once.
+func (a *Agent) isWinner(ctx context.Context) (bool, error) {
+	for attempt := 1; ; attempt++ {
+		won, err := a.contract.IsWinner(ctx)
+		if err == nil {
+			if attempt > 1 {
+				a.metrics.WinnerCheckRecovered.Inc()
+			}
+			return won, nil
+		}
+		if !redistribution.WinnerCheckRetryable(err) {
+			return false, err
+		}
+		giveUp := attempt >= winnerCheckAttempts
+		if !giveUp {
+			a.metrics.WinnerCheckRetries.Inc()
+			a.logger.Debug("winner check failed, asking again after one block", "attempt", attempt, "error", err)
+			timer := time.NewTimer(a.blockTime())
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				giveUp = true
+			case <-timer.C:
+			}
+		}
+		if giveUp {
+			a.logger.Warning("winner check failed after retries", "attempts", attempt, "error", err)
+			return false, err
+		}
+	}
 }
 
 // isPlaying asks the contract whether the node plays the coming round. An
@@ -699,15 +870,36 @@ func (a *Agent) commit(ctx context.Context, sample SampleData, round uint64) err
 		return err
 	}
 
-	txHash, err := a.contract.Commit(ctx, obfuscatedHash, round, func(txHash common.Hash) error {
-		return a.state.SetCommitTx(round, txHash)
-	})
+	// The commit is replaced with raised fees within the commit phase,
+	// like the reveal (#796). The hash of the first send and of every
+	// replacement is stored before it is broadcast, so the revealer looks
+	// at the newest commit.
+	r := a.revealer
+	txHash, err := r.sendInPhase(ctx, "commit", round, r.revealStart(round),
+		func(ctx context.Context, hook transaction.BeforeBroadcastFunc) (common.Hash, error) {
+			return a.contract.Commit(ctx, obfuscatedHash, round, hook)
+		},
+		func(txHash common.Hash) error {
+			return a.state.SetCommitTx(round, txHash)
+		},
+		func() error {
+			return a.state.SetCommitConfirmed(round)
+		})
 	a.revealer.endCommit(round, err)
+	if errors.Is(err, errRoundLongRevert) || errors.Is(err, errNotMinedInPhase) || errors.Is(err, errNotSentInPhase) {
+		// logged once by the commit loop (#851, #847); the round is not
+		// played
+		a.metrics.ErrCommit.Inc()
+		return errSkipCommit
+	}
 	if err != nil {
 		a.metrics.ErrCommit.Inc()
 		return err
 	}
-	a.state.AddFee(ctx, txHash)
+	if txHash != (common.Hash{}) {
+		// zero for a commit the contract confirmed at its gas estimate
+		a.state.AddFee(ctx, txHash)
+	}
 
 	return nil
 }
@@ -820,9 +1012,16 @@ func (a *Agent) HasEnoughFundsToPlay(ctx context.Context) (*big.Int, bool, error
 		return nil, false, err
 	}
 
-	price, _, err := a.backend.SuggestedFeeAndTip(ctx, nil, redistribution.BoostTipPercent)
+	price, tip, err := a.backend.SuggestedFeeAndTip(ctx, nil, redistribution.BoostTipPercent)
 	if err != nil {
 		return nil, false, err
+	}
+	// priced as the lottery transactions are, with the tip from recent
+	// blocks, so a node that can commit can also afford its reveal; the
+	// transaction service reads the fee history once per block for this
+	// check and its sends (#796)
+	if raised := a.revealer.txService.RaiseTipFromHistory(ctx, tip); raised.Cmp(tip) > 0 {
+		price = new(big.Int).Add(price, new(big.Int).Sub(raised, tip))
 	}
 
 	avgTxFee := new(big.Int).Mul(big.NewInt(avgTxGas), price)

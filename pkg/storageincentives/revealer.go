@@ -47,16 +47,30 @@ const (
 	revealLateWarnBlocks = 3
 
 	// commitSettleBlocks is how many blocks past the start of the reveal
-	// phase the backend's head must be before a "not found" or
-	// "cancelled" commit counts as not on chain. The contract accepts
-	// commits only in the commit phase, so a commit that a head this far
-	// into the reveal phase does not know never landed; a lagging head
-	// is checked again at the next block. The answer must also hold at
-	// two different settled heads, and the node's nonce at the last block
-	// of the commit phase must show the commit's nonce unused, because
-	// the commit's status and the head come from separate calls, which
-	// can reach different chain nodes.
+	// phase the backend's head must be before a "pending", "not found" or
+	// "cancelled" commit counts as not mined in the commit phase. The
+	// contract accepts commits only in the commit phase, so a commit that
+	// a head this far into the reveal phase does not have mined never
+	// landed in it; a lagging head is checked again at the next block.
+	// The answer must also hold at two different settled heads, and the
+	// node's nonce at the last block the contract accepts a commit in
+	// must show the commit's nonce unused, because the commit's status
+	// and the head come from separate calls, which can reach different
+	// chain nodes.
 	commitSettleBlocks = 2
+
+	// lastCommitBlockOffset is how many blocks before the reveal phase
+	// the last block is in which the contract accepts a commit:
+	// Redistribution.commit reverts with PhaseLastBlock() in the commit
+	// phase's last block, so a commit succeeds only up to the block
+	// before it (phase block 36 of 0 to 37) (#845).
+	lastCommitBlockOffset = 2
+
+	// revealLastChanceBlocks is how many blocks before the claim phase a
+	// reveal whose gas estimate keeps reverting is sent once with the
+	// fallback gas limit, so that a wrong answer from an endpoint cannot
+	// cause a freeze (#851).
+	revealLastChanceBlocks = 4
 
 	// stopWaitMargin is added to WaitBudget to bound the stop wait, so a
 	// wait whose block number reads keep failing still ends.
@@ -123,11 +137,28 @@ type Revealer struct {
 	// removes the key. Guarded by stepMu.
 	commitGoneAt map[uint64]uint64
 
+	// Guarded by stepMu, kept for the current round only (#845, #851):
+	// rounds whose late commit a cancellation was tried for; rounds whose
+	// last reveal attempt was not sent because its gas estimate reverted;
+	// rounds whose last-chance reveal was listed; and the estimate
+	// reverts logged per round.
+	lateCancelled    map[uint64]struct{}
+	estimateReverted map[uint64]struct{}
+	lastChanceUsed   map[uint64]struct{}
+	revealRevertLog  map[uint64]*revertLog
+
 	earlyCancel context.CancelFunc
 	wg          sync.WaitGroup
 
 	lateMu     sync.Mutex
 	lateWarned map[uint64]struct{} // rounds already warned about a late reveal
+
+	// owedLogged: the lines already logged about a reveal owed behind a
+	// blocked nonce (#819)
+	owedMu     sync.Mutex
+	owedLogged map[owedKey]struct{}
+
+	metrics revealerMetrics
 }
 
 var _ RevealGuard = (*Revealer)(nil)
@@ -143,19 +174,25 @@ func NewRevealer(
 	logger log.Logger,
 ) *Revealer {
 	r := &Revealer{
-		state:          state,
-		contract:       contract,
-		txService:      txService,
-		backend:        backend,
-		blockTime:      blockTime,
-		blocksPerRound: blocksPerRound,
-		blocksPerPhase: blocksPerPhase,
-		logger:         logger.WithName(loggerName).Register(),
-		inProgress:     make(map[uint64]struct{}),
-		startupRounds:  make(map[uint64]struct{}),
-		commitGoneAt:   make(map[uint64]uint64),
-		lateWarned:     make(map[uint64]struct{}),
-		earlyCancel:    func() {},
+		state:            state,
+		contract:         contract,
+		txService:        txService,
+		backend:          backend,
+		blockTime:        blockTime,
+		blocksPerRound:   blocksPerRound,
+		blocksPerPhase:   blocksPerPhase,
+		logger:           logger.WithName(loggerName).Register(),
+		inProgress:       make(map[uint64]struct{}),
+		startupRounds:    make(map[uint64]struct{}),
+		commitGoneAt:     make(map[uint64]uint64),
+		lateCancelled:    make(map[uint64]struct{}),
+		estimateReverted: make(map[uint64]struct{}),
+		lastChanceUsed:   make(map[uint64]struct{}),
+		revealRevertLog:  make(map[uint64]*revertLog),
+		lateWarned:       make(map[uint64]struct{}),
+		owedLogged:       make(map[owedKey]struct{}),
+		metrics:          newRevealerMetrics(),
+		earlyCancel:      func() {},
 	}
 
 	state.mtx.Lock()
@@ -300,6 +337,14 @@ func (r *Revealer) Wait(ctx context.Context) error {
 	return ctx.Err()
 }
 
+// commitInProgress reports whether a commit of the round is being sent.
+func (r *Revealer) commitInProgress(round uint64) bool {
+	r.commitGate.Lock()
+	defer r.commitGate.Unlock()
+	_, inProgress := r.inProgress[round]
+	return inProgress
+}
+
 // hasCommit reports whether the round has a stored commit key or a commit
 // in progress.
 func (r *Revealer) hasCommit(round uint64) bool {
@@ -326,54 +371,27 @@ func (r *Revealer) Close() error {
 // retries every block until it is mined, the claim phase starts or ctx is
 // done. It reports whether the round is revealed.
 func (r *Revealer) revealUntil(ctx context.Context, round uint64) bool {
-	for {
-		if r.state.HasRevealed(round) {
-			return true
-		}
-		if !r.hasCommit(round) {
-			// the commit's key is gone (not broadcast, reverted, never
-			// landed) and no commit is in progress: nothing to reveal
-			return false
-		}
-
-		block, err := r.backend.BlockNumber(ctx)
-		switch {
-		case err != nil:
-			r.logger.Debug("reveal: reading block number", "error", err)
-		case block >= r.claimStart(round):
-			return r.state.HasRevealed(round)
-		case block >= r.revealStart(round):
-			// A step, receipt wait included, ends after revealStepBlocks
-			// or at the claim phase, whichever is first, so a pending
-			// reveal is looked at again, and replaced with raised fees
-			// when needed, while the reveal phase is open (#793).
-			until := min(r.claimStart(round), block+revealStepBlocks)
-			stepCtx, cancel := context.WithTimeout(ctx, time.Duration(until-block)*r.blockTime())
-			done, err := r.Reveal(stepCtx, round)
-			bounded := until < r.claimStart(round) && ctx.Err() == nil && errors.Is(stepCtx.Err(), context.DeadlineExceeded)
-			cancel()
-			switch {
-			case err != nil && bounded && errors.Is(err, context.DeadlineExceeded):
-				r.logger.Debug("reveal not mined within the step; checking it again", "round", round)
-			case err != nil:
-				r.logger.Error(err, "reveal failed, retrying at the next block", "round", round)
-			}
-			if done {
-				return r.state.HasRevealed(round)
-			}
+	// the reveal is mined, the claim phase started or the wait ended:
+	// nothing is owed behind a blocked nonce any more (#819)
+	defer r.clearOwed()
+	phaseSteps{
+		backend:   r.backend,
+		blockTime: r.blockTime,
+		logger:    r.logger,
+		name:      "reveal",
+		round:     round,
+		start:     r.revealStart(round),
+		end:       r.claimStart(round),
+		// the commit's key is gone (not broadcast, reverted, never
+		// landed) and no commit is in progress: nothing to reveal
+		stop: func() bool { return r.state.HasRevealed(round) || !r.hasCommit(round) },
+		step: func(ctx context.Context, _ uint64) (bool, error) { return r.Reveal(ctx, round) },
+		after: func(ctx context.Context) {
+			r.guardOwedReveal(ctx, round)
 			r.warnIfLate(ctx, round)
-			if bounded {
-				// the step used its blocks waiting; look again at once
-				continue
-			}
-		}
-
-		select {
-		case <-ctx.Done():
-			return r.state.HasRevealed(round)
-		case <-time.After(r.blockTime()):
-		}
-	}
+		},
+	}.run(ctx)
+	return r.state.HasRevealed(round)
 }
 
 // Reveal takes one step towards the round's reveal, at most one at a time
@@ -389,6 +407,8 @@ func (r *Revealer) Reveal(ctx context.Context, round uint64) (done bool, err err
 func (r *Revealer) revealStep(ctx context.Context, round uint64) (bool, error) {
 	r.stepMu.Lock()
 	defer r.stepMu.Unlock()
+
+	r.forgetRoundsBefore(round)
 
 	if r.state.HasRevealed(round) {
 		return true, nil
@@ -458,15 +478,26 @@ func (r *Revealer) revealStep(ctx context.Context, round uint64) (bool, error) {
 			if !r.synced(ctx) {
 				return false, nil
 			}
+			// every listed reveal shares one nonce: look at all of them
+			// before a new reveal, and decide only when every lookup
+			// answered (#845, part 4)
+			mined, reverted, failed := scanSent(ctx, r.txService, txs)
+			switch {
+			case mined != (common.Hash{}):
+				r.revealed(ctx, round, mined)
+				return true, nil
+			case failed:
+				return false, nil
+			case reverted != (common.Hash{}):
+				// a reverted listed reveal used the nonce
+				return true, fmt.Errorf("%w: %s", errRevealReverted, reverted)
+			}
 			r.logger.Info("reveal: the reveal's nonce was used by another transaction, sending a new one", "round", round, "tx", newest)
 		}
 	} else {
-		switch r.commitOnChain(ctx, round) {
+		switch check, commitTx, st := r.commitOnChain(ctx, round); check {
 		case commitGone:
-			r.logger.Info("reveal: the round's commit reverted or never landed; not revealing", "round", round)
-			if err := r.state.RemoveCommitKey(round); err != nil {
-				r.logger.Error(err, "removing commit key", "round", round)
-			}
+			r.notOwed(ctx, round, commitTx, st)
 			return true, nil
 		case commitRecheck:
 			r.logger.Debug("reveal: commit not seen by a head close to the reveal phase start; checking again at the next block", "round", round)
@@ -474,7 +505,26 @@ func (r *Revealer) revealStep(ctx context.Context, round uint64) (bool, error) {
 		}
 	}
 
-	txHash, err := r.contract.Reveal(ctx, sample.StorageRadius, sample.ReserveSampleHash.Bytes(), key, listRevealTx)
+	revealCtx, hook := ctx, transaction.BeforeBroadcastFunc(listRevealTx)
+	if r.lastChanceDue(round, block, len(txs) == 0) {
+		r.logger.Warning("reveal estimate keeps reverting; sending it once with the fallback gas limit", "round", round, "blocks_left", r.claimStart(round)-block)
+		revealCtx = redistribution.WithEstimateRevertFallback(ctx)
+		hook = func(txHash common.Hash) error {
+			if err := listRevealTx(txHash); err != nil {
+				return err
+			}
+			// listed: the round's one last-chance send is used
+			r.lastChanceUsed[round] = struct{}{}
+			r.metrics.RevealLastChanceSends.Inc()
+			return nil
+		}
+	}
+
+	txHash, err := r.contract.Reveal(revealCtx, sample.StorageRadius, sample.ReserveSampleHash.Bytes(), key, hook)
+	if errors.Is(err, transaction.ErrEstimateReverted) {
+		return r.revealEstimateReverted(ctx, round, err)
+	}
+	delete(r.estimateReverted, round)
 	if err != nil {
 		if errors.Is(err, transaction.ErrTransactionReverted) {
 			// An earlier listed reveal can have been mined after its
@@ -489,6 +539,121 @@ func (r *Revealer) revealStep(ctx context.Context, round uint64) (bool, error) {
 	}
 	r.revealed(ctx, round, txHash)
 	return true, nil
+}
+
+// revealEstimateReverted handles a reveal not sent because its gas
+// estimate reverted (#851). AlreadyRevealed() means the node's reveal is
+// on chain: the round is marked revealed. Any other revert is asked again
+// at the next block, with part 1's commit check first; the reveal loop
+// never ends on a revert, because a missed reveal freezes the stake. The
+// round is marked for the last-chance send.
+func (r *Revealer) revealEstimateReverted(ctx context.Context, round uint64, err error) (bool, error) {
+	if kind, _ := redistribution.EstimateRevert(err); kind == redistribution.RevertRevealed {
+		if !r.listedRevealMined(ctx, round) {
+			r.revealed(ctx, round, common.Hash{})
+		}
+		r.logger.Info("reveal not sent: the contract answers AlreadyRevealed(); the round is revealed", "round", round)
+		return true, nil
+	}
+	r.estimateReverted[round] = struct{}{}
+	l, ok := r.revealRevertLog[round]
+	if !ok {
+		l = &revertLog{}
+		r.revealRevertLog[round] = l
+	}
+	l.log(r.logger, "reveal", round, err)
+	return false, nil
+}
+
+// lastChanceDue reports whether the reveal is sent now with the fallback
+// gas limit: at most revealLastChanceBlocks before the claim phase, with
+// no reveal listed, the last attempt's estimate reverted, and no
+// last-chance reveal listed yet in the round (#851).
+func (r *Revealer) lastChanceDue(round, block uint64, noneListed bool) bool {
+	if !noneListed || block+revealLastChanceBlocks < r.claimStart(round) {
+		return false
+	}
+	_, reverted := r.estimateReverted[round]
+	_, used := r.lastChanceUsed[round]
+	return reverted && !used
+}
+
+// forgetRoundsBefore drops the per-round marks of earlier rounds.
+func (r *Revealer) forgetRoundsBefore(round uint64) {
+	for old := range r.lateCancelled {
+		if old < round {
+			delete(r.lateCancelled, old)
+		}
+	}
+	for old := range r.estimateReverted {
+		if old < round {
+			delete(r.estimateReverted, old)
+		}
+	}
+	for old := range r.lastChanceUsed {
+		if old < round {
+			delete(r.lastChanceUsed, old)
+		}
+	}
+	for old := range r.revealRevertLog {
+		if old < round {
+			delete(r.revealRevertLog, old)
+		}
+	}
+}
+
+// notOwed settles a round whose commit was not mined in the commit phase
+// (#845): the key is removed, the round counted, and a commit still
+// pending or lost is cancelled, as it can only revert. A reverted commit
+// needs no cancellation.
+func (r *Revealer) notOwed(ctx context.Context, round uint64, commitTx common.Hash, st transaction.TxState) {
+	if err := r.state.RemoveCommitKey(round); err != nil {
+		r.logger.Error(err, "removing commit key", "round", round)
+	}
+	r.metrics.RevealNotOwed.Inc()
+	if st == transaction.TxReverted {
+		r.logger.Info("reveal: the round's commit reverted or never landed; not revealing", "round", round)
+		return
+	}
+	var nonce any
+	var feeCap, tip, baseFee *big.Int
+	if stored, err := r.txService.StoredTransaction(commitTx); err == nil {
+		nonce, feeCap, tip = stored.Nonce, stored.GasFeeCap, stored.GasTipCap
+	}
+	if header, err := r.backend.HeaderByNumber(ctx, nil); err == nil && header != nil {
+		baseFee = header.BaseFee
+	}
+	r.logger.Warning("commit not mined in the commit phase; not revealing", "round", round, "tx", commitTx, "nonce", nonce, "fee_cap", feeCap, "tip", tip, "base_fee", baseFee)
+	if st == transaction.TxPending || st == transaction.TxNotFound {
+		r.cancelLateCommit(ctx, round, commitTx)
+	}
+}
+
+// cancelLateCommit replaces the round's newest commit, whose phase is over
+// and whose nonce was unused at the last block the contract accepts a
+// commit in, with a zero-value transfer to the node's own address at its
+// nonce, instead of a commit that can only revert and holds the nonce
+// meanwhile (#845, part 2). One attempt per round; a failure is logged
+// and not retried, and the commit then reverts if mined.
+func (r *Revealer) cancelLateCommit(ctx context.Context, round uint64, commitTx common.Hash) {
+	if _, tried := r.lateCancelled[round]; tried {
+		return
+	}
+	r.lateCancelled[round] = struct{}{}
+	cancellation, err := r.txService.CancelLateLottery(ctx, commitTx, round, commit.String())
+	if cancellation == (common.Hash{}) {
+		r.logger.Error(err, "cancelling the late commit failed; it reverts if it is mined", "round", round, "tx", commitTx)
+		return
+	}
+	if err != nil {
+		// stored, but the send was refused or failed, for example nonce
+		// too low because the commit was mined late: not counted as a
+		// cancellation; the watchdog still sends the stored bytes again
+		r.logger.Warning("the late commit's cancellation was not accepted", "round", round, "tx", commitTx, "cancellation", cancellation, "error", err)
+		return
+	}
+	r.metrics.LateLotteryCancellations.WithLabelValues(commit.String()).Inc()
+	r.logger.Info("cancelled the late commit", "round", round, "tx", commitTx, "cancellation", cancellation)
 }
 
 // listedRevealMined marks the round revealed when any of its listed reveal
@@ -506,7 +671,10 @@ func (r *Revealer) listedRevealMined(ctx context.Context, round uint64) bool {
 
 func (r *Revealer) revealed(ctx context.Context, round uint64, txHash common.Hash) {
 	r.state.SetHasRevealed(round)
-	r.state.AddFee(ctx, txHash)
+	if txHash != (common.Hash{}) {
+		// zero for a reveal the contract reports as done (AlreadyRevealed)
+		r.state.AddFee(ctx, txHash)
+	}
 	if _, ok := r.startupRounds[round]; ok {
 		r.state.countStop(0, 0, 1)
 	}
@@ -520,93 +688,121 @@ const (
 	commitRecheck                     // not seen yet; check at the next block
 )
 
-// commitOnChain checks the round's commit before its first reveal. It is
-// gone when its receipt reverted, or when a synced backend whose head is
-// commitSettleBlocks into the reveal phase does not know it (or reports
-// its nonce used by another transaction) at two different heads, and the
-// node's nonce at the last block of the commit phase shows the commit's
-// nonce unused. The same answer from a head closer to the phase start, or
-// the first such answer, is checked again at the next block. A lookup
-// error, an unsynced backend, an unknown commit hash, a commit whose
-// stored transaction cannot be read, a failed nonce read, or a commit
-// nonce used by the end of the commit phase all mean "possibly
+// commitOnChain checks the round's commit before its first reveal, and
+// returns the newest commit's hash and status with the answer (#845).
+//
+// A reveal is owed when the contract confirmed the commit
+// (CommitConfirmed), when any listed commit is mined, or when the answer
+// is unknown. Otherwise, while a commit of the round is in progress, it is
+// checked again at the next block. The commit is gone when its newest
+// receipt reverted, or when a synced backend whose head is
+// commitSettleBlocks into the reveal phase has it pending, does not know
+// it, or reports its nonce used by another transaction, at two different
+// heads, and the node's nonce at the last block the contract accepts a
+// commit in shows the commit's nonce unused. The same answer from a head
+// closer to the phase start, or the first such answer, is checked again
+// at the next block. A lookup error, an unsynced backend, no listed
+// commit, a commit whose stored transaction cannot be read, a failed
+// nonce read, or a commit nonce used by that block all mean "possibly
 // committed", and clear an earlier "missing" answer.
-func (r *Revealer) commitOnChain(ctx context.Context, round uint64) commitCheck {
-	commitTx := r.state.CommitTx(round)
-	if commitTx == (common.Hash{}) {
-		return commitPossible
+func (r *Revealer) commitOnChain(ctx context.Context, round uint64) (commitCheck, common.Hash, transaction.TxState) {
+	if r.state.CommitConfirmed(round) {
+		delete(r.commitGoneAt, round)
+		return commitPossible, common.Hash{}, 0
+	}
+	txs := r.state.CommitTxs(round)
+	if len(txs) == 0 {
+		return commitPossible, common.Hash{}, 0
+	}
+	commitTx := txs[len(txs)-1]
+	// any listed commit mined: owed, whichever it is, without a nonce read
+	mined, _, failed := scanSent(ctx, r.txService, txs)
+	if mined != (common.Hash{}) {
+		delete(r.commitGoneAt, round)
+		return commitPossible, mined, transaction.TxMined
+	}
+	if r.commitInProgress(round) {
+		return commitRecheck, commitTx, 0
+	}
+	// Deliberately before the newest commit's status: a listed commit
+	// that cannot be looked up may be the mined one, so a failed lookup
+	// wins over a reverted newest status, erring toward a reveal.
+	if failed {
+		delete(r.commitGoneAt, round)
+		return commitPossible, commitTx, 0
 	}
 	st, err := r.txService.TransactionStatus(ctx, commitTx)
 	if err != nil {
 		delete(r.commitGoneAt, round)
-		return commitPossible
+		return commitPossible, commitTx, 0
 	}
 	switch st {
 	case transaction.TxReverted:
 		delete(r.commitGoneAt, round)
-		return commitGone
-	case transaction.TxNotFound, transaction.TxCancelled:
+		return commitGone, commitTx, st
+	case transaction.TxPending, transaction.TxNotFound, transaction.TxCancelled:
 		header, err := r.backend.HeaderByNumber(ctx, nil)
 		if err != nil || !headerFresh(header) {
 			delete(r.commitGoneAt, round)
-			return commitPossible
+			return commitPossible, commitTx, st
 		}
 		if header.Number == nil || header.Number.Uint64() < r.revealStart(round)+commitSettleBlocks {
-			return commitRecheck
+			return commitRecheck, commitTx, st
 		}
 		switch r.commitNonceUsed(ctx, round, commitTx) {
 		case nonceUsed:
-			// the commit can have been mined in the commit phase; a
-			// "not found" or "cancelled" answer then comes from a view
-			// that does not have it, or the nonce went to another
+			// the commit can have been mined in time; a "pending", "not
+			// found" or "cancelled" answer then comes from a view that
+			// does not have its receipt, or the nonce went to another
 			// transaction: reveal, and let the contract decide
 			delete(r.commitGoneAt, round)
-			return commitPossible
+			return commitPossible, commitTx, st
 		case nonceUnknown:
 			// a read that keeps failing, for example from a lagging
 			// node without the block, must not hold the reveal back
 			// until the phase ends: reveal, as for an unknown status
 			delete(r.commitGoneAt, round)
-			return commitPossible
+			return commitPossible, commitTx, st
 		}
 		head := header.Number.Uint64()
 		if first, ok := r.commitGoneAt[round]; ok && head > first {
 			delete(r.commitGoneAt, round)
-			return commitGone
+			return commitGone, commitTx, st
 		}
 		if _, ok := r.commitGoneAt[round]; !ok {
 			r.commitGoneAt[round] = head
 		}
-		return commitRecheck
+		return commitRecheck, commitTx, st
 	}
 	delete(r.commitGoneAt, round)
-	return commitPossible
+	return commitPossible, commitTx, st
 }
 
 type nonceCheck int
 
 const (
 	nonceUnused  nonceCheck = iota // the commit was not mined in the commit phase
-	nonceUsed                      // the commit's nonce was used by the end of the commit phase
+	nonceUsed                      // the commit's nonce was used by the last commit block
 	nonceUnknown                   // the read failed: possibly committed
 )
 
 // commitNonceUsed compares the commit's stored nonce with the node's nonce
-// at the last block of the round's commit phase. The answer is pinned to
-// that block, so a chain node that lags behind cannot give it: a node that
-// does not have the block yet returns an error. The contract accepts a
-// commit only in the commit phase, so a nonce still unused at that block
-// means the commit never landed.
+// at the last block in which the contract accepts a commit, the block
+// before the commit phase's last (lastCommitBlockOffset). The answer is
+// pinned to that block, so a chain node that lags behind cannot give it: a
+// node that does not have the block yet returns an error. A commit mined
+// later reverts, so a nonce still unused at that block means the commit
+// was not mined in the commit phase.
 func (r *Revealer) commitNonceUsed(ctx context.Context, round uint64, commitTx common.Hash) nonceCheck {
 	stored, err := r.txService.StoredTransaction(commitTx)
 	if err != nil {
 		// no nonce to compare with: possibly committed
 		return nonceUsed
 	}
-	commitEnd := r.revealStart(round) - 1
-	nonce, err := r.backend.NonceAt(ctx, r.state.ethAddress, new(big.Int).SetUint64(commitEnd))
+	lastCommitBlock := r.revealStart(round) - lastCommitBlockOffset
+	nonce, err := r.backend.NonceAt(ctx, r.state.ethAddress, new(big.Int).SetUint64(lastCommitBlock))
 	if err != nil {
-		r.logger.Debug("reveal: nonce at the end of the commit phase unavailable; revealing", "round", round, "block", commitEnd, "error", err)
+		r.logger.Debug("reveal: nonce at the last commit block unavailable; revealing", "round", round, "block", lastCommitBlock, "error", err)
 		return nonceUnknown
 	}
 	if nonce > stored.Nonce {
@@ -615,21 +811,10 @@ func (r *Revealer) commitNonceUsed(ctx context.Context, round uint64, commitTx c
 	return nonceUnused
 }
 
-// feeAtRisk reports whether the stored fee cap of the transaction is below
-// the base fee that revealFeeHeadroomBlocks full blocks can reach from the
-// latest block's: the latest base fee times (9/8)^revealFeeHeadroomBlocks,
-// rounded up. Such a reveal can be overtaken by the base fee before the
-// next step looks at it, so it is replaced now (#793).
+// feeAtRisk reports whether the stored fee cap of the reveal is below the
+// base fee that revealFeeHeadroomBlocks full blocks can reach (#793).
 func (r *Revealer) feeAtRisk(ctx context.Context, txHash common.Hash) bool {
-	stored, err := r.txService.StoredTransaction(txHash)
-	if err != nil || stored.GasFeeCap == nil {
-		return false
-	}
-	header, err := r.backend.HeaderByNumber(ctx, nil)
-	if err != nil || header.BaseFee == nil {
-		return false
-	}
-	return stored.GasFeeCap.Cmp(baseFeeAfterFullBlocks(header.BaseFee, revealFeeHeadroomBlocks)) < 0
+	return feeAtRisk(ctx, r.txService, r.backend, txHash)
 }
 
 // baseFeeAfterFullBlocks is the highest base fee n full blocks can reach

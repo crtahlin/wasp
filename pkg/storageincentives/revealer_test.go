@@ -14,6 +14,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethersphere/bee/v2/pkg/log"
@@ -41,6 +42,8 @@ type fakeChain struct {
 	headLag   uint64        // how many blocks the latest header lags block()
 	failBlock bool          // BlockNumber fails
 	baseFee   *big.Int
+	// baseFeeAt, if set, gives the base fee of each block instead
+	baseFeeAt func(block uint64) *big.Int
 	// nonceAt answers NonceAt for the block asked; nil means nonce 0
 	nonceAt     func(block uint64) (uint64, error)
 	nonceBlocks []uint64 // blocks NonceAt was asked for
@@ -66,14 +69,26 @@ func (c *fakeChain) BlockNumber(context.Context) (uint64, error) {
 	return c.block(), nil
 }
 
-func (c *fakeChain) HeaderByNumber(context.Context, *big.Int) (*types.Header, error) {
+func (c *fakeChain) HeaderByNumber(_ context.Context, at *big.Int) (*types.Header, error) {
 	number := c.block()
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	lag := min(c.headLag, number)
+	if at != nil {
+		// a given block: its own base fee, no head lag
+		if at.Uint64() > number {
+			return nil, ethereum.NotFound
+		}
+		number, lag = at.Uint64(), 0
+	}
+	baseFee := c.baseFee
+	if c.baseFeeAt != nil {
+		baseFee = c.baseFeeAt(number)
+	}
 	return &types.Header{
-		Number:  new(big.Int).SetUint64(number - min(c.headLag, number)),
+		Number:  new(big.Int).SetUint64(number - lag),
 		Time:    uint64(time.Now().Add(-c.lag).Unix()),
-		BaseFee: c.baseFee,
+		BaseFee: baseFee,
 	}, nil
 }
 
@@ -122,10 +137,12 @@ type fakeTxs struct {
 	nonces      map[common.Hash]uint64 // stored nonce per hash; default 0
 	storedErr   error                  // StoredTransaction fails
 	lookupErr   error
+	lookupErrs  map[common.Hash]error // lookup errors of single hashes
 	rebroadcast []common.Hash
 	replaced    []common.Hash
 	next        byte
 	onReplace   func(newHash common.Hash) // called between hook and "send"
+	extra       []transactionmock.Option  // more mock behaviour, set before restart
 }
 
 func newFakeTxs() *fakeTxs {
@@ -146,12 +163,16 @@ func (f *fakeTxs) set(h common.Hash, st transaction.TxState) {
 }
 
 func (f *fakeTxs) service() transaction.Service {
-	return transactionmock.New(
+	opts := make([]transactionmock.Option, 0, 4+len(f.extra))
+	opts = append(opts,
 		transactionmock.WithTransactionStatusFunc(func(ctx context.Context, h common.Hash) (transaction.TxState, error) {
 			f.mu.Lock()
 			defer f.mu.Unlock()
 			if f.lookupErr != nil {
 				return 0, f.lookupErr
+			}
+			if err := f.lookupErrs[h]; err != nil {
+				return 0, err
 			}
 			st, ok := f.states[h]
 			if !ok {
@@ -192,6 +213,7 @@ func (f *fakeTxs) service() transaction.Service {
 			return &transaction.StoredTransaction{GasFeeCap: fc, Nonce: f.nonces[h]}, nil
 		}),
 	)
+	return transactionmock.New(append(opts, f.extra...)...)
 }
 
 // fakeContract sends commits and reveals: it calls the hook with a fresh
@@ -208,10 +230,21 @@ type fakeContract struct {
 	reveals      int
 	revealKeys   [][]byte
 	commitResult func(ctx context.Context, h common.Hash) error
+	commitPre    func(ctx context.Context, n int) error // fails attempt n before the hook
+	commitTries  int
 	revealResult func(ctx context.Context, h common.Hash) error
 }
 
 func (c *fakeContract) Commit(ctx context.Context, _ []byte, _ uint64, hook transaction.BeforeBroadcastFunc) (common.Hash, error) {
+	c.mu.Lock()
+	c.commitTries++
+	n, pre := c.commitTries, c.commitPre
+	c.mu.Unlock()
+	if pre != nil {
+		if err := pre(ctx, n); err != nil {
+			return common.Hash{}, fmt.Errorf("commit: %w: %w", transaction.ErrNotBroadcast, err)
+		}
+	}
 	h := c.txs.newHash()
 	if err := hook(h); err != nil {
 		return common.Hash{}, fmt.Errorf("commit: %w: %w", transaction.ErrNotBroadcast, err)
@@ -288,6 +321,9 @@ type revealFixture struct {
 	contract *fakeContract
 	revealer *Revealer
 	agent    *Agent
+	// blocksPerRound and blocksPerPhase, when set before restart,
+	// replace testBlocksPerRound and testBlocksPerPhase
+	blocksPerRound, blocksPerPhase uint64
 }
 
 func newRevealFixture(t *testing.T, store storage.StateStorer, chain *fakeChain, txs *fakeTxs) *revealFixture {
@@ -306,7 +342,11 @@ func (f *revealFixture) restart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.revealer = NewRevealer(state, f.contract, txService, f.chain, func() time.Duration { return testBlockTime }, testBlocksPerRound, testBlocksPerPhase, log.Noop)
+	perRound, perPhase := uint64(testBlocksPerRound), uint64(testBlocksPerPhase)
+	if f.blocksPerRound != 0 {
+		perRound, perPhase = f.blocksPerRound, f.blocksPerPhase
+	}
+	f.revealer = NewRevealer(state, f.contract, txService, f.chain, func() time.Duration { return testBlockTime }, perRound, perPhase, log.Noop)
 	f.agent = &Agent{
 		logger:   log.Noop,
 		metrics:  newMetrics(),
@@ -337,6 +377,9 @@ func TestCommitKeyStoredBeforeSend(t *testing.T) {
 				f := newRevealFixture(t, mock.NewStateStore(), newFakeChain(13), newFakeTxs())
 				const round = 1
 				f.setSample(round)
+				// the commit was mined in time: its nonce is used at the
+				// last commit block, its receipt is not seen (#845)
+				f.chain.setNonceAt(func(uint64) (uint64, error) { return 1, nil })
 
 				f.contract.commitResult = func(ctx context.Context, h common.Hash) error {
 					f.txs.set(h, transaction.TxPending) // broadcast, receipt not in yet
@@ -411,25 +454,29 @@ func TestCommitErrorsAndKey(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			f := newRevealFixture(t, mock.NewStateStore(), newFakeChain(13), newFakeTxs())
-			const round = 1
-			f.setSample(round)
-			f.state().SetCurrentBlock(13)
-			f.contract.commitResult = func(context.Context, common.Hash) error { return tc.err }
-			sample, _ := f.state().SampleData(round - 1)
+			// a commit that may be on its way is looked at until the
+			// commit phase ends (#796): the bubble's clock runs that
+			synctest.Test(t, func(t *testing.T) {
+				f := newRevealFixture(t, mock.NewStateStore(), newFakeChain(13), newFakeTxs())
+				const round = 1
+				f.setSample(round)
+				f.state().SetCurrentBlock(13)
+				f.contract.commitResult = func(context.Context, common.Hash) error { return tc.err }
+				sample, _ := f.state().SampleData(round - 1)
 
-			_ = f.agent.commit(context.Background(), sample, round)
+				_ = f.agent.commit(context.Background(), sample, round)
 
-			_, hasKey := f.state().CommitKey(round)
-			if hasKey != tc.keepKey {
-				t.Fatalf("key kept %v, want %v", hasKey, tc.keepKey)
-			}
-			if tc.keepKey && f.state().CommitTx(round) == (common.Hash{}) {
-				t.Fatal("commit hash not kept")
-			}
-			if _, _, pending := f.revealer.Pending(); pending != tc.keepKey {
-				t.Fatalf("pending %v, want %v", pending, tc.keepKey)
-			}
+				_, hasKey := f.state().CommitKey(round)
+				if hasKey != tc.keepKey {
+					t.Fatalf("key kept %v, want %v", hasKey, tc.keepKey)
+				}
+				if tc.keepKey && f.state().CommitTx(round) == (common.Hash{}) {
+					t.Fatal("commit hash not kept")
+				}
+				if _, _, pending := f.revealer.Pending(); pending != tc.keepKey {
+					t.Fatalf("pending %v, want %v", pending, tc.keepKey)
+				}
+			})
 		})
 	}
 }
@@ -439,21 +486,23 @@ func TestCommitErrorsAndKey(t *testing.T) {
 func TestNoSecondCommit(t *testing.T) {
 	t.Parallel()
 
-	f := newRevealFixture(t, mock.NewStateStore(), newFakeChain(13), newFakeTxs())
-	const round = 1
-	f.setSample(round)
-	f.contract.commitResult = func(context.Context, common.Hash) error { return errors.New("connection reset") }
-	sample, _ := f.state().SampleData(round - 1)
-	_ = f.agent.commit(context.Background(), sample, round)
+	synctest.Test(t, func(t *testing.T) {
+		f := newRevealFixture(t, mock.NewStateStore(), newFakeChain(13), newFakeTxs())
+		const round = 1
+		f.setSample(round)
+		f.contract.commitResult = func(context.Context, common.Hash) error { return errors.New("connection reset") }
+		sample, _ := f.state().SampleData(round - 1)
+		_ = f.agent.commit(context.Background(), sample, round)
 
-	f.restart(t)
-	f.contract.commitResult = nil
-	if err := f.agent.handleCommit(context.Background(), round); err != nil {
-		t.Fatal(err)
-	}
-	if commits, _ := f.contract.counts(); commits != 1 {
-		t.Fatalf("%d commits, want 1", commits)
-	}
+		f.restart(t)
+		f.contract.commitResult = nil
+		if err := f.agent.handleCommit(context.Background(), round); err != nil {
+			t.Fatal(err)
+		}
+		if commits, _ := f.contract.counts(); commits != 1 {
+			t.Fatalf("%d commits, want 1", commits)
+		}
+	})
 }
 
 // commitAndAdvance stores a key with a mined commit for round 1 and moves
@@ -552,7 +601,9 @@ func TestRevealSkipOnlyWhenDefinite(t *testing.T) {
 		{"not found, synced", transaction.TxNotFound, nil, 0, false, 2},
 		{"not found, not synced", transaction.TxNotFound, nil, time.Hour, true, 1},
 		{"lookup error", 0, errors.New("rpc down"), 0, true, 1},
-		{"pending", transaction.TxPending, nil, 0, true, 1},
+		// a pending commit whose nonce is unused at the last commit
+		// block was not mined in the commit phase (#845 test 1)
+		{"pending", transaction.TxPending, nil, 0, false, 2},
 		{"mined", transaction.TxMined, nil, 0, true, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1434,7 +1485,8 @@ func TestCommitMissingPinnedToNonce(t *testing.T) {
 	t.Parallel()
 
 	revealStart := uint64(testBlocksPerRound + testBlocksPerPhase)
-	commitEnd := revealStart - 1
+	// the last block the contract accepts a commit in (#845)
+	commitEnd := revealStart - 2
 	const commitNonce = 5
 	errNonce := errors.New("block not available")
 
