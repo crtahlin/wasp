@@ -6,6 +6,7 @@ package storer_test
 
 import (
 	"context"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -52,24 +53,56 @@ func (s *followSyncer) ActedOnRadius() (uint8, time.Time, bool) {
 	return st.StorageRadius(), since, true
 }
 
+// floorBase is the overlay address of every store the #822 tests open, so
+// that the chunks they put are mined once per bin and shared (floorChunks).
+var floorBase = swarm.MustParseHexAddress("8c3b5e9a1f0d42c7b6e8a3d5f9120c4b7e6a8d3f5b2c9e1a0d4f7b3c6e8a2d51")
+
+// chunkPool holds chunks mined at each proximity order to floorBase. Mining
+// a chunk for bin b takes about 2^(b+1) hashes, so the tests share one pool
+// instead of mining their own for every store.
+type chunkPool struct {
+	mu   sync.Mutex
+	bins map[uint8][]swarm.Chunk
+}
+
+var floorChunks = &chunkPool{bins: make(map[uint8][]swarm.Chunk)}
+
+// take returns chunks from..from+n-1 of the bin, mining any not yet mined.
+func (p *chunkPool) take(tb testing.TB, bin uint8, from, n int) []swarm.Chunk {
+	tb.Helper()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for len(p.bins[bin]) < from+n {
+		p.bins[bin] = append(p.bins[bin], chunk.GenerateTestRandomChunkAt(tb, floorBase, int(bin)))
+	}
+	return p.bins[bin][from : from+n]
+}
+
 // reserveFill puts chunks into the reserve at a chosen proximity order to the
-// store's address, all under one batch.
+// store's address, floorBase, all under one batch. Each store gets distinct
+// chunks from the shared pool, each with its own stamp.
 type reserveFill struct {
 	tb    testing.TB
 	st    *storer.DB
-	base  swarm.Address
 	batch *postage.Batch
+	next  map[uint8]int // the pool index of the next chunk per bin
+}
+
+func newReserveFill(tb testing.TB, st *storer.DB, batch *postage.Batch) reserveFill {
+	tb.Helper()
+	return reserveFill{tb: tb, st: st, batch: batch, next: make(map[uint8]int)}
 }
 
 func (f reserveFill) put(bin uint8, n int) {
 	f.tb.Helper()
 	putter := f.st.ReservePutter()
-	for range n {
-		ch := chunk.GenerateTestRandomChunkAt(f.tb, f.base, int(bin)).WithStamp(postagetesting.MustNewBatchStamp(f.batch.ID))
+	for _, pooled := range floorChunks.take(f.tb, bin, f.next[bin], n) {
+		ch := swarm.NewChunk(pooled.Address(), pooled.Data()).WithStamp(postagetesting.MustNewBatchStamp(f.batch.ID))
 		if err := putter.Put(context.Background(), ch); err != nil {
 			f.tb.Fatal(err)
 		}
 	}
+	f.next[bin] += n
 }
 
 // newFloorStorer opens an in-memory store of the given capacity and capacity
@@ -81,8 +114,7 @@ func newFloorStorer(tb testing.TB, capacity, doubling int, configure func(*store
 	if err := bs.Save(batch); err != nil {
 		tb.Fatal(err)
 	}
-	base := swarm.RandAddress(tb)
-	opts := dbTestOps(base, capacity, bs, nil, floorWakeup)
+	opts := dbTestOps(floorBase, capacity, bs, nil, floorWakeup)
 	opts.ReserveMinEvictCount = 1
 	opts.ReserveCapacityDoubling = doubling
 	if configure != nil {
@@ -92,7 +124,7 @@ func newFloorStorer(tb testing.TB, capacity, doubling int, configure func(*store
 	if err != nil {
 		tb.Fatal(err)
 	}
-	return st, reserveFill{tb: tb, st: st, base: base, batch: batch}
+	return st, newReserveFill(tb, st, batch)
 }
 
 func startFloorWorker(tb testing.TB, st *storer.DB, s storer.Syncer, radius uint8) {
@@ -130,11 +162,14 @@ func TestRadiusDoesNotFlapIntoAFullLowerRadius(t *testing.T) {
 	startFloorWorker(t, st, syncer, start)
 
 	// The test plays the puller: whenever the radius drops, it fetches 20
-	// more chunks of the bin that came into the radius.
+	// more chunks of the bin that came into the radius. It watches until the
+	// worker has counted wantDeferrals lower_radius_full deferrals, each a
+	// check at which the decrease condition held, or until the deadline.
+	const wantDeferrals = 6
 	timeline := []uint8{start}
 	decreases := 0
 	last := uint8(start)
-	for deadline := time.Now().Add(20 * floorWakeup); time.Now().Before(deadline); {
+	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline) && st.RadiusDecreaseDeferred("lower_radius_full") < wantDeferrals; {
 		if r := st.StorageRadius(); r != last {
 			timeline = append(timeline, r)
 			if r < last {
@@ -148,7 +183,7 @@ func TestRadiusDoesNotFlapIntoAFullLowerRadius(t *testing.T) {
 	if decreases > 0 {
 		t.Fatalf("radius timeline %v: %d decreases into a lower radius that is already full, want none", timeline, decreases)
 	}
-	if st.RadiusDecreaseDeferred("lower_radius_full") == 0 {
-		t.Fatal("lower_radius_full deferral not counted")
+	if n := st.RadiusDecreaseDeferred("lower_radius_full"); n < wantDeferrals {
+		t.Fatalf("lower_radius_full counted %v times before the deadline, want at least %d", n, wantDeferrals)
 	}
 }

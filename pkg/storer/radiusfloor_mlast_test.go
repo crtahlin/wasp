@@ -13,7 +13,6 @@ import (
 	postagetesting "github.com/ethersphere/bee/v2/pkg/postage/testing"
 	"github.com/ethersphere/bee/v2/pkg/spinlock"
 	"github.com/ethersphere/bee/v2/pkg/storer"
-	"github.com/ethersphere/bee/v2/pkg/swarm"
 )
 
 // Tests 13 to 17: the floor is capped by the last robust network depth,
@@ -95,6 +94,26 @@ func TestFloorUsesLastRobustNetworkDepth(t *testing.T) {
 		floors, networks, _ := stub.afterChecks()
 		wantAfter(t, "radius_floor", floors, []float64{0, 0, 2, 2, 2, 2, 2, 2, 2, 2, 2}, 2)
 		wantAfter(t, "radius_floor_network_depth", networks, []float64{0, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3}, 0)
+	})
+
+	// The stale counter counts only checks where N is robust: with M_last
+	// set, checks where neither N nor M is robust give no floor and leave
+	// it unchanged.
+	t.Run("N not robust is not stale", func(t *testing.T) {
+		t.Parallel()
+		fn := func(call int) (storer.DepthReading, bool) {
+			if call <= 3 {
+				return robust(4, 4), true
+			}
+			r := mNotRobust(4, 2)
+			r.Neighbours, r.NeighboursAgreeing = 2, 2
+			return r, true
+		}
+		_, stub, _ := startFloorCase(t, floorCase{doubling: 1, fill: underHalf(), fn: fn})
+		stub.waitCalls(t, 9)
+		_, networks, stales := stub.afterChecks()
+		wantAfter(t, "radius_floor_network_depth", networks, []float64{0, 4, 4, 4, 4, 4, 4, 4, 4}, 0)
+		wantAfter(t, "radius_floor_network_depth_stale_total", stales, make([]float64, 9), 0)
 	})
 
 	// A stale or missing reading gives no floor but leaves M_last as it
@@ -231,8 +250,7 @@ func TestLastNetworkDepthNotPersisted(t *testing.T) {
 	if err := bs.Save(batch); err != nil {
 		t.Fatal(err)
 	}
-	base := swarm.RandAddress(t)
-	opts := dbTestOps(base, floorCapacity, bs, nil, floorWakeup)
+	opts := dbTestOps(floorBase, floorCapacity, bs, nil, floorWakeup)
 	opts.ReserveMinEvictCount = 1
 	opts.ReserveCapacityDoubling = 1
 
@@ -242,7 +260,7 @@ func TestLastNetworkDepthNotPersisted(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		f := reserveFill{tb: t, st: st, base: base, batch: batch}
+		f := newReserveFill(t, st, batch)
 		for bin, n := range fill {
 			f.put(bin, n)
 		}

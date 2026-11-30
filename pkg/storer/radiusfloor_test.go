@@ -438,6 +438,32 @@ func TestRadiusLiftToFloor(t *testing.T) {
 		}
 	})
 
+	// A lift is not an unreserve increase, so a lift back to a radius the
+	// worker decreased from within the hour is no flap. The node starts
+	// at 4 with floor 3 and decreases to 3 at check 3; from check 5 the
+	// floor is 4, settled at check 6, which lifts the radius back to 4.
+	t.Run("not a flap", func(t *testing.T) {
+		t.Parallel()
+		fn := func(call int) (storer.DepthReading, bool) {
+			if call <= 4 {
+				return robust(4, 4), true
+			}
+			return robust(5, 5), true
+		}
+		st, stub, _ := startFloorCase(t, floorCase{doubling: 1, start: floorStart + 1, fill: fill, fn: fn})
+		stub.waitCalls(t, 9)
+		tl := stub.timeline()
+		allAt(t, tl[:3], floorStart+1)
+		allAt(t, tl[3:6], floorStart)
+		allAt(t, tl[6:], floorStart+1)
+		if st.RadiusLiftTotal() != 1 {
+			t.Fatalf("radius_lift_total %v, want 1", st.RadiusLiftTotal())
+		}
+		if n := st.RadiusFlapTotal(); n != 0 {
+			t.Fatalf("radius_flap_total %v after a lift back to %d, want 0: a lift is not a flap", n, floorStart+1)
+		}
+	})
+
 	t.Run("two steps", func(t *testing.T) {
 		t.Parallel()
 		// N = 6: floor 5, two above the radius.
