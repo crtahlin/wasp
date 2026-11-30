@@ -170,3 +170,58 @@ func TestCommittedDepthsNeighboursAndPeers(t *testing.T) {
 		t.Fatalf("neighborhood_depth_agreeing %v, want 3", g)
 	}
 }
+
+// TestCommittedDepthsOutOfRangeDepth checks that a peer whose committed
+// depth is not a valid bin (at or above swarm.MaxBins) counts as a peer, and
+// as a neighbour when it is one, but agrees with no depth (wasp #822).
+func TestCommittedDepthsOutOfRangeDepth(t *testing.T) {
+	t.Parallel()
+
+	outOfRange := func() peer {
+		p := depthPeer(t, "full", 10)
+		p.status.CommittedDepth = uint32(swarm.MaxBins) + 8
+		return p
+	}
+	neighbours := []peer{
+		depthPeer(t, "full", 11), depthPeer(t, "full", 11), depthPeer(t, "full", 11),
+		outOfRange(),
+	}
+	others := []peer{
+		depthPeer(t, "full", 10), depthPeer(t, "full", 10), depthPeer(t, "full", 10), depthPeer(t, "full", 10),
+		outOfRange(), outOfRange(),
+	}
+	statusM := &statusMock{make(map[string]peer)}
+	reserve := &nearReserve{
+		ReserveStore: mockstorer.NewReserve(mockstorer.WithRadius(10), mockstorer.WithCapacityDoubling(1)),
+		near:         make(map[string]bool),
+	}
+	addrs := make([]swarm.Address, 0, len(neighbours)+len(others))
+	for _, p := range neighbours {
+		reserve.near[p.addr.ByteString()] = true
+	}
+	for _, p := range append(neighbours, others...) {
+		addrs = append(addrs, p.addr)
+		statusM.peers[p.addr.ByteString()] = p
+	}
+	topM := topMock.NewTopologyDriver(topMock.WithPeers(addrs...))
+
+	service := salud.New(statusM, topM, reserve, log.Noop, stabilmock.NewSubscriber(true), "full", 0.8, 0.8)
+	testutil.CleanupCloser(t, service)
+
+	var (
+		r  storer.DepthReading
+		ok bool
+	)
+	if err := spinlock.Wait(time.Minute, func() bool { r, ok = service.CommittedDepths(); return ok }); err != nil {
+		t.Fatal("no reading after the first pass")
+	}
+	if r.Neighbourhood != 11 || r.Network != 10 {
+		t.Fatalf("depths %d and %d, want neighbourhood 11 and network 10", r.Neighbourhood, r.Network)
+	}
+	if r.Neighbours != 4 || r.Peers != 10 {
+		t.Fatalf("counts %+v: %d neighbours and %d peers, want 4 and 10: peers with an out-of-range depth still answered", r, r.Neighbours, r.Peers)
+	}
+	if r.NeighboursAgreeing != 3 || r.PeersAgreeing != 4 {
+		t.Fatalf("counts %+v: %d neighbours and %d peers agreeing, want 3 and 4", r, r.NeighboursAgreeing, r.PeersAgreeing)
+	}
+}

@@ -650,3 +650,33 @@ func TestRadiusFlapCounted(t *testing.T) {
 		t.Fatalf("radius %d, radius_flap_total %v; want %d and 1", r, n, floorStart)
 	}
 }
+
+// Test 11, wiring: only a decrease that happened is recorded for the flap
+// metric. The worker defers a decrease from 4 by the fit check; the test then
+// sets the radius to 3 directly, and the unreserve loop raises it back to 4.
+// No decrease from 4 happened, so that is no flap.
+func TestRadiusFlapNotCountedAfterADeferral(t *testing.T) {
+	t.Parallel()
+	const r = floorStart + 1
+	st, _, fill := startFloorCase(t, floorCase{
+		doubling: 0, start: r, fill: map[uint8]int{r: 200, r + 1: 200, r - 1: floorCapacity - 400}, noStub: true,
+	})
+	if err := spinlock.Wait(10*time.Second, func() bool { return st.RadiusDecreaseDeferred(storer.DeferLowerRadiusFull) >= 2 }); err != nil {
+		t.Fatalf("lower_radius_full not counted at radius %d", st.StorageRadius())
+	}
+	if err := st.SetReserveRadiusForTest(r - 1); err != nil {
+		t.Fatal(err)
+	}
+	fill.put(r-1, 100)
+	if err := spinlock.Wait(10*time.Second, func() bool { return st.StorageRadius() >= r }); err != nil {
+		t.Fatalf("radius %d, want the unreserve loop to raise it to %d", st.StorageRadius(), r)
+	}
+	// A few more checks, so that the increase has been noted.
+	deferred := st.RadiusDecreaseDeferred(storer.DeferLowerRadiusFull)
+	if err := spinlock.Wait(10*time.Second, func() bool { return st.RadiusDecreaseDeferred(storer.DeferLowerRadiusFull) >= deferred+2 }); err != nil {
+		t.Fatalf("lower_radius_full not counted after the increase, radius %d", st.StorageRadius())
+	}
+	if n := st.RadiusFlapTotal(); n != 0 {
+		t.Fatalf("radius_flap_total %v, want 0: a deferred decrease from %d was recorded as one that happened", n, r)
+	}
+}

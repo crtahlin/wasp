@@ -96,6 +96,35 @@ func TestFloorUsesLastRobustNetworkDepth(t *testing.T) {
 		wantAfter(t, "radius_floor", floors, []float64{0, 0, 2, 2, 2, 2, 2, 2, 2, 2, 2}, 2)
 		wantAfter(t, "radius_floor_network_depth", networks, []float64{0, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3}, 0)
 	})
+
+	// A stale or missing reading gives no floor but leaves M_last as it
+	// was. Checks 1 to 3: N = M = 4, the floor settles at 3. Check 4: a
+	// reading 16 minutes old with a robust M of 2; check 5: no reading.
+	// Together they clear the settled floor. From check 6, N = 4 is robust
+	// and M is not: the floor is min(4, M_last = 4) - 1 = 3 again, settled
+	// at check 7.
+	t.Run("stale and missing readings keep M_last", func(t *testing.T) {
+		t.Parallel()
+		fn := func(call int) (storer.DepthReading, bool) {
+			switch {
+			case call <= 3:
+				return robust(4, 4), true
+			case call == 4:
+				r := robust(4, 2)
+				r.At = time.Now().Add(-16 * time.Minute)
+				return r, true
+			case call == 5:
+				return storer.DepthReading{}, false
+			default:
+				return mNotRobust(4, 2), true
+			}
+		}
+		_, stub, _ := startFloorCase(t, floorCase{doubling: 1, fill: underHalf(), fn: fn})
+		stub.waitCalls(t, 11)
+		floors, networks, _ := stub.afterChecks()
+		wantAfter(t, "radius_floor_network_depth", networks, []float64{0, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4}, 0)
+		wantAfter(t, "radius_floor", floors, []float64{0, 0, 3, 3, 3, 0, 0, 3, 3, 3, 3}, 0)
+	})
 }
 
 // Test 14: M_last follows each robust M, also at a check where N is not

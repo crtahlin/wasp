@@ -40,3 +40,8 @@ func (db *DB) RadiusFloorNetworkDepthGauge() float64 {
 func (db *DB) RadiusFloorNetworkDepthStaleTotal() float64 {
 	return metricValue(db.metrics.RadiusFloorNetworkDepthStale)
 }
+
+// SetReserveRadiusForTest sets the reserve radius directly, as no decrease
+// by the reserve worker would, so a test can bring the radius below one the
+// worker only deferred a decrease from.
+func (db *DB) SetReserveRadiusForTest(r uint8) error { return db.reserve.SetRadius(r) }
