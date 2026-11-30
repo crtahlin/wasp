@@ -2,6 +2,7 @@
 
 Issue: [#822](https://github.com/crtahlin/wasp/issues/822). Type: fix. Areas: storage, incentives. Stake risk: yes.
 Builds on #696 (`docs/experiments/radius-decrease-after-sync/spec.md`, the settle window) and #583 (the stall gate). Related: #658 and #663 (`docs/experiments/lottery-gate-expiry-and-depth/spec.md`, when a selected node sits out a round).
+Amended by [#877](https://github.com/crtahlin/wasp/issues/877) on 2026-11-30: when the network depth M is not robust, the floor is capped by the last robust M (`M_last`) instead of being taken from N alone. The amendment changes part 1 of the Design, the Trade-offs, the Tests, the Measurement and the Operator decisions. It lands before the implementation pull request #824, which implements it.
 
 ## Terms
 
@@ -12,7 +13,9 @@ Builds on #696 (`docs/experiments/radius-decrease-after-sync/spec.md`, the settl
 - **Neighbours:** connected full-node peers within the node's storage radius that answered the status request in the last salud pass (`peer.neighbor`, `pkg/salud/salud.go:170`).
 - **Neighbourhood depth N:** the most common committed depth among the neighbours, as salud computes it (`committedDepth`, `salud.go:316-334`, the second return value, today exported only as the gauge `bee_salud_neighborhood_radius`).
 - **Network depth M:** the most common committed depth among all peers that answered, from the same salud pass (the first return value; salud already publishes it to `SubscribeNetworkStorageRadius`).
-- **Floor F:** `max(minimumRadius, min(N, M) - d)`, defined only when the reading is robust (Design, part 1).
+- **Robust:** a depth from a salud reading that is at most 15 minutes old, that at least 3 peers answered for, and that more than half of them report (Design, part 1).
+- **Last robust network depth M_last:** the value of M at the most recent reserve worker check whose reading had a robust M. It is unset from the start of the process until the first such check (Design, part 1, #877).
+- **Floor F:** `max(minimumRadius, min(N, M_last) - d)`, defined only when N is robust and M_last is set (Design, part 1). When M is robust at the check, M_last equals M, so this is `max(minimumRadius, min(N, M) - d)`.
 - **Held at r - 1:** the number of reserve chunks the node already stores in bins at or above r - 1, that is `count` plus the chunks it holds in bin r - 1.
 
 ## Problem
@@ -50,14 +53,14 @@ The same is on upstream v2.8.3: the decrease condition at `pkg/storer/reserve.go
 | Signal | What it gives | Used? |
 |---|---|---|
 | Neighbours' committed depth over the status protocol (salud) | N: the depth the node's own neighbourhood commits at, already computed every salud pass, already used for the node's self-health. Reported by each peer about itself. | **Yes, primary.** |
-| All peers' committed depth over the status protocol (salud) | M: the depth most of the network commits at, over far more peers than N. | **Yes, as the lead when the network shrinks** (part 1). |
+| All peers' committed depth over the status protocol (salud) | M: the depth most of the network commits at, over far more peers than N. | **Yes, as the lead when the network shrinks, and as the cap on the floor** (part 1). |
 | Reveals on chain (`Revealed` event with `depth`, `TruthSelected`, `winner().depth`, `currentMinimumDepth()`, all in the mainnet redistribution ABI, `go-storage-incentives-abi` v0.9.4) | The depth staked nodes actually revealed at, weighted by stake, but for the neighbourhood the round selected, a different one each round. | **No.** Wasp binds none of these today (the agent only checks its own reveal, `revealer.go`); adding them is a chain call or a log filter per round. Kept as an open question: a cross-check against peers that misreport. |
 | Peers' storage radius via pullsync | Nothing: the pullsync messages carry cursors and chunks, not radii. | No. |
 | Kademlia neighbourhood depth (`recalcDepth`, `pkg/topology/kademlia/kademlia.go:1073`) | The connectivity depth, from how many peers are connected per bin, and it follows the node's own storage radius (`SetStorageRadius`). It says nothing about the reserve depth of others, and using it would be circular. | No. |
 
 ## Hypothesis
 
-1. A doubled node whose radius never goes below `min(N, M) - d` commits at its neighbourhood's depth, so it neither skips rounds nor risks a freeze from this cause, and the flap cannot start from a decrease below that floor.
+1. A doubled node whose radius never goes below `min(N, M_last) - d` commits at its neighbourhood's depth, so it neither skips rounds nor risks a freeze from this cause, and the flap cannot start from a decrease below that floor.
 2. A decrease that goes ahead only when the chunks held at r - 1 are clearly under capacity no longer starts the flap for any node, doubled or not, and costs nothing: when they are not under capacity, the decrease cannot give the node room, so it would only refill bin r - 1 and step back.
 
 ## Design
@@ -101,22 +104,36 @@ type DepthReading struct {
 
 `node.go` calls `localStore.SetDepthReporter(saludService)` next to `SetPostageSyncHealth`, before `StartReserveWorker`, on every full node; the storer ignores it when d = 0. Without a reporter (the existing tests, a light node) nothing changes.
 
-**When the reading is robust.** Each depth is used only when at least 3 peers answered for it and more than half of them report the most common value (so a tie, or a spread such as 2 at 10 and 2 at 9, is not robust), and the reading is at most 15 minutes old (three salud passes at its maximum interval of 5 minutes). Then:
+**When the reading is robust.** Each depth is used only when at least 3 peers answered for it and more than half of them report the most common value (so a tie, or a spread such as 2 at 10 and 2 at 9, is not robust), and the reading is at most 15 minutes old (three salud passes at its maximum interval of 5 minutes). N and M come from the same salud pass and share its age.
 
-- both robust: `F = max(minimumRadius, min(N, M) - d)`;
-- only N robust: `F = max(minimumRadius, N - d)`;
+**The last robust network depth M_last (#877).** At every check the worker first updates M_last: if the reading's M is robust, M_last becomes that M. This happens whether or not N is robust, and only from a reading that passes the 15-minute age rule. Then:
+
+- both robust: `F = max(minimumRadius, min(N, M) - d)`, and M_last equals M;
+- only N robust, M_last set: `F = max(minimumRadius, min(N, M_last) - d)`;
+- only N robust, M_last not set (no robust M since the process started): no floor; the fit check (part 3) still applies;
 - N not robust: no floor; the fit check (part 3) still applies.
+
+The first two cases are one rule, `F = max(minimumRadius, min(N, M_last) - d)`, because M_last was just set to M in the first. The rule this replaces used `N - d` in the second case, with no cap from M.
+
+The open cases are decided as follows.
+
+- **No robust M yet: no floor.** The alternative, `N - d`, is the uncapped rule this amendment removes: for as long as M stays not robust, a majority of 3 or more neighbours reporting a false depth could set the floor, and through the lift (part 2) raise the radius, with no upper bound. With no floor the node behaves as it does without this spec, plus the fit check, which on its own already defers the decrease in the measured flap (Problem, point 2). The gap is short in the expected case: salud's first pass runs as soon as the start-up stabilizer reports ready (`worker`, `pkg/salud/salud.go`), and a floor needs two checks (30 minutes) to settle after it in any case, so a freshly started node has no settled floor for its first half hour under either rule. The choice only matters on a node whose M is not robust from the start, and that node then loses the floor rather than taking an unbounded one. How often M is not robust on mainnet is not measured; the Measurement records it.
+- **Memory only, not persisted.** M_last lives in the reserve worker's floor state next to the settled floor, which is also kept only in memory. A restart clears it. Persisting it would not give a restarted node a floor sooner, since the floor still needs two checks to settle, and the stored value would be of unknown age after the node had been stopped for hours or days. It would also add on-disk state that the previous build, the rollback target, would have to ignore.
+- **No expiry.** M_last is replaced at every check with a robust M and is otherwise kept until the process ends. The 15-minute rule decides whether a reading describes the present; M_last is by definition a past value, and giving it the same limit would leave the same choice as before any robust M, no floor or the uncapped `N - d`, after 15 minutes. A kept M_last is the more useful of the three, because its effect is bounded both ways: through `min` the floor is never above `N - d`, the depth the current robust neighbourhood reports, and never above `M_last - d`, a depth a strict majority of all answering peers did report. What a stale M_last can still do is in the Trade-offs. M_last itself does not settle over two checks: a robust M already needs a strict majority of all peers that answered, and the floor computed from it still settles over two checks as below. Whether M stays not robust for long periods on mainnet is a question for the Measurement; if it does, an expiry is a follow-up for the operator to decide, not part of this spec.
+
+M_last is taken only from the reading the check reads. A robust M seen in a salud pass between two checks, and replaced by a pass that was not robust before the next check, is not used. This keeps all floor state in the reserve worker, which is the only goroutine that touches it.
 
 **A floor value is acted on only after two consecutive checks computed it.** Until then the previous settled floor stays, and before any settled floor there is none. "No floor" (N not robust at a check) is itself a value and settles the same way: one check without a robust reading keeps the settled floor, two consecutive ones clear it. So a single missed salud pass does not release the floor, and a floor does not outlive a signal that has gone for good. A salud reading that alternates between two depths does not move the radius every 15 minutes.
 
 **The floor check.** When the decrease condition holds, d > 0, a settled floor exists and `radius - 1 < F`, the decrease is deferred, reason `below_neighbourhood_depth`.
 
-**Why `min(N, M)`, and what happens when the depth changes:**
+**Why `min(N, M_last)`, and what happens when the depth changes:**
 
 - **The network shrinks**, for example when a large postage batch expires. Chunks of a batch are spread evenly over the address space, so an expiry lowers the content of every neighbourhood alike. Stock nodes everywhere decrease first, M falls, the floor follows within two checks, and the doubled node's decrease goes ahead under the normal rule (decrease condition, fit check, #696 settle). Using M as well as N is what lets a neighbourhood made only of doubled wasp nodes decrease: none of them would lead, but M falls with the rest of the network.
 - **The network or the neighbourhood grows** (N rises): the floor rises above the radius, and part 2 lifts the radius.
 - **A neighbourhood deeper than the network** (N > M): the floor follows M, so a doubled node there may still decrease below N - d. Its decrease condition rarely holds in a dense neighbourhood. Recorded as a known limit, and the flap metric (part 4) would show it.
-- **No neighbours, or too few answering** (a sparse neighbourhood, a restart before salud's first pass): no floor, behaviour as today plus the fit check.
+- **The network depth is not robust for a while**, for example while most peers are split between two depths during a change: the floor uses M_last, the M from before the change. See the Trade-offs for what that can do.
+- **No neighbours, or too few answering** (a sparse neighbourhood, a restart before salud's first pass), **or no robust M since the start**: no floor, behaviour as today plus the fit check.
 
 ### 2. Lift to the floor (doubled nodes only)
 
@@ -152,6 +169,8 @@ The unreserve loop's increase records whether the radius it raises to equals a r
 |---|---|---|
 | `bee_localstore_radius_decrease_deferred_total{reason}` | counter, existing (#696) | two new labels, `below_neighbourhood_depth` and `lower_radius_full`, created at start; the help text is widened from "because the puller had not yet synced" to "and why" |
 | `bee_localstore_radius_floor` | gauge | the settled floor; 0 when there is none (radius 0 is never a meaningful floor on mainnet) |
+| `bee_localstore_radius_floor_network_depth` | gauge | M_last; 0 while it is not set (#877) |
+| `bee_localstore_radius_floor_network_depth_stale_total` | counter | checks where N was robust, M was not, and the floor used M_last (#877) |
 | `bee_localstore_radius_lift_total` | counter | lifts to the floor (part 2) |
 | `bee_localstore_reserve_size_at_lower_radius` | gauge | held at r - 1, set whenever the fit check computes it |
 | `bee_localstore_radius_flap_total` | counter | part 4 |
@@ -162,6 +181,7 @@ The unreserve loop's increase records whether the radius it raises to equals a r
 - Debug, on a deferral, extending the existing #696 line: `reserve radius decrease deferred` with `radius`, `reason`, and per reason `floor`, `neighbourhood_depth`, `network_depth` or `held_lower`, `capacity`.
 - Info, on a lift: `reserve radius raised to the neighbourhood depth floor` with `radius`, `floor`, `neighbourhood_depth`, `network_depth`.
 - Info, when the settled floor changes: `reserve radius floor changed` with `old`, `new`, `neighbourhood_depth`, `network_depth`, `neighbours`.
+- In the deferral, lift and floor-changed lines, `network_depth` is the value the floor used, which is M_last (#877), and `network_depth_current` says whether it came from the current reading (`true`) or from an earlier check (`false`).
 - Warning, part 4.
 
 The existing `reserve radius decrease` and `reserve radius increase` lines stay as they are, so the operator's current log searches keep working.
@@ -173,9 +193,14 @@ The threshold, the increase path, the unreserve loop's eviction order, the #696 
 ## Trade-offs
 
 - **Genuine decreases when the network shrinks** still happen: through M (part 1) and because a large expiry lowers the held count (part 3). The cost is up to two extra checks (30 minutes) for the floor to settle, on top of the #696 cost.
-- **A node kept too high.** The floor holds a doubled node at `min(N, M) - d`, which is where it holds the same area as its neighbours, scaled by 2^d; that is the point of doubling. The fit check holds a node at r only when r - 1 is already within 1/16 of capacity, so the content it gives up is at most that sixteenth.
-- **Trust in peers' reports.** Committed depths come from peers' own status answers. A majority of a node's neighbours (at least 3) reporting a false depth could raise its floor. salud's self-health check already trusts the same reports, and N is bounded by M through `min`, so peers that misreport can hold the node no higher than the network depth minus d. An on-chain cross-check is an open question.
-- **Wrong-depth windows that remain:** a doubled node over capacity at its floor still raises its radius above it (it cannot store more), and a node with no robust reading behaves as today apart from the fit check.
+- **A node kept too high.** The floor holds a doubled node at `min(N, M_last) - d`, which is where it holds the same area as its neighbours, scaled by 2^d; that is the point of doubling. The fit check holds a node at r only when r - 1 is already within 1/16 of capacity, so the content it gives up is at most that sixteenth.
+- **Trust in peers' reports.** Committed depths come from peers' own status answers. A majority of a node's neighbours (at least 3) reporting a false depth can raise N, and so the floor. salud's self-health check already trusts the same reports. Under the rule in part 1 the floor is never above `max(minimumRadius, M_last - d)`, because every floor value contains `min(N, M_last)` and there is no floor while M_last is not set. One precision: a floor value is acted on only after it has settled, that is, after two consecutive checks computed it. The settled floor is therefore at most `max(minimumRadius, M_last - d)` for the M_last of the check at which it settled. When M_last falls, the settled floor can stay above the new `M_last - d` until a new value has been computed at two consecutive checks; that delay comes from a falling M, not from what neighbours report. Neighbours that misreport can hold the node, by the floor or by the lift, no higher than `max(minimumRadius, M_last - d)` for the M_last of the check at which the floor settled. To raise M_last itself they would have to be a strict majority of all peers that answered the salud pass, not only of the neighbours. On a node connected to few full nodes, the same few peers can be a majority of both, and then the bound does not protect it; the minimum of 3 peers applies to M as well as to N. An on-chain cross-check is an open question.
+- **A stale M_last.** While M is not robust the floor uses the M of an earlier check, for as long as M stays not robust (no expiry, part 1). Two effects remain possible:
+  - **The network depth has risen since M_last** (the network grew while most peers were split between two depths): the floor is lower than `min(N, M) - d` would be with the true M, so a doubled node may decrease below its neighbourhood's depth and skip rounds, as it does without this spec, still limited by the fit check. This ends at the first check with a robust M.
+  - **The network depth has fallen since M_last:** the floor can be higher than with the true M, but never above `N - d`. A doubled node whose own neighbourhood has not fallen is held at its neighbourhood's depth, which is the intended floor. A neighbourhood made only of doubled wasp nodes, which follows the network down only through M (part 1), waits until M is robust again. This also ends at the first check with a robust M.
+
+  How long M stays not robust on mainnet is not known; the Measurement records it.
+- **Wrong-depth windows that remain:** a doubled node over capacity at its floor still raises its radius above it (it cannot store more), a node with no robust N behaves as today apart from the fit check, and so does a node that has not seen a robust M since it started.
 
 ## Protocol impact
 
@@ -196,8 +221,18 @@ None. No message, field or encoding changes; the status protocol already carries
 11. **Flap metric:** a decrease from r, then an unreserve increase to r 10 minutes later: counter 1 and the warning. The same 61 minutes later: counter 0.
 12. **salud:** with a mock status service, `CommittedDepths` reports the neighbour and peer counts and the agreeing counts, the `At` time of the pass, and false before the first pass.
 
+Tests 13 to 17 cover the cap by M_last (#877). Each uses d = 1, a radius r, a fill under half capacity with only a few chunks in bin r - 1 (so the fit check passes, as in test 2), and a stub `DepthReporter` whose reading changes by check. "M not robust" means a fresh reading with at least 3 neighbours agreeing on N and 2 peers answering for M, as in the existing "network not robust" case of test 5.
+
+13. **M not robust uses M_last, `TestFloorUsesLastRobustNetworkDepth`.** Checks 1 to 3: N = M = r + 1, both robust; the floor settles at r. From check 4: N = r + 1 robust, M = r - 1 from 2 peers (not robust). Over six more checks the radius stays at r, `below_neighbourhood_depth` keeps counting, `radius_floor` stays r, `radius_floor_network_depth` stays r + 1, and `radius_floor_network_depth_stale_total` rises by one per check. A second case starts with robust M = r (floor r - 1) and then lets M become not robust with value r + 1: the floor stays r - 1, so the non-robust higher M does not raise it. **Mutations that must fail it:** M used whether robust or not (second case: floor rises to r, or the first case: floor falls); M_last ignored, the branch reverting to `N - d` (second case: floor rises to r); the stale counter not incremented, or incremented when M is robust.
+14. **M_last follows each robust reading, `TestLastNetworkDepthUpdatesOnEachRobustReading`.** The test asserts the settled floor (`radius_floor`) and `radius_floor_network_depth` after each check. Phase 1, checks 1 to 3: N = r + 2 and M = r + 1, both robust; the floor settles at r from check 2, and M_last is r + 1. Phase 2, check 4: N robust, M not robust; check 5: N not robust (2 neighbours), robust M = r. M_last is r from check 5, although N was not robust there. Phase 3, checks 6 to 8: N = r + 2 robust, M not robust; the floor is r - 1 from check 7 (computed at checks 6 and 7 from M_last = r). Phase 4, check 9: robust M = r + 1; check 10: M not robust; the floor computed at both is r and settles at check 10. **Mutations that must fail it:** M_last set once and never replaced (floor stays r in phase 3); M_last replaced only when N is also robust (M_last stays r + 1 at check 5, floor stays r in phase 3); M_last cleared by a check without a robust M (no floor in phase 3).
+15. **No robust M since the start, `TestNoFloorBeforeARobustNetworkDepth`.** From the first check: N = r + 1 robust, M not robust. The radius drops below r when the #696 settle window allows it; `below_neighbourhood_depth` is not counted; `radius_floor` and `radius_floor_network_depth` stay 0. A second case starts the node at radius r - 1 with the same readings: no lift. Then the stub turns M robust at r + 1: the floor settles at r after two checks, and the lift raises the radius to r. A third case first returns readings older than 15 minutes with a robust M, then fresh readings with M not robust: no floor. **Mutations that must fail it:** `N - d` used while M_last is not set (the radius stays at r in the first case, and the second case lifts before M is robust); M_last treated as set from the start, for example initialised to N (same failures); M_last taken from a reading older than 15 minutes (third case: a floor settles).
+16. **A restart clears M_last, `TestLastNetworkDepthNotPersisted`.** A node that has a settled floor from a robust M is closed and opened again on the same data directory with a reporter whose M is not robust and whose N is robust. Over four checks after the restart there is no floor: `below_neighbourhood_depth` is not counted and `radius_floor_network_depth` is 0. **Mutation that must fail it:** M_last written to and read back from the store.
+17. **Misreporting neighbours cannot lift above M_last - d, `TestMisreportingNeighboursCappedByLastNetworkDepth`.** Checks 1 to 3: N = M = r + 1, both robust; the floor settles at r. From check 4: 4 of 5 neighbours report r + 4, so N = r + 4 is robust; 20 peers answered in total and no depth has a strict majority among them, so M is not robust. The node starts at radius r - 1. Over eight checks the lift raises the radius to r and no further, `radius_lift_total` is 1, and the settled floor never exceeds r. A variant in which the same 4 neighbours are a strict majority of all peers that answered (5 peers in total) gives a robust M = r + 4, and the radius is lifted to r + 3. The variant documents the limit stated in the Trade-offs: the cap does not hold when the misreporting peers are a majority of all answering peers. **Mutation that must fail it:** `min(N, M_last)` replaced by N in the branch where M is not robust (the first case lifts the radius to r + 3).
+
+The existing "network not robust" case of test 5, which today expects the radius to stay at `N - d` with M from 2 peers and no earlier robust M, changes its expectation under this amendment: there is no floor, and the decrease goes ahead when the fit check allows it. Test 15 replaces it.
+
 **Mutation checks** (each must make a named test fail, and each is checked as applied before it is run, per the playbook):
-floor check removed (2); `<=` instead of `<` in `radius - 1 < F` (2, 3); `min(N, M)` replaced by N (4); peer minimum ignored (5); majority ignored (5); age ignored (5); floor applied without settling (6); settled floor cleared by a single unrobust check, or never cleared (6); lift removed (7); lift evicts (7, reserve size); lift ignores `IsSampling` (7); floor or lift applied when d = 0 (8); fit check removed (1, 9); margin `>` instead of `>=` (9); held count starting at r instead of r - 1 (9, 1); bin scan on every check (9); lift after the stall gate (10); deferral counted twice (10); flap window ignored (11).
+floor check removed (2); `<=` instead of `<` in `radius - 1 < F` (2, 3); `min(N, M)` replaced by N (4); peer minimum ignored (5); majority ignored (5); age ignored (5); floor applied without settling (6); settled floor cleared by a single unrobust check, or never cleared (6); lift removed (7); lift evicts (7, reserve size); lift ignores `IsSampling` (7); floor or lift applied when d = 0 (8); fit check removed (1, 9); margin `>` instead of `>=` (9); held count starting at r instead of r - 1 (9, 1); bin scan on every check (9); lift after the stall gate (10); deferral counted twice (10); flap window ignored (11); and the mutations listed under tests 13 to 17.
 
 Race detector on `pkg/storer` and `pkg/salud`; check the exit status directly.
 
@@ -233,7 +268,9 @@ The unit and integration tests above, including the flap-loop reproduction (test
 - the committed depth equals the network depth throughout, apart from the first 45 minutes after the swap (salud's first passes after the restart plus the two checks a floor needs to settle);
 - no other regression compared with arm 1: reserve size and within-radius count, pull sync rate and puller errors, and the count of warning and error log lines.
 
-**Recorded in both arms:** the radius and committed depth timeline from `/status`; salud's neighbourhood and network depth with their peer counts; the self-health warning count; reserve size, within-radius count and the threshold; the decrease and increase log lines. In arm 2 also `radius_flap_total`, `radius_lift_total`, `radius_decrease_deferred_total` by reason, `radius_floor` and `reserve_size_at_lower_radius`.
+**Recorded in both arms:** the radius and committed depth timeline from `/status`; salud's neighbourhood and network depth with their peer counts; the self-health warning count; reserve size, within-radius count and the threshold; the decrease and increase log lines. In arm 2 also `radius_flap_total`, `radius_lift_total`, `radius_decrease_deferred_total` by reason, `radius_floor`, `reserve_size_at_lower_radius`, `radius_floor_network_depth` and `radius_floor_network_depth_stale_total` (#877).
+
+**How often M is not robust (#877).** Salud's network depth and peer counts are recorded in both arms, so the results can report, for each arm, the share of salud passes in which M was not robust and the longest run of consecutive passes without a robust M. Arm 2 also gives the share of checks that used M_last (`radius_floor_network_depth_stale_total` against the number of checks). These numbers decide whether M_last needs an expiry (part 1). This one node and one neighbourhood can show that M is not robust for long periods; they cannot show that it never is.
 
 **Cost to other nodes.** One fill only, about 34 GB of pull sync from the node's mainnet neighbours, who pay for it in upload bandwidth and disk reads. Arm 2 reuses the data directory, so it adds no second fill.
 
@@ -250,27 +287,29 @@ It is one neighbourhood, measured before and after rather than as two nodes side
 
 **How the analysis guards against the first two.** The within-radius count is plotted against the threshold over time in both arms, with the network and neighbourhood depth beside it. Arm 2 counts as a pass only if the decrease condition held for a substantial part of it: the count below the threshold, and `radius_decrease_deferred_total` with reason `below_neighbourhood_depth` or `lower_radius_full` rising in at least a quarter of the checks after the first 45 minutes (the #696 reasons do not count, since they also occur on `main`). A deferral is counted only when the decrease condition held, so this shows that the change, not the data, prevented the decrease. If the count stays above the threshold for most of arm 2, or the network depth changes, the result is "inconclusive", not a pass. The deferral reasons also show which part blocked each decrease. With the floor checked first, the fit check is expected to show no deferrals on this node; tests 1 and 9 cover it.
 
-**Genuine decreases** are covered by tests 3 and 4. If the network depth falls during arm 2, the results report whether the node followed within two checks; if it does not fall, the results say this was not observed.
+**Genuine decreases** are covered by tests 3 and 4, and the use of M_last by tests 13 to 17. If the network depth falls during arm 2, the results report whether the node followed within two checks; if it does not fall, the results say this was not observed.
 
-**Negative result:** in arm 2 the node flaps, decreases below the floor, stays below the floor, or commits at a depth other than the network depth after the first 45 minutes while the decrease condition holds; or the floor is missing for more than 10 % of the checks, which would mean the status-protocol signal is not robust enough on mainnet.
+**Negative result:** in arm 2 the node flaps, decreases below the floor, stays below the floor, or commits at a depth other than the network depth after the first 45 minutes while the decrease condition holds; or the floor is missing for more than 10 % of the checks, which would mean the status-protocol signal is not robust enough on mainnet. A floor missing because no robust M has been seen since the start counts as missing.
 
 ## Rollout and rollback
 
-A code change with no setting. The issue carries `stake-risk`, so by rule 4 the implementation pull request merges only on the operator's decision, after its review. It ships in the next build. Order: bench-1 (the measurement above, after the cgo soak has ended), then a single production node on the operator's decision, then the rest. Rollback is the previous build; the persisted radius is valid for it, and it resumes today's behaviour (including the flap).
+A code change with no setting. The issue carries `stake-risk`, so by rule 4 the implementation pull request merges only on the operator's decision, after its review. It ships in the next build. Order: bench-1 (the measurement above, after the cgo soak has ended), then a single production node on the operator's decision, then the rest. Rollback is the previous build; the persisted radius is valid for it, and it resumes today's behaviour (including the flap). M_last is kept only in memory (part 1), so the amendment adds nothing on disk that a rollback has to handle.
+
+The #877 amendment is merged before #824, and #824 implements it before it merges. #824 is not merged, so the uncapped `N - d` rule has not reached `main`.
 
 ## Upstream portability
 
 The defect is present, unmodified, in upstream v2.8.3 (paths and lines under Problem). Upstream would need:
 
 - the fit check (part 3): self-contained in `pkg/storer/reserve.go`, about twenty lines and one bin scan; test 1 runs on upstream as written;
-- the floor and the lift (parts 1 and 2): salud already computes N and M, so it needs only to export the counts behind them, the `DepthReporter` interface in `pkg/storer`, and one call in `node.go`;
+- the floor and the lift (parts 1 and 2): salud already computes N and M, so it needs only to export the counts behind them, the `DepthReporter` interface in `pkg/storer`, one call in `node.go`, and M_last in the reserve worker's memory (#877);
 - nothing from #696 or #583: the parts are independent of the settle window and the stall gate, though without the settle window upstream would flap every 15 minutes rather than 30.
 
 A row for #822 is added to `docs/UPSTREAM.md` with this spec.
 
 ## Configuration
 
-None. The constants (fit margin 1/16, at least 3 peers and a strict majority for a robust reading, at most 15 minutes old, two checks to settle a floor, one hour for the flap window) are compiled in. Each becomes a setting only if the measurement shows its value matters (rule 8).
+None. The constants (fit margin 1/16, at least 3 peers and a strict majority for a robust reading, at most 15 minutes old, two checks to settle a floor, one hour for the flap window) are compiled in. The #877 amendment adds no constant: M_last has no expiry. Each becomes a setting only if the measurement shows its value matters (rule 8).
 
 ## Operator decisions (2026-10-19)
 
@@ -279,5 +318,12 @@ None. The constants (fit margin 1/16, at least 3 peers and a strict majority for
 3. Measurement only on bench-1 and bench-2, as in the Measurement section. bench-2 does code-level tests only; its disk will not be grown. On bench-1 the cgo soak runs first, and this run starts after it has ended and its data directories are removed.
 5. Arm 1 counts as reproduced if the node flaps at least twice or commits below the network depth for at least half of the arm; it runs 24 hours, extended to at most 48.
 4. The implementation pull request merges only on the operator's decision, as written in Rollout.
+
+## Operator decisions (2026-11-30, #877)
+
+1. The floor is capped at the last robust `M - d`. When M is not robust at a check, the floor is `max(minimumRadius, min(N, M_last) - d)`, where M_last is the M of the most recent check with a robust M. When both are robust the rule is unchanged, `min(N, M) - d`, and M_last is updated at every check with a robust M.
+2. The amendment is implemented in #824 before that pull request merges.
+
+The operator also confirmed, on 2026-11-30, the three cases the decision left open: no floor before the first robust M since the start; M_last kept in memory only, so a restart clears it; and no expiry for M_last, with the Measurement deciding whether one is needed (Design, part 1).
 
 Generated with help of AI.
