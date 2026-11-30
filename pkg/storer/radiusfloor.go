@@ -164,6 +164,9 @@ func (db *DB) liftToFloor(radius uint8, f floorValue) bool {
 	}
 	db.metrics.StorageRadius.Set(float64(radius))
 	db.metrics.RadiusLift.Inc()
+	// neighbourhood_depth and network_depth are this check's values: N from
+	// its reading and M_last after it. The settled floor may have been
+	// computed at an earlier check (#877).
 	db.logger.Info("reserve radius raised to the neighbourhood depth floor",
 		"radius", radius, "floor", f.floor,
 		"neighbourhood_depth", db.floor.reading.Neighbourhood, "network_depth", db.floor.networkDepth,
@@ -177,6 +180,8 @@ func (db *DB) floorDeferral(radius uint8, f floorValue) bool {
 		return false
 	}
 	db.metrics.RadiusDecreaseDeferred.WithLabelValues(deferBelowNeighbourhoodDepth).Inc()
+	// As in the lift, the depths are this check's values, and the settled
+	// floor may come from an earlier check (#877).
 	db.logger.Debug("reserve radius decrease deferred",
 		"radius", radius, "reason", deferBelowNeighbourhoodDepth, "floor", f.floor,
 		"neighbourhood_depth", db.floor.reading.Neighbourhood, "network_depth", db.floor.networkDepth,
