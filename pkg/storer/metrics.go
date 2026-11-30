@@ -29,6 +29,8 @@ type metrics struct {
 	OverCapTriggerCount             prometheus.Counter
 	RadiusDecreaseDeferred          *prometheus.CounterVec
 	RadiusFloor                     prometheus.Gauge
+	RadiusFloorNetworkDepth         prometheus.Gauge
+	RadiusFloorNetworkDepthStale    prometheus.Counter
 	RadiusLift                      prometheus.Counter
 	ReserveSizeAtLowerRadius        prometheus.Gauge
 	RadiusFlap                      prometheus.Counter
@@ -369,6 +371,22 @@ func newMetrics() metrics {
 				Subsystem: subsystem,
 				Name:      "radius_floor",
 				Help:      "The settled radius floor of a doubled node, from its neighbourhood's committed depth; 0 when there is none (wasp #822).",
+			},
+		),
+		RadiusFloorNetworkDepth: prometheus.NewGauge(
+			prometheus.GaugeOpts{
+				Namespace: m.Namespace,
+				Subsystem: subsystem,
+				Name:      "radius_floor_network_depth",
+				Help:      "The last robust network committed depth the radius floor of a doubled node is capped by; 0 while there has been none since the start (wasp #877).",
+			},
+		),
+		RadiusFloorNetworkDepthStale: prometheus.NewCounter(
+			prometheus.CounterOpts{
+				Namespace: m.Namespace,
+				Subsystem: subsystem,
+				Name:      "radius_floor_network_depth_stale_total",
+				Help:      "Reserve worker checks where the neighbourhood depth was robust, the network depth was not, and the radius floor used the last robust network depth (wasp #877).",
 			},
 		),
 		RadiusLift: prometheus.NewCounter(

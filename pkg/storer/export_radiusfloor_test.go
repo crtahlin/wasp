@@ -28,3 +28,15 @@ func (db *DB) ReserveSizeAtLowerRadiusGauge() float64 {
 
 // LowerBinScans returns how many bin scans the fit check has made.
 func (db *DB) LowerBinScans() int64 { return db.lowerBinScans.Load() }
+
+// RadiusFloorNetworkDepthGauge returns
+// bee_localstore_radius_floor_network_depth (#877).
+func (db *DB) RadiusFloorNetworkDepthGauge() float64 {
+	return metricValue(db.metrics.RadiusFloorNetworkDepth)
+}
+
+// RadiusFloorNetworkDepthStaleTotal returns
+// bee_localstore_radius_floor_network_depth_stale_total (#877).
+func (db *DB) RadiusFloorNetworkDepthStaleTotal() float64 {
+	return metricValue(db.metrics.RadiusFloorNetworkDepthStale)
+}

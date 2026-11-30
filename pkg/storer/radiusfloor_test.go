@@ -22,7 +22,11 @@ type depthStub struct {
 	st    *storer.DB
 	calls int
 	radii []uint8
-	fn    func(call int) (storer.DepthReading, bool)
+	// floors, networks and stales record radius_floor,
+	// radius_floor_network_depth and radius_floor_network_depth_stale_total
+	// at each call, that is, after the check before it (#877).
+	floors, networks, stales []float64
+	fn                       func(call int) (storer.DepthReading, bool)
 }
 
 func (d *depthStub) CommittedDepths() (storer.DepthReading, bool) {
@@ -31,6 +35,9 @@ func (d *depthStub) CommittedDepths() (storer.DepthReading, bool) {
 	call := d.calls
 	if d.st != nil {
 		d.radii = append(d.radii, d.st.StorageRadius())
+		d.floors = append(d.floors, d.st.RadiusFloorGauge())
+		d.networks = append(d.networks, d.st.RadiusFloorNetworkDepthGauge())
+		d.stales = append(d.stales, d.st.RadiusFloorNetworkDepthStaleTotal())
 	}
 	fn := d.fn
 	d.mu.Unlock()
@@ -48,6 +55,15 @@ func (d *depthStub) timeline() []uint8 {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return append([]uint8(nil), d.radii...)
+}
+
+// afterChecks returns radius_floor, radius_floor_network_depth and
+// radius_floor_network_depth_stale_total as they stood after each check:
+// index k is after check k, index 0 before the first.
+func (d *depthStub) afterChecks() (floors, networks, stales []float64) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return append([]float64(nil), d.floors...), append([]float64(nil), d.networks...), append([]float64(nil), d.stales...)
 }
 
 // waitCalls waits until the worker has run at least n checks.
@@ -251,15 +267,20 @@ func TestDepthReadingRobustness(t *testing.T) {
 		})
 	}
 
-	// The network depth is used only when it is robust itself: a low M
-	// from two peers does not lower the floor below N - d.
+	// The network depth is used only when it is robust itself, and with
+	// no robust M since the start there is no floor, so the decrease goes
+	// ahead (#877; test 15 covers the rest).
 	t.Run("network not robust", func(t *testing.T) {
 		t.Parallel()
 		r := robust(4, 2)
 		r.Peers, r.PeersAgreeing = 2, 2
-		_, stub, _ := startFloorCase(t, floorCase{doubling: 1, fill: underHalf(), fn: constant(r, true)})
-		stub.waitCalls(t, warmupChecks+7)
-		allAt(t, stub.timeline(), floorStart)
+		st, stub, _ := startFloorCase(t, floorCase{doubling: 1, fill: underHalf(), fn: constant(r, true)})
+		if err := spinlock.Wait(10*time.Second, func() bool { return st.StorageRadius() < floorStart }); err != nil {
+			t.Fatalf("radius timeline %v: no decrease, want one with no robust network depth since the start", stub.timeline())
+		}
+		if n := st.RadiusDecreaseDeferred(storer.DeferBelowNeighbourhoodDepth); n != 0 {
+			t.Fatalf("below_neighbourhood_depth counted %v times with no robust network depth since the start", n)
+		}
 	})
 }
 

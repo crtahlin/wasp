@@ -77,20 +77,37 @@ type floorState struct {
 	settled  floorValue // acted on
 	reading  DepthReading
 	readable bool
+	// networkDepth is M_last, the network depth of the most recent check
+	// whose reading had a robust M; networkDepthSet says whether there has
+	// been one since the process started, as 0 is a valid depth. Kept in
+	// memory only, with no expiry (#877).
+	networkDepth    uint8
+	networkDepthSet bool
+	// networkCurrent says whether M_last came from this check's reading.
+	networkCurrent bool
 }
 
-// computeFloor returns the floor the reading gives now, or ok false.
+// computeFloor returns the floor the reading gives now, or ok false. It
+// first updates M_last from a fresh reading whose M is robust, whether or not
+// N is robust. The floor is min(N, M_last) - d, clamped to the minimum
+// radius, and there is none while N is not robust or M_last is not set
+// (#877).
 func (db *DB) computeFloor(reading DepthReading, has bool, now time.Time) floorValue {
+	fs := &db.floor
+	fs.networkCurrent = false
 	if !has || now.Sub(reading.At) > floorMaxAge {
 		return floorValue{}
 	}
-	if !depthRobust(reading.Neighbours, reading.NeighboursAgreeing) {
+	if depthRobust(reading.Peers, reading.PeersAgreeing) {
+		fs.networkDepth, fs.networkDepthSet, fs.networkCurrent = reading.Network, true, true
+	}
+	if !depthRobust(reading.Neighbours, reading.NeighboursAgreeing) || !fs.networkDepthSet {
 		return floorValue{}
 	}
-	depth := reading.Neighbourhood
-	if depthRobust(reading.Peers, reading.PeersAgreeing) {
-		depth = min(depth, reading.Network)
+	if !fs.networkCurrent {
+		db.metrics.RadiusFloorNetworkDepthStale.Inc()
 	}
+	depth := min(reading.Neighbourhood, fs.networkDepth)
 	f := int(depth) - db.reserveOptions.capacityDoubling
 	f = max(f, int(db.reserveOptions.minimumRadius))
 	return floorValue{floor: uint8(f), ok: true}
@@ -111,14 +128,15 @@ func (db *DB) updateFloor(now time.Time) floorValue {
 	reading, has := (*p).CommittedDepths()
 	fs.reading, fs.readable = reading, has
 	cur := db.computeFloor(reading, has, now)
+	db.metrics.RadiusFloorNetworkDepth.Set(float64(fs.networkDepth))
 	if fs.seen && cur == fs.last && cur != fs.settled {
 		old := fs.settled
 		fs.settled = cur
 		db.metrics.RadiusFloor.Set(float64(cur.floor))
 		db.logger.Info("reserve radius floor changed",
 			"old", old.floor, "new", cur.floor,
-			"neighbourhood_depth", reading.Neighbourhood, "network_depth", reading.Network,
-			"neighbours", reading.Neighbours)
+			"neighbourhood_depth", reading.Neighbourhood, "network_depth", fs.networkDepth,
+			"network_depth_current", fs.networkCurrent, "neighbours", reading.Neighbours)
 	}
 	fs.last, fs.seen = cur, true
 	return fs.settled
@@ -148,7 +166,8 @@ func (db *DB) liftToFloor(radius uint8, f floorValue) bool {
 	db.metrics.RadiusLift.Inc()
 	db.logger.Info("reserve radius raised to the neighbourhood depth floor",
 		"radius", radius, "floor", f.floor,
-		"neighbourhood_depth", db.floor.reading.Neighbourhood, "network_depth", db.floor.reading.Network)
+		"neighbourhood_depth", db.floor.reading.Neighbourhood, "network_depth", db.floor.networkDepth,
+		"network_depth_current", db.floor.networkCurrent)
 	return true
 }
 
@@ -160,7 +179,8 @@ func (db *DB) floorDeferral(radius uint8, f floorValue) bool {
 	db.metrics.RadiusDecreaseDeferred.WithLabelValues(deferBelowNeighbourhoodDepth).Inc()
 	db.logger.Debug("reserve radius decrease deferred",
 		"radius", radius, "reason", deferBelowNeighbourhoodDepth, "floor", f.floor,
-		"neighbourhood_depth", db.floor.reading.Neighbourhood, "network_depth", db.floor.reading.Network)
+		"neighbourhood_depth", db.floor.reading.Neighbourhood, "network_depth", db.floor.networkDepth,
+		"network_depth_current", db.floor.networkCurrent)
 	return true
 }
 
