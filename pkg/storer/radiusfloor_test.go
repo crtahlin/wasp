@@ -678,15 +678,13 @@ func TestRadiusFlapCounted(t *testing.T) {
 }
 
 // Test 11, wiring: only a decrease that happened is recorded for the flap
-// metric. The worker defers a decrease from 4 by the fit check; the test then
-// sets the radius to 3 directly, and the unreserve loop raises it back to 4.
-// No decrease from 4 happened, so that is no flap.
+// metric. The worker defers a decrease from 3 by the fit check; the test then
+// sets the radius to 2 directly, and the unreserve loop raises it back to 3.
+// No decrease from 3 happened, so that is no flap.
 func TestRadiusFlapNotCountedAfterADeferral(t *testing.T) {
 	t.Parallel()
-	const r = floorStart + 1
-	st, _, fill := startFloorCase(t, floorCase{
-		doubling: 0, start: r, fill: map[uint8]int{r: 200, r + 1: 200, r - 1: floorCapacity - 400}, noStub: true,
-	})
+	const r = floorStart
+	st, _, fill := startFloorCase(t, floorCase{doubling: 0, fill: lowerFull(), noStub: true})
 	if err := spinlock.Wait(10*time.Second, func() bool { return st.RadiusDecreaseDeferred(storer.DeferLowerRadiusFull) >= 2 }); err != nil {
 		t.Fatalf("lower_radius_full not counted at radius %d", st.StorageRadius())
 	}
