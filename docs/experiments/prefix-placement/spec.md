@@ -1744,22 +1744,43 @@ On a split node that goes wrong:
 **Implementation item:** whenever the sharky path is a symbolic link (seen with
 `Lstat`) or a mount point (its device differs from the localstore directory's),
 nuke keeps it and empties its target, hidden entries included, instead of
-removing it. That does not depend on a split record. The split record gates
-only the refusal: device numbers alone cannot tell an unmounted mount point
-from a default node's plain sharky directory, so nuke reads
-`indexstore/.storage-split` before it removes anything, and only tests that
-the file exists, whether or not it parses. When it exists, nuke refuses unless
-`os.Stat` of the sharky path succeeds (not a dangling link), the resolved
-target is not on the localstore device, the target holds all 32 `shard_NNN`
-files, and the target's device differs from the device of its own parent
-directory. The last test catches a link to a mount root whose drive is
-missing: `os.Stat` then reports the parent file system's device, which need
-not be the localstore device. Nuke must never empty a bare mount point in
+removing it. That does not depend on a split record. A Btrfs subvolume at the
+sharky path has its own device number, so it is treated as a mount point, kept
+and emptied, which is intended. With no split record, a sharky path that is a
+dangling link (an old split node whose drive is missing) has no target to
+empty: nuke keeps the link, reports that it skipped the missing target, and
+carries on with the rest.
+
+**Order.** Nuke removes `indexstore`, and with it both record files, before it
+empties the sharky target. Today the entries of the localstore directory are
+removed in the unsorted order that `Readdirnames` returns
+(`cmd/bee/cmd/db.go:887-899`), so this order is part of the change. An
+interrupted or failed nuke then leaves no record behind, and a rerun empties
+the kept link or mount point as usual.
+
+**Refusal.** The split record gates only the refusal: device numbers alone
+cannot tell an unmounted mount point from a default node's plain sharky
+directory, so nuke reads `indexstore/.storage-split` before it removes
+anything, and only tests that the file exists, whether or not it parses. When
+it exists, nuke refuses unless `os.Stat` of the sharky path succeeds (not a
+dangling link), the resolved target is not on the localstore device, and the
+target holds all 32 `shard_NNN` files. The shard test also catches a link to a
+mount root whose drive is missing: `os.Stat` then reports the parent file
+system's device, which need not be the localstore device, but a bare mount
+root holds no shard files, because a refused start writes nothing under the
+sharky path. The six cases: a link to a subdirectory of the drive passes when
+the drive is present and refuses when it is missing; a link to the mount root
+passes when present and refuses when missing; a direct mount passes when
+present and refuses when missing. Nuke must never empty a bare mount point in
 place of the drive. Without a split record the refusal never applies, and a
-plain sharky directory is removed as today (rule 8). If nuke refuses because
-the drive is gone for good: for a link, create the target directory on a
-replacement drive or remove the link by hand; for a direct mount, remove the
-fstab line and the empty mount point directory; then run nuke again.
+plain sharky directory is removed as today (rule 8).
+
+**If the drive is gone for good,** the refusal stays as long as the split
+record does. First tidy up: for a link, remove the link by hand or point it at
+an empty directory on a replacement drive; for a direct mount, remove the
+fstab line and the empty mount point directory. Then delete
+`indexstore/.storage-split` and run nuke again; with no split record the
+refusal does not apply.
 
 **Until that is built**, nuke a split node as follows. Deleting the files by
 hand is not enough: it would skip the statestore `Nuke()` and keep the
