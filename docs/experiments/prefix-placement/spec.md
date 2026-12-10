@@ -49,7 +49,8 @@ Labels used for numbers:
   pull-sync membership checks, retrieval lookups and index compaction would
   otherwise compete with the chunk data for the drive. About 200 GB of SSD per
   TB of mechanical drive (calculated from measured index sizes, see "Sizing the
-  SSD and RAM"). On NVMe the gain is about nothing (estimate).
+  SSD and RAM"); the drive is mounted at the sharky directory, see "Separating
+  the index and chunk stores". On NVMe the gain is about nothing (estimate).
 - **The price is paid on the write side.** A fill in prefix mode writes to every
   open group at once: on a mechanical drive it is slower than today once a store
   holds many groups, and on an SMR drive it is expected to be worse still (both
@@ -1153,8 +1154,9 @@ Placement fixes the sharky reads. It does nothing for the index:
   stage above has none on its normal path.
 
 So for prefix mode on mechanical drives the index must sit on an SSD
-(operators can mount the `indexstore` directory separately; this is filesystem
-placement, not a wasp setting, and has not been tested here). The sample alone
+(by mounting the mechanical drive at the sharky directory and leaving the
+index on the SSD; there is no wasp setting for it, see "Separating the index
+and chunk stores"). The sample alone
 would not require it, but normal operation does; see "Index on the mechanical
 drive" in "Sizing the SSD and RAM". The measurement records the index share
 separately.
@@ -1351,7 +1353,120 @@ stop pull-sync "do we have it" lookups from hitting the drives.
 **Conclusion: an SSD index is a hard requirement for prefix mode on mechanical
 drives, not an optimisation.** Prefix mode moves the sample's data reads onto
 long sequential runs; leaving the index on the same drive puts the random
-index I/O of pull-sync, retrieval and compaction between those runs.
+index I/O of pull-sync, retrieval and compaction between those runs. How to
+place the two stores on different devices is in "Separating the index and
+chunk stores".
+
+## Separating the index and chunk stores
+
+Prefix mode on mechanical drives needs the index on an SSD and the chunk data on
+the mechanical drive (see "Sizing the SSD and RAM"). This section says how to
+put them there with the code as it is.
+
+### What the code fixes
+
+- The node opens its store at `<data-dir>/localstore`
+  (`pkg/node/node.go:1198`, `DataPathLocalstore = "localstore"` in
+  `pkg/util/ioutil/ioutil.go:15`).
+- Under it the two store directories have fixed names: `indexPath =
+  "indexstore"` and `sharkyPath = "sharky"` (`pkg/storer/storer.go:310-311`).
+- `initStore` stats `indexstore` and creates it with `os.MkdirAll` if it does
+  not exist (`pkg/storer/storer.go:328-335`); the sharky setup does the same
+  with `os.Mkdir` for `sharky` (`pkg/storer/storer.go:620-626`).
+- The offline paths use the same names under the same base path: `bee db
+  compact` (`pkg/storer/compact.go:35`), the dirty-start recovery, which looks
+  for `.DIRTY` inside the sharky directory it is given
+  (`pkg/storer/recover.go:33`, called with the same `sharkyBasePath` at
+  `pkg/storer/storer.go:631`), and
+  `bee db validate` (`pkg/storer/validate.go:41`, `:73`, `:194`). Whatever
+  placement the running node sees, these see too.
+- There is no setting to place either store elsewhere. Placement is done by
+  the file system.
+
+### Recommended: mount the mechanical drive at the sharky directory
+
+Keep the data directory, and with it `indexstore`, on the SSD, and mount the
+mechanical drive directly at `<data-dir>/localstore/sharky`. The node sees an
+ordinary directory. For the packaged default data directory `/var/lib/bee`
+(`packaging/bee.yaml:175`), an `/etc/fstab` line looks like:
+
+```
+UUID=<uuid-of-the-drive>  /var/lib/bee/localstore/sharky  xfs  defaults,noatime  0  2
+```
+
+(`ext4` works the same way; see "Degradation over time and remedies" for the
+file-system recommendation.) Use the file system's UUID, not a device name,
+which can change between boots. Do not add `nofail`: a missing drive should
+stop the boot visibly rather than let the node start without it. The mounted
+directory must belong to the node's user (`bee` in the packaged unit).
+
+### Alternative: a symbolic link
+
+`<data-dir>/localstore/sharky` can instead be a symbolic link to a directory on
+the mechanical drive, for example `/mnt/hdd/sharky`. It works because `os.Stat`
+and file opens follow symbolic links. Two cautions: backup and copy tools may
+copy the link instead of the data behind it unless told otherwise, and the link
+has the same risk as a mount if the drive behind it is not mounted. Beyond
+these points neither method is preferred over the other.
+
+### Hazard: starting without the drive
+
+If the drive is not mounted when the node starts, the sharky directory is an
+empty directory on the SSD (the mount point), or it does not exist and the
+storer creates it. Either way the storer opens new, empty shard files there
+without an error, while the index still names chunks in the shard files that
+are on the missing drive. Reads of those chunks fail, new chunks are written
+to the SSD, and when the drive is mounted again the index names slots in two
+different sets of files. A dirty start in that state is worse: recovery reads
+every indexed chunk, finds them unreadable, and deletes their index entries
+(`pkg/storer/recover.go:75-119`), so the node forgets the data that is still
+on the drive.
+
+Mitigations:
+
+- **(a) Operator side, now:** make the service depend on the mount with a
+  systemd drop-in, for example `/etc/systemd/system/bee.service.d/mount.conf`:
+
+  ```
+  [Unit]
+  RequiresMountsFor=/var/lib/bee/localstore/sharky
+  ```
+
+  The unit then does not start while the drive is missing.
+- **(b) Implementation requirement for prefix mode:** with `sharky-placement:
+  prefix`, the node refuses to start when the sharky directory is missing or
+  holds no shard files while the index holds chunks, and when the layout file
+  records that the two stores were on different devices at creation but they
+  are now on the same device. It exits with the configuration-error code 78,
+  which the packaged unit treats as a failure rather than restarting
+  (`packaging/bee.service`). This stops the node rather than letting it run
+  degraded, because running here destroys data. In every mode, the node logs
+  at start the device of both stores: `st_dev`, and the resolved block device
+  or "unknown". Cost: none in arrival mode; the default behaviour does not
+  change (rule 8), apart from one log line.
+
+### Possible follow-up: a setting for the sharky path
+
+A wasp setting for the sharky directory's path, with today's path as its
+default, would make the separation explicit. It is not needed first, because a
+mount does the job with no code. Listed as a possible follow-up only.
+
+### Moving an existing node's chunk store to a new drive
+
+These steps are not tested here.
+
+1. Stop the node.
+2. Copy `<data-dir>/localstore/sharky` to the new drive, keeping permissions
+   and ownership (`rsync -aHAX` or `cp -a`), and compare checksums of the files
+   (for example `sha256sum` on both sides).
+3. Move the old directory aside, mount the new drive at the sharky path (fstab
+   line above), and add the systemd drop-in.
+4. Start the node, and check that the logged devices are the intended ones.
+5. Keep the old copy until the node has run a sample (`/rchash`) and returned a
+   result.
+
+Phase 0 uses the recommended method: the index stays on the SSD and the
+mechanical drive is mounted at the sharky path.
 
 ## Degradation over time and remedies
 
@@ -1545,7 +1660,8 @@ touched. This was checked against the code, not assumed:
   `--max-reserve-capacity-doubling` raised), and whose index is on an SSD.
   On mechanical drives the SSD index is a requirement, not a preference: an
   operator without one should not turn prefix placement on (see "Sizing the
-  SSD and RAM" for the size, about 200 GB per TB of mechanical drive).
+  SSD and RAM" for the size, about 200 GB per TB of mechanical drive, and
+  "Separating the index and chunk stores" for how to place it).
 - **Who should not:** nodes whose index would share the mechanical drive with
   the chunk data; nodes on SSD or NVMe; single-neighbourhood stores (a
   whole-neighbourhood sort gives nearly the same); stores small enough to stay
@@ -1778,8 +1894,9 @@ filled and exported on the SSD and only then placed on the mechanical drive:
    (the copy keeps each shard file's internal order), with only the chunk
    store on the mechanical drive: `localstore/sharky` goes to the mechanical
    drive and `localstore/indexstore` stays on the SSD. The end-to-end sampler
-   runs (condition 3) use this split; condition 7 is the run with the index
-   moved to the mechanical drive as well.
+   runs (condition 3) use this split, with the drive mounted at the sharky
+   directory as in "Separating the index and chunk stores"; condition 7 is the
+   run with the index moved to the mechanical drive as well.
 3. `bee db export reserve` from the SSD copy, and `bee db export pinning` if
    anything is pinned. The cache is not exported and is lost.
 4. Sort the archive by entry name (the hex address). No tool exists for a
