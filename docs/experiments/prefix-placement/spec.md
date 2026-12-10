@@ -42,8 +42,12 @@ Labels used for numbers:
   `pkg/node/node.go:295` onward). **Headline, with the index on an SSD:** at
   doubling 3 on a 7200 rpm drive the cold sample falls from about 5 to 11 hours
   unsorted, or about 10 to 17 minutes with a whole-neighbourhood sort, to about
-  80 to 130 s (all estimates). With the index on the same mechanical drive add an
-  unmeasured 5 to 60 s (estimate). On NVMe the gain is about nothing (estimate).
+  80 to 130 s (all estimates). **An SSD for the index is a hard requirement of
+  prefix mode on mechanical drives**, not an optimisation: besides the sample,
+  pull-sync membership checks, retrieval lookups and index compaction would
+  otherwise compete with the chunk data for the drive. About 200 GB of SSD per
+  TB of mechanical drive (calculated from measured index sizes, see "Sizing the
+  SSD and RAM"). On NVMe the gain is about nothing (estimate).
 - **The price is paid on the write side.** A fill in prefix mode writes to every
   open group at once: on a mechanical drive it is slower than today once a store
   holds many groups, and on an SMR drive it is expected to be worse still (both
@@ -67,8 +71,9 @@ Labels used for numbers:
   "An operator report"), the same order as our 80 to 130 s estimate.
 - **Prefix placement is opt-in only** (`sharky-placement`, default `arrival`),
   chosen when a store is created; switching an existing node costs a resync.
-  It is meant for mechanical drives or IOPS-capped volumes, more than one
-  neighbourhood, and the index on an SSD (see Configuration).
+  It is meant for mechanical drives or IOPS-capped volumes and more than one
+  neighbourhood, and on mechanical drives it requires the index on an SSD (see
+  Configuration).
 - The work is split. **Phase -1** runs on the SSD bench nodes and a laptop: a
   layout analyzer and a drive service-time model on real bench indexes, a
   trace-driven check, IOPS-capped emulation, and later an aging simulation of
@@ -581,7 +586,8 @@ Both break for a whole-neighbourhood read on a mechanical drive:
   shard goroutine, depends entirely on readahead.
 - **The repeated lookup** would come minutes after the first, for 3.86 million
   keys in disk order, which is random key order. On a store whose index does
-  not fit in memory (about 505 GB of index at 256 neighbourhoods, see below)
+  not fit in memory (about 530 to 610 GB of index at 256 neighbourhoods, see
+  "Sizing the SSD and RAM")
   that is hours of random index reads again.
 
 So prefix mode replaces the read stage, in four steps, all with no per-chunk
@@ -1074,12 +1080,10 @@ The table is not a bound. Other contributions:
 
 Placement fixes the sharky reads. It does nothing for the index:
 
-- The measured index is about 1.8 GB for about 3.8 million chunks, about 470
-  bytes per chunk (calculated from the measured 17.8 GB total minus 16 GB
-  sharky, [storage-engine-eval](../storage-engine-eval/results.md)). A
-  256-neighbourhood store would carry about 505 GB of index (calculated: 1.075
-  billion x 470 bytes),
-  far beyond memory.
+- The index takes about 449 to 566 bytes per chunk (measured on two bench nodes
+  on 2026-12-10, see "Sizing the SSD and RAM"). A 256-neighbourhood store would
+  carry about 530 to 610 GB of index (calculated: 1.075 billion x 493 to 566
+  bytes), far beyond memory.
 - **In a real round** the `chunkBin` walk covers only the node's own
   neighbourhood (see "What the sample reads"): about 3.86 million entries of
   about 106 bytes ([#568 spec](../sampler-bin-range/spec.md)), about 410 MB
@@ -1094,11 +1098,12 @@ Placement fixes the sharky reads. It does nothing for the index:
 - Per-chunk random index lookups would be hours on a mechanical drive; the read
   stage above has none on its normal path.
 
-So for a large store on mechanical drives the index should sit on an SSD
+So for prefix mode on mechanical drives the index must sit on an SSD
 (operators can mount the `indexstore` directory separately; this is filesystem
-placement, not a wasp setting, and has not been tested here). The design does
-not require it for the sample, but the headline numbers assume it, and the
-measurement records the index share separately.
+placement, not a wasp setting, and has not been tested here). The sample alone
+would not require it, but normal operation does; see "Index on the mechanical
+drive" in "Sizing the SSD and RAM". The measurement records the index share
+separately.
 
 ### Summary per device
 
@@ -1132,6 +1137,143 @@ node, a whole-neighbourhood sort, a much smaller change to the sampler alone,
 gets the same or nearly the same result. If Phase 0 shows that the index, not
 the data reads, dominates on a mechanical-drive store, the order of work
 reverses: fix the index side first.
+
+## Sizing the SSD and RAM
+
+Prefix mode on mechanical drives needs the index on an SSD (see "Index on the
+mechanical drive" below). This section sizes that SSD and the RAM from our own
+measurements, so it does not depend on the operator report.
+
+### Measured on two bench nodes
+
+Measured on 2026-12-10 with `du -sb`, read-only, on the running nodes:
+
+**Table: index and chunk store sizes on two bench nodes, 2026-12-10 (measured)**
+
+| Node | indexstore (B) | sharky (B) | Reserve chunks | Cache chunks | Pinned chunks | Total chunks |
+|---|---|---|---|---|---|---|
+| bench-2, mainnet, pebble | 2,256,350,260 | 19,747,080,056 | 4,057,479 | 514,172 | about 3,102 | about 4.575 million |
+| bench-1, testnet | 2,160,488,340 | 21,775,931,789 | 3,814,624 | 996,039 | about 927 | about 4.81 million |
+| Total | 4,416,838,600 | 41,523,011,845 | 7,872,103 | 1,510,211 | about 4,029 | about 9.39 million |
+
+Derived (calculated from the table):
+
+- **Index bytes per stored chunk:** about 493 B (bench-2) and about 449 B
+  (bench-1).
+- **Index bytes per reserve chunk** (index divided by the reserve count only):
+  about 556 B and about 566 B. Reserve chunks carry more index entries than
+  cache chunks (`chunkBin`, batch radius, stamp entries besides
+  `retrievalIdx`), so a store that is mostly reserve is closer to these.
+- **Sharky bytes per chunk, slots plus free slots:** about 4,316 B and about
+  4,527 B (above the 4,201-byte slot because of free slots).
+- **Index as a share of sharky:** about 11.4% and 9.9%. For a store that is
+  almost all reserve, about 12.5 to 12.9% (calculated: 556 / 4,316 and 566 /
+  4,527).
+
+These replace the earlier figure of about 470 B per chunk, which came from an
+older 1.8 GB index on another bench store
+([storage-engine-eval](../storage-engine-eval/results.md)). The earlier figure
+was lower; the figures in this spec now use 449 to 566 B per chunk, the upper
+end for reserve-heavy stores.
+
+### SSD for the index, per mechanical-drive size
+
+- **Index size.** About 10 to 13% of the chunk store (calculated above: 9.9% for
+  the mixed bench-1 store up to about 12.9% for a reserve-only store). A 4 TB
+  chunk store filled as far as possible is mostly reserve, so its index is about
+  400 to 520 GB (calculated).
+- **Headroom for compaction.** Pebble, like other log-structured stores, writes
+  the output of a compaction before it deletes the inputs, and keeps obsolete
+  versions of keys until a compaction removes them, so it needs free space
+  beyond the live data (general behaviour of log-structured stores, described in
+  Pebble's and RocksDB's documentation; the amount was not measured here). The
+  assumption is that a third of the SSD stays free: SSD size = index x 1.5.
+- **Per TB of chunk storage:** about 100 to 130 GB of index and about 150 to 195
+  GB of SSD with headroom (calculated). About **200 GB of SSD per TB of
+  mechanical drive**, so about 1 TB of SSD for 4 TB of chunk storage.
+
+**Table: SSD needed for the index per mechanical-drive size (calculated; index
+10 to 13% of the chunk store, x 1.5 headroom, rounded up to a common SSD size)**
+
+| Chunk storage (HDD) | Chunks held (about) | Index | With headroom | SSD to buy |
+|---|---|---|---|---|
+| 1 TB | 0.22 to 0.23 billion | 100-130 GB | 150-195 GB | 256 GB |
+| 4 TB | 0.88 to 0.93 billion | 400-520 GB | 600-780 GB | 1 TB |
+| 8 TB | 1.77 to 1.85 billion | 800-1,040 GB | 1,200-1,560 GB | 2 TB |
+| 16 TB | 3.5 to 3.7 billion | 1,600-2,080 GB | 2,400-3,120 GB | 4 TB |
+
+Chunks held are calculated at 4,316 to 4,527 B per chunk.
+
+### RAM: what fits and what does not
+
+- **The whole index does not fit** for multi-terabyte stores: about 400 to 520
+  GB at 4 TB and about 1.6 to 2.1 TB at 16 TB (calculated above).
+- **One neighbourhood's index slice fits:** about 4.2 million reserve chunks x
+  556 to 566 B, about 2.3 to 2.4 GB (calculated). A sample touches less of it:
+  the `chunkBin` walk, about 410 MB, and the `retrievalIdx` range, about 200 MB
+  (calculated, see "The index is the next limit").
+- **Bloom filters.** The pebble store in this repository sets a bloom filter of
+  10 bits per key on every level (`pkg/storage/pebblestore/store.go:91-96`),
+  about 1.25 B per key. With about 5 to 6 index keys per reserve chunk
+  (estimate, from the about six index writes per reserve put in
+  [#30](https://github.com/crtahlin/wasp/issues/30)), that is about 6 to 8 B
+  per chunk: about 5.5 to 7.0 GB of filters at 4 TB and about 22 to 28 GB at 16
+  TB (calculated). The two membership checks that run all the time use one key
+  each: pull-sync's `ReserveHas` looks up a batch-radius item
+  (`pkg/pullsync/pullsync.go:397`, `pkg/storer/internal/reserve/reserve.go:395-397`)
+  and a chunk-store `Has` looks up `retrievalIdx`; their filters are about 1.1
+  to 1.2 GB each at 4 TB (calculated).
+- **Block cache.** The default `db-block-cache-capacity` is 32 MB, raised to 64
+  MB usable with Pebble (`cmd/bee/cmd/cmd.go:394`,
+  `pkg/storer/storer.go:281-285`). Pebble keeps filter blocks in that cache
+  rather than holding all of them in memory (estimate from Pebble's design; not
+  checked in the vendored code), so at the default almost none of a
+  multi-terabyte store's filters stay cached, and a membership check may cost
+  an SSD read for the filter. On an SSD that is acceptable; raising the block
+  cache to hold the filters is an option for large hosts, and its effect would
+  need measuring before it becomes a recommendation (rule 8).
+- **Free-slot bit vectors** (today's code, unchanged): about 110 to 116 MB at 4
+  TB and about 440 to 465 MB at 16 TB (calculated: 1 bit per slot).
+- **The prefix-mode sampler stage:** about 220 MB per concurrent sample (see
+  "Memory").
+
+**What this means for a 64 GB host** (estimates, adding the items above):
+
+- **4 TB of chunk storage:** filters 5.5 to 7.0 GB if all were cached, bit
+  vectors about 0.1 GB, sampler about 0.2 GB, plus the node's own working
+  memory. That leaves tens of GB for the page cache, enough to hold a sampled
+  neighbourhood's index slice (2.3 to 2.4 GB) and a larger block cache if one is
+  set. Comfortable.
+- **16 TB of chunk storage:** filters 22 to 28 GB if all were cached, bit
+  vectors about 0.45 GB, sampler about 0.2 GB. It fits, but caching all
+  filters would take up to almost half the RAM; at the default block cache they
+  are not cached and are read from the SSD as needed. Workable with an SSD
+  index; not with the index on the mechanical drive.
+
+### Index on the mechanical drive
+
+Putting the index on the mechanical drive is not only a cost to the sample (the
+5 to 60 s in "The index is the next limit"). In normal operation three other
+loads hit the index all the time, and with the index on the same drive as the
+chunk data they compete with it for the head:
+
+- **Pull-sync membership checks:** one `ReserveHas` per offered chunk, from one
+  goroutine per syncing peer (`pkg/storer/reserve.go:517-525`). At up to 1,000
+  chunks per second during a fill, with filters not cached at the default block
+  cache, many of these become random reads (estimate).
+- **Retrieval lookups:** one `retrievalIdx` lookup per served chunk, random.
+- **Compaction writes:** an LSM store rewrites each byte of index several times
+  as it moves down the levels (write amplification, about six index writes per
+  reserve put before compaction, [#30](https://github.com/crtahlin/wasp/issues/30)),
+  as large sequential writes that move the head away from the data.
+
+This matches the operator report: they kept part of the chunk index in RAM to
+stop pull-sync "do we have it" lookups from hitting the drives.
+
+**Conclusion: an SSD index is a hard requirement for prefix mode on mechanical
+drives, not an optimisation.** Prefix mode moves the sample's data reads onto
+long sequential runs; leaving the index on the same drive puts the random
+index I/O of pull-sync, retrieval and compaction between those runs.
 
 ## Degradation over time and remedies
 
@@ -1303,7 +1445,11 @@ touched. This was checked against the code, not assumed:
   drives or on an IOPS-capped cloud volume, whose store holds more than one
   neighbourhood (`reserve-capacity-doubling` of 1 or more, which above 1 needs
   `--max-reserve-capacity-doubling` raised), and whose index is on an SSD.
-- **Who should not:** nodes on SSD or NVMe; single-neighbourhood stores (a
+  On mechanical drives the SSD index is a requirement, not a preference: an
+  operator without one should not turn prefix placement on (see "Sizing the
+  SSD and RAM" for the size, about 200 GB per TB of mechanical drive).
+- **Who should not:** nodes whose index would share the mechanical drive with
+  the chunk data; nodes on SSD or NVMe; single-neighbourhood stores (a
   whole-neighbourhood sort gives nearly the same); stores small enough to stay
   in the page cache; nodes on SMR drives until the Phase 1 fill measurement
   says otherwise.
@@ -1311,7 +1457,8 @@ touched. This was checked against the code, not assumed:
   resolve the data directory to a device whose `rotational` flag is 1, the
   store is in arrival mode and the doubling is 1 or more, it logs one
   information-level line recommending prefix placement for the next fresh
-  store, with a link to the operator documentation. The flag is unreliable (see
+  store, stating that it requires the index on an SSD, with a link to the
+  operator documentation. The flag is unreliable (see
   the read stage), so this is advice only, and the node never changes the
   layout of a store by itself.
 - **Switching an existing node costs a resync.** The layout of a store is fixed
@@ -1325,7 +1472,9 @@ touched. This was checked against the code, not assumed:
   the node logs a warning at every start and keeps running in the recorded mode,
   rather than refusing to start, and reports the active mode in its metrics.
   Changing it means a migration (see Design).
-- **Turning it on costs** (estimates, see the cost section): about 1 to 3.4% more
+- **Turning it on costs** (estimates, see the cost section): on mechanical
+  drives, an SSD for the index, about 200 GB per TB of chunk storage
+  (calculated, see "Sizing the SSD and RAM"); about 1 to 3.4% more
   disk in steady state and more after radius increases, about 220 MB more memory
   while a sample runs, a slower fill on mechanical and especially SMR drives once
   many groups are open, a fresh store or (small stores only) an export and
@@ -1358,21 +1507,21 @@ settle gate), normalised per chunk iterated.
 
 - **Required: a rented dedicated server with 7200 rpm CMR mechanical drives**,
   with at least 8 cores and RAM smaller than the store under test, so the cold
-  case is real. Space needed (calculated from the store sizes above and the 470
-  bytes per chunk index figure):
+  case is real. Space needed (calculated from the store sizes above and the
+  index figures measured in "Sizing the SSD and RAM"):
   - mechanical drive: both doubling-3 layouts, about 145 GB of shard files plus
-    about 16 GB of index each (calculated: 15.8 to 16.2 GB at 470 bytes per
-    chunk), and the doubling-0 pair, about 24 GB each with index: about 360 to
-    375 GB. Condition 7 uses the arrival store's own index, already on this
+    about 19 GB of index each (calculated: about 33.5 million reserve chunks x
+    556 to 566 bytes), and the doubling-0 pair, about 24 GB each with index
+    (index measured at 2.2 to 2.3 GB): about 375 to 380 GB. Condition 7 uses the arrival store's own index, already on this
     drive, so it needs no extra copy;
-  - SSD: the filled doubling-3 store with its index (about 161 GB), the export
+  - SSD: the filled doubling-3 store with its index (about 164 to 165 GB), the export
     archive and, while it is split, the 256 bucket files. A tar entry is about
     5,120 bytes (a payload of 4 bytes of length, up to 4,104 bytes of data and
     the stamp, `cmd/bee/cmd/db.go:904-920`, padded to 4,608 bytes, plus a
     512-byte header), so the archive is about 172 GB for about 33.5 million
     entries (calculated), more if a chunk with several stamps is exported once
     per stamp. Peak use is during the split: store, archive and buckets, about
-    505 to 510 GB (calculated). A 1 TB SSD is specified.
+    510 to 515 GB (calculated). A 1 TB SSD is specified.
   - Linux, ext4, as the bench specification requires
     (`docs/agent-playbooks/bench-vm-spec.md`). The drive model and whether it is
     CMR or SMR are recorded, since vendors do not always label SMR.
@@ -1393,8 +1542,8 @@ doing. Every condition is three runs where it is a run, as everywhere else.
 
 **(a) Layout analyzer.** A tool reads the real `retrievalIdx`, `chunkBin` and
 shard-file mapping of a bench node, from a copy of the index taken while the
-node is stopped (about 1.8 GB at doubling 0, measured, about 16 GB at doubling
-3, calculated), never from the live store. For one neighbourhood it computes
+node is stopped (about 2.2 to 2.3 GB at doubling 0, measured on 2026-12-10,
+about 19 GB at doubling 3, calculated), never from the live store. For one neighbourhood it computes
 the sequence of byte offsets that each read strategy would issue:
 
 - today, unsorted (`chunkBin` order);
@@ -1586,7 +1735,7 @@ in flight, two, and interleaved, to check the one-read-at-a-time rule there.
 evicting, which changes the layouts between runs. A node with no peers still
 follows the chain, so batch expiry can still evict chunks between runs. All
 Phase 0 timing is therefore done offline, and the arrival store is restored
-from a fixed snapshot copy before every sampler run (about 161 GB from the SSD,
+from a fixed snapshot copy before every sampler run (about 165 GB from the SSD,
 about 11 to 18 minutes at 150 to 250 MB/s, calculated). Offline means: the node runs with no
 bootnodes and its peer port closed by the firewall, so it has no peers, and the
 read tool runs with the node stopped. Before the timed runs, a trial confirms
