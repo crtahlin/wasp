@@ -1752,9 +1752,13 @@ removing it. That does not depend on a split record. A Btrfs subvolume at the
 sharky path has its own device number, so it is treated as a mount point, kept
 and emptied, which is intended. With no split record, a sharky path that is a
 dangling link (an old split node whose drive is missing) has no target to
-empty: nuke keeps the link, logs a warning-level line naming the resolved
-target it skipped and the remedy for when the drive returns (`find <target>
--mindepth 1 -delete`), carries on with the rest, and exits with status 0.
+empty: nuke keeps the link, logs a warning-level line naming the target it
+skipped and the remedy for when the drive returns (`find <target> -mindepth 1
+-delete`), carries on with the rest, and exits with status 0. For a dangling
+link, `filepath.EvalSymlinks` fails, so the target is taken from `os.Readlink`
+(followed link by link, a relative link resolved against the directory that
+holds it). A failure to resolve the target is never fatal here: the line then
+names the link itself.
 
 **Order.** Nuke removes `indexstore`, and with it both record files, before it
 empties the sharky target. Today the entries of the localstore directory are
@@ -1769,34 +1773,38 @@ directory, so nuke reads `indexstore/.storage-split` before it removes
 anything, and only tests that the file exists, whether or not it parses. The
 whole decision (the record, `os.Stat`, the device test and the shard test) is
 made before the first removal (`cmd/bee/cmd/db.go:816-822`) and before the
-10-second countdown (`:809-813`), so a refusal does not wait. A layout where
-`indexstore` itself is a link to another device is not supported: nuke
-compares the sharky target against the localstore device, while start-up rule
-1 compares it against `indexstore`. When
-it exists, nuke refuses unless `os.Stat` of the sharky path succeeds (not a
-dangling link), the resolved target is not on the localstore device, and the
+10-second countdown (`:809-813`), so a refusal does not wait. After the
+countdown, nuke repeats the `os.Stat` and device tests before the first
+removal, because the drive can be unmounted while it waits. When the record
+exists, nuke refuses unless `os.Stat` of the sharky path succeeds (not a
+dangling link), the resolved target is not on the device of `indexstore`
+(`os.Stat` of `indexstore`, which is still present because the decision comes
+before any removal; this is the same comparison as start-up rule 1), and the
 target holds all 32 `shard_NNN` files. The shard test also catches a link to a
 mount root whose drive is missing: `os.Stat` then reports the parent file
-system's device, which need not be the localstore device, but a bare mount
-root holds no shard files, because a refused start writes nothing under the
-sharky path. The six cases: a link to a subdirectory of the drive passes when
-the drive is present and refuses when it is missing; a link to the mount root
-passes when present and refuses when missing; a direct mount passes when
+system's device, which need not be the device of `indexstore`, but a bare
+mount root holds no shard files, because a refused start writes nothing under
+the sharky path. The six cases: a link to a subdirectory of the drive passes
+when the drive is present and refuses when it is missing; a link to the mount
+root passes when present and refuses when missing; a direct mount passes when
 present and refuses when missing. The link to the mount root is not
 recommended, because the shard test is not a full guard there: a start without
 the drive on a build before the start-up check, or on stock Bee after a
-rollback, writes `.DIRTY` and 32 empty shard files into the bare mount root,
-and a later nuke with the drive missing then passes and empties that bare
-mount point. The drive itself is not touched, so no data is lost, but the
-protection is gone; this is a residual risk, and no further test is added for
-it. Apart from that case, nuke never empties a bare mount point in place of the
-drive. Without a split record the refusal never applies, and a plain sharky
+rollback, writes `.DIRTY` and 32 empty shard files into the bare mount root.
+If the parent file system is not the device of `indexstore`, a later nuke
+with the drive missing then passes and empties that bare mount point. The
+drive itself is not touched, so no data is lost, but the protection is gone;
+this is a residual risk, and no further test is added for it. When the drive
+returns it still holds the old shard files with no index; empty it completely
+(`find <mount root> -mindepth 1 -delete`) before the next start. Apart from
+that case, nuke never empties a bare mount point in place of the drive.
+Without a split record the refusal never applies, and a plain sharky
 directory is removed as today (rule 8).
 
 **Nuke's refusal message,** for example: "refusing to nuke:
 indexstore/.storage-split records that the chunk store is on a separate device,
 but <sharky path> (resolved to <target>) <is a dangling link | is on the
-localstore device | does not hold all 32 shard files>; mount the chunk-store
+device of indexstore | does not hold all 32 shard files>; mount the chunk-store
 drive and run nuke again, or if the drive is gone for good, follow 'If the drive
 is gone for good' (tidy the link or fstab line, delete
 indexstore/.storage-split, then nuke)". It names the record file, the sharky
