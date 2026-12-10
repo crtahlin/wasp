@@ -1429,9 +1429,11 @@ writes nothing under the sharky path; `initStore` and the core migration
 before that. Until the start-up check below is built, this failure exits with
 status 1, and the packaged unit (`Restart=always`, `RestartSec=5s`,
 `packaging/bee.service:12-13`) restarts the node every 5 s until the drive is
-back. A link that points at the mount root itself (`/mnt/hdd1`) does
-not have this property, because the empty mount point is an ordinary directory
-when the drive is missing; it has the same risk as the direct mount below.
+back. Link to a subdirectory of the mounted drive, never to the mount root. A
+link that points at the mount root itself (`/mnt/hdd1`) does not have this
+property, because the empty mount point is an ordinary directory when the
+drive is missing; it has the same risk as the direct mount below, and it
+weakens the planned nuke check (see "`bee db nuke` on a split node").
 
 Backup and copy tools may copy the link instead of the data behind it unless
 told otherwise; check the tool's settings for symbolic links.
@@ -1613,12 +1615,14 @@ node keeps writing to those hidden files.
     indexstore/.storage-split), but <path> is missing, incomplete or on the
     index device; mount the chunk-store drive, or if the stores were moved onto
     one device on purpose see 'Clearing the split record' in the operator
-    documentation; if the drive has failed, fit a new drive, then nuke and
-    resync". For a mode record on a one-device prefix store, for example:
-    "refusing to open the chunk store: the index records a prefix store (mode
-    record in indexstore/.storage-mode), but <path> is missing or incomplete;
-    restore the sharky directory from a backup, or nuke and resync the node".
-    For case 3: "refusing to open the chunk store: the mode record in
+    documentation; if the drive is gone for good, follow 'If the drive is gone
+    for good' under 'bee db nuke on a split node' (tidy the link or fstab line,
+    delete indexstore/.storage-split, then nuke and resync)". For a mode record
+    on a one-device prefix store, for example: "refusing to open the chunk
+    store: the index records a prefix store (mode record in
+    indexstore/.storage-mode), but <path> is missing or incomplete; restore the
+    sharky directory from a backup, or nuke and resync the node". For case 3:
+    "refusing to open the chunk store: the mode record in
     indexstore/.storage-mode and <path>/layout disagree, or the layout file is
     missing; restore the layout file, or if it is lost, nuke and resync". For a
     stale chunk store: "refusing to open the chunk store: the index is empty but
@@ -1748,20 +1752,27 @@ removing it. That does not depend on a split record. A Btrfs subvolume at the
 sharky path has its own device number, so it is treated as a mount point, kept
 and emptied, which is intended. With no split record, a sharky path that is a
 dangling link (an old split node whose drive is missing) has no target to
-empty: nuke keeps the link, reports that it skipped the missing target, and
-carries on with the rest.
+empty: nuke keeps the link, logs a warning-level line naming the resolved
+target it skipped and the remedy for when the drive returns (`find <target>
+-mindepth 1 -delete`), carries on with the rest, and exits with status 0.
 
 **Order.** Nuke removes `indexstore`, and with it both record files, before it
 empties the sharky target. Today the entries of the localstore directory are
 removed in the unsorted order that `Readdirnames` returns
-(`cmd/bee/cmd/db.go:887-899`), so this order is part of the change. An
-interrupted or failed nuke then leaves no record behind, and a rerun empties
-the kept link or mount point as usual.
+(`cmd/bee/cmd/db.go:890`, removal loop at `:895-900`), so this order is part of
+the change. An interrupted or failed nuke then leaves no record behind, and a
+rerun with the drive present empties the kept link or mount point as usual.
 
 **Refusal.** The split record gates only the refusal: device numbers alone
 cannot tell an unmounted mount point from a default node's plain sharky
 directory, so nuke reads `indexstore/.storage-split` before it removes
-anything, and only tests that the file exists, whether or not it parses. When
+anything, and only tests that the file exists, whether or not it parses. The
+whole decision (the record, `os.Stat`, the device test and the shard test) is
+made before the first removal (`cmd/bee/cmd/db.go:816-822`) and before the
+10-second countdown (`:809-813`), so a refusal does not wait. A layout where
+`indexstore` itself is a link to another device is not supported: nuke
+compares the sharky target against the localstore device, while start-up rule
+1 compares it against `indexstore`. When
 it exists, nuke refuses unless `os.Stat` of the sharky path succeeds (not a
 dangling link), the resolved target is not on the localstore device, and the
 target holds all 32 `shard_NNN` files. The shard test also catches a link to a
@@ -1771,9 +1782,25 @@ root holds no shard files, because a refused start writes nothing under the
 sharky path. The six cases: a link to a subdirectory of the drive passes when
 the drive is present and refuses when it is missing; a link to the mount root
 passes when present and refuses when missing; a direct mount passes when
-present and refuses when missing. Nuke must never empty a bare mount point in
-place of the drive. Without a split record the refusal never applies, and a
-plain sharky directory is removed as today (rule 8).
+present and refuses when missing. The link to the mount root is not
+recommended, because the shard test is not a full guard there: a start without
+the drive on a build before the start-up check, or on stock Bee after a
+rollback, writes `.DIRTY` and 32 empty shard files into the bare mount root,
+and a later nuke with the drive missing then passes and empties that bare
+mount point. The drive itself is not touched, so no data is lost, but the
+protection is gone; this is a residual risk, and no further test is added for
+it. Apart from that case, nuke never empties a bare mount point in place of the
+drive. Without a split record the refusal never applies, and a plain sharky
+directory is removed as today (rule 8).
+
+**Nuke's refusal message,** for example: "refusing to nuke:
+indexstore/.storage-split records that the chunk store is on a separate device,
+but <sharky path> (resolved to <target>) <is a dangling link | is on the
+localstore device | does not hold all 32 shard files>; mount the chunk-store
+drive and run nuke again, or if the drive is gone for good, follow 'If the drive
+is gone for good' (tidy the link or fstab line, delete
+indexstore/.storage-split, then nuke)". It names the record file, the sharky
+target and the test that failed.
 
 **If the drive is gone for good,** the refusal stays as long as the split
 record does. First tidy up: for a link, remove the link by hand or point it at
