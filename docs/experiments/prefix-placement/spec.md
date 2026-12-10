@@ -75,7 +75,8 @@ Labels used for numbers:
   neighbourhood, and on mechanical drives it requires the index on an SSD (see
   Configuration).
 - The work is split. **Phase -1** runs on the SSD bench nodes and a laptop: a
-  layout analyzer and a drive service-time model on real bench indexes, a
+  layout analyzer and a drive service-time model on real bench indexes
+  (doubling 3 extrapolated), a
   trace-driven check, IOPS-capped emulation, and later an aging simulation of
   the allocator; it decides whether to rent a mechanical drive. **Phase 0**
   needs no placement code: it measures, on a
@@ -268,7 +269,10 @@ To be usable as data, the report needs:
 2. How old the store was when the sample was timed.
 3. Whether the sample time grew as the store aged.
 4. Whether the index (or the part that the sample walks) was in RAM at the time.
-5. Whether the time was measured from a cold or a warm page cache, and how the
+5. How the store was laid out over the 2 x 8 TB drives (RAID 0, RAID 1, or
+   separate files per drive), because two heads reading in parallel change the
+   comparison with our single-drive 80 to 130 s estimate.
+6. Whether the time was measured from a cold or a warm page cache, and how the
    lottery sample was timed.
 
 ## Hypothesis
@@ -605,9 +609,19 @@ random lookup:
    (about 180 to 195 MB in total, calculated). Before the iterator for this scan
    is created, the stage registers its release watch (step 4).
 3. **Read runs, one device read at a time.** Items are sorted by
-   `(shard, slot)` and grouped into runs of consecutive wanted slots within an
-   extent. Each run is read with one run read (see "Interface change"), up to a
-   whole extent, 17.2 MB. Exactly one run read is outstanding on the device at a
+   `(shard, slot)` and grouped into runs within an extent. A run continues
+   across a gap of unwanted slots (holes, or chunks that the batch and type
+   filters of phase 1 dropped) as long as the gap is smaller than `maxRunGap`;
+   the gap is read and discarded. Each run is read with one run read (see
+   "Interface change"), up to a whole extent, 17.2 MB, so where gaps are small
+   an extent is one read. `maxRunGap` is a constant with a default of 1 MiB:
+   reading through a gap costs its transfer time, and starting a new request
+   after it costs up to one rotation, 8.33 ms at 7,200 rpm, which is the time to
+   transfer about 1.25 to 2.1 MB at 150 to 250 MB/s (calculated), so gaps below
+   1 MiB are always cheaper to read through. A gap above `maxRunGap` ends the
+   run; the next run is an extra request that costs up to one rotation and does
+   not transfer the gap. The constant becomes a setting only if a measurement
+   shows a different value matters (rule 8). Exactly one run read is outstanding on the device at a
    time, on every kind of device; a second buffer lets the hashers work on the
    previous run while the next one is read, which is double buffering for
    hashing, not a second device read. Two concurrent large reads would be split
@@ -755,7 +769,8 @@ conversion.
   operators who raise doubling pay this once anyway. A resync costs network
   time: at up to 1,000 chunks per second
   ([eviction-rate-default](../eviction-rate-default/spec.md)) a doubling-3
-  reserve takes about 9 hours and 1 billion chunks about 11.5 days
+  reserve takes about 10 hours (calculated: 34.55 million / 1,000 per second,
+  9.6 h) and 1 billion chunks about 11.5 days
   (calculated; real fill rates vary).
 - **Export and import keeps the data but is slow on mechanical drives.** `bee db
   export reserve` walks `IterateChunks(0)` in `chunkBin` order and loads each
@@ -1316,7 +1331,7 @@ estimate)**
 
 | Mechanism | How it happens | Estimated effect |
 |---|---|---|
-| Holes inside a group's extents | Batch expiry evicts chunks spread over all groups; the group refills them only as its own chunks arrive. A run read reads through holes, so the transfer grows with the hole fraction. | At 10% holes (assumption): 18 GB instead of 16.2 GB per sample, about 7 to 12 s more (calculated at 150 to 250 MB/s). |
+| Holes inside a group's extents | Batch expiry evicts chunks spread over all groups; the group refills them only as its own chunks arrive. A run read reads through holes smaller than `maxRunGap` (step 3 of the read stage), so the transfer grows with the hole fraction; a hole above it costs one extra request, up to one rotation (8.33 ms, calculated), instead. | At 10% holes (assumption): 18 GB instead of 16.2 GB per sample, about 7 to 12 s more (calculated at 150 to 250 MB/s). |
 | A group spilling into many partly used extents | A burst of arrivals opens new extents, and later evictions leave holes spread over all of them; radius decreases followed by increases do the same. | At an average fill of 50%: about 1,880 extents instead of 940, 32.4 GB swept, about 150 to 250 s in total (calculated from the device figures). Misses about 210 s at the slow end. |
 | File-system fragmentation | Shard files grow extent by extent over months. On a nearly full or aged file system, one 17.2 MB extent can be placed in several pieces. | Each extra piece is one more seek: at 2 pieces per extent about 8 to 11 s more, at 4 pieces about 23 to 34 s more (calculated: 940 extents x pieces-1 x 8 to 12 ms). |
 | `misc` growth and reserve chunks in `misc` | `misc` holds cache, upload and pinned chunks in arrival order; its size is bounded by the cache capacity plus local data. Reserve chunks that were first stored as cache data stay in `misc` and are read through the locked path (Rule 0), one random read and one random lookup each. | If 0.1% of the sample sits in `misc`: about 3,860 random reads, about 19 to 31 s more; at 1%, about 190 to 310 s more (calculated at 5 to 8 ms each; the fraction itself is unknown). |
@@ -1354,7 +1369,7 @@ input. Phase 1 measures the fraction of each sample read from `misc`.
 - A derived figure: the predicted sweep of a sample, the total size of the
   extents a neighbourhood's sample reads, as a multiple of the data it holds.
 - Alert thresholds (estimates, to be confirmed by the aging simulation in
-  Phase -1 (d)): predicted sweep above 1.25 times the data; average fill of a
+  Phase -1 step D): predicted sweep above 1.25 times the data; average fill of a
   group below 80%; more than 2 file-system pieces per extent on average;
   more than 0.1% of a sample read from `misc`.
 
@@ -1371,15 +1386,26 @@ input. Phase 1 measures the fraction of each sample read from `misc`.
   sample is protected by the release watch: the old slot's release sets its bit
   (Rule 1), so a sample that saw the old location falls back to the locked path
   (Rule 3), and the new slot is either in a watched extent or not (Rule 0).
-- It runs only when no sample is running (it checks `IsSampling`, as the
-  puller does, `pkg/puller/puller.go:457`) and is rate-limited; the rate becomes
-  a setting only if measured to matter (rule 8).
+- **A sample starting in the middle of a move** is still safe. The old slot is
+  released only after the index commit, through the transaction
+  (`transaction.go:216-224`), so the Rule 2 argument and its test hold for
+  repack as for any other writer. A new slot in a fresh extent is outside the
+  sample's watch and is read through the locked path (Rule 0); a new slot in a
+  watched extent is written before the index commit, so a scan that sees the
+  new location also sees the written bytes.
+- It checks `IsSampling` before every move or small batch of moves and pauses
+  while any sample runs, as the puller does (`pkg/puller/puller.go:457`).
+  `IsSampling` counts every sample, lottery and `/rchash` alike
+  (`samplingActive`, `pkg/storer/evictionsample.go:53-65`). The pause is not
+  needed for correctness; it is there because repack I/O during a sample would
+  cost seeks on a mechanical drive. It is rate-limited; the rate becomes a
+  setting only if measured to matter (rule 8).
 - **Write cost** (estimates): assume a settled turnover of 1 to 10 chunks per
   second per neighbourhood (the assumption used in option (c)), 86,000 to
   864,000 chunks a day, and that 10% of that turnover ends up as spill that
   needs moving (assumption). That is 8,600 to 86,000 moves a day, about 36 to
-  360 MB written and as much read per neighbourhood, plus one `retrievalIdx`
-  write per move (calculated at 4,201 bytes per move). For 256 neighbourhoods,
+  360 MB written (calculated at 4,201 bytes per move) and as much read per
+  neighbourhood, plus one `retrievalIdx` write per move. For 256 neighbourhoods,
   about 9 to 93 GB a day. A one-off repair after a radius change or a large
   batch expiry can rewrite up to a whole neighbourhood, about 16 GB
   (calculated).
@@ -1392,9 +1418,10 @@ does per shard. Until then `bee db compact` refuses in prefix mode.
 
 **What is in Phase 1 and what triggers repair.** Phase 1 contains the
 preventive measures and the monitoring. The background repack is built only if
-the aging simulation (Phase -1 (d), run on the Phase 1 allocator) or Phase 1's
+the aging simulation (Phase -1 step D, run on the Phase 1 allocator) or Phase 1's
 own measurements show a group's fill falling below 80%, or the predicted sweep
-rising above 1.25 times the data, within about six simulated months at the
+rising above 1.25 times the data, within about six simulated months
+(assumption) at the
 assumed churn; then it is a separate issue with its own measurement. The
 offline repack is deferred until an operator needs it.
 
@@ -1457,13 +1484,15 @@ touched. This was checked against the code, not assumed:
   resolve the data directory to a device whose `rotational` flag is 1, the
   store is in arrival mode and the doubling is 1 or more, it logs one
   information-level line recommending prefix placement for the next fresh
-  store, stating that it requires the index on an SSD, with a link to the
-  operator documentation. The flag is unreliable (see
-  the read stage), so this is advice only, and the node never changes the
+  store, with a link to the operator documentation. The line names both
+  conditions it cannot check: "if this volume is a mechanical drive and the
+  index is on an SSD". The `rotational` flag is also 1 on hardware RAID and
+  many virtual disks (see the read stage), and the node does not check where
+  the index is, so this is advice only, and the node never changes the
   layout of a store by itself.
 - **Switching an existing node costs a resync.** The layout of a store is fixed
   when it is created; switching means `bee db nuke` and filling the reserve
-  again from peers, about 9 hours for a doubling-3 reserve at 1,000 chunks per
+  again from peers, about 10 hours for a doubling-3 reserve at 1,000 chunks per
   second (calculated), or for small stores an export and import once the import
   passes the node's overlay ([#887](https://github.com/crtahlin/wasp/issues/887)).
 - **Write-once, decided at initialisation** (rule 8: on-disk layout). The value
@@ -1540,10 +1569,17 @@ No mechanical drive is available now. Phase -1 runs on the existing SSD bench
 nodes and on a laptop, and decides whether Phase 0, the rented drive, is worth
 doing. Every condition is three runs where it is a run, as everywhere else.
 
-**(a) Layout analyzer.** A tool reads the real `retrievalIdx`, `chunkBin` and
-shard-file mapping of a bench node, from a copy of the index taken while the
-node is stopped (about 2.2 to 2.3 GB at doubling 0, measured on 2026-12-10,
-about 19 GB at doubling 3, calculated), never from the live store. For one neighbourhood it computes
+**Step A, layout analyzer.** A tool reads the real `retrievalIdx`, `chunkBin` and
+shard-file mapping of a bench node. The index is read from a copy taken while
+the node is stopped, never from the live store: about 2.2 to 2.3 GB at
+doubling 0 (measured on 2026-12-10), and about 4.2 to 8.6 GB for a doubling 1
+or 2 store (calculated: 7.55 and 15.26 million reserve chunks, from the
+[doubling results](../reserve-capacity-doubling/results.md), x 556 to 566 B).
+No doubling-3 store exists on a bench node, and whether a doubling 1 or 2
+store is still on disk was not checked; if none is, one is filled first. The
+shard-file mapping (`FIEMAP`) is captured on the bench node against the live
+shard files, at the same time as the index copy, because a copied file has a
+different physical layout. For one neighbourhood it computes
 the sequence of byte offsets that each read strategy would issue:
 
 - today, unsorted (`chunkBin` order);
@@ -1571,20 +1607,26 @@ Offsets inside shard files are mapped to device positions with the node's real
 file layout (`FIEMAP`) and, as a second case, with contiguous files, since a
 fresh drive would have them contiguous.
 
-The output is a predicted sample I/O time per strategy and per store size
-(doubling 0 and 3 from real bench indexes; larger stores by scaling the
-offsets, marked as extrapolated). The same offset sequences are replayed with
+The output is a predicted sample I/O time per strategy and per store size, and
+the distribution of gap sizes between wanted slots (which sets how often a run
+read crosses `maxRunGap`). Doubling 0 and 1 or 2 come from real bench indexes;
+doubling 3 and larger stores come from scaling the offsets and are marked as
+extrapolated. The same offset sequences are replayed with
 `fio` (its replay of an I/O log) on the bench SSD. That checks the tool chain
 and the SSD prediction against a real device, and it cannot check seek costs,
 because an SSD has none; that limit is stated with the results.
 
-**(b) Trace-driven check.** Record the real block-level offsets of `/rchash`
+**Step B, trace-driven check.** Record the real block-level offsets of `/rchash`
 samples on a bench node with `blktrace` (or `bpftrace` on the block layer),
 three runs, at sort window 0 and at its cap, and replay them through the same
 model. This replaces the analyzer's idea of what the sampler issues with what
-it actually issued, including readahead, request merging and index reads.
+it actually issued, including readahead, request merging and index reads. Its
+limit: a trace from an SSD run records the order, concurrency and merging that
+the sampler produced at SSD speed. Replaying it through a mechanical-drive
+model assumes the sampler would issue the same sequence on a slow device, where
+fewer requests are in flight and the kernel may merge differently.
 
-**(c) IOPS-capped emulation.** Limit the bench SSD with cgroup v2 `io.max` for
+**Step C, IOPS-capped emulation.** Limit the bench SSD with cgroup v2 `io.max` for
 the node's process: `riops=3000` and `rbps` at about 125 MB/s to emulate a
 3,000-IOPS cloud volume, and `riops=150` with `rbps` at about 200 MB/s for a
 rough mechanical-drive cap; run `/rchash` at sort window 0 and at its cap,
@@ -1594,19 +1636,19 @@ cloud-volume case and only indicative for mechanical drives. Whether `io.max`
 counts requests before or after the block layer merges them is checked in a
 trial run, because that changes what the cap means for large sequential reads.
 
-**(d) Aging simulation of the allocator.** Once the Phase 1 allocator exists,
+**Step D, aging simulation of the allocator.** Once the Phase 1 allocator exists,
 a unit-level or benchmark-level driver runs it against a synthetic churn trace
 for simulated months: puts at an assumed 1 to 10 chunks per second per
 neighbourhood, batch expiries of assumed sizes, a radius increase and a
 decrease every few simulated weeks, and cache churn through `misc`, with three
 different random seeds. It reports
 extents per group, holes, the `misc` fraction, and the predicted sweep length
-of a sample (fed through the model of (a)), with and without the repack. This
+of a sample (fed through the model of step A), with and without the repack. This
 answers the operator's degradation concern for our design, and it sets the
 repack thresholds of "Degradation over time and remedies". It belongs to Phase
 1 in time, but needs no mechanical drive, so it is listed here.
 
-**(e) Cheap real-drive options.**
+**Step E, cheap real-drive options.**
 
 - A 7200 rpm drive attached by USB or SATA to any machine. Directional only: a
   USB bridge adds latency and may not pass command queueing through. Good
@@ -1614,9 +1656,9 @@ repack thresholds of "Degradation over time and remedies". It belongs to Phase
 - A rented dedicated server with mechanical drives billed by the hour, the
   cheapest route to Phase 0 numbers.
 
-**The bench-free path.** (a) needs only a copy of a bench node's index and
-shard-file layout, and runs on a laptop; (d) needs only the allocator code.
-Neither uses bench node time beyond taking the copy. (b) and (c) need a bench
+**The bench-free path.** Step A needs only a copy of a bench node's index and
+its shard-file layout, and runs on a laptop; step D needs only the allocator
+code. Neither uses bench node time beyond taking the copy. Steps B and C need a bench
 node for a few hours. Copies of indexes and traces stay off the repository
 (rule 10).
 
@@ -1624,16 +1666,20 @@ node for a few hours. Copies of indexes and traces stay off the repository
 datasheet parameters, with both queueing variants):
 
 - **Go:** the model predicts that the whole-neighbourhood sort misses about 520
-  s (or 210 s for 2 s blocks) and the prefix layout fits it, and (b) agrees
+  s (or 210 s for 2 s blocks) and the prefix layout fits it, and step B agrees
   with the analyzer's request counts and sizes within about 20%. Phase 0 then
   measures it on a real drive.
 - **Go, uncertain:** the predicted whole-sort time straddles a budget across
   the parameter range. Only a real drive can settle it, so Phase 0 goes ahead.
+- **Model and trace disagree:** if step B differs from the analyzer's request
+  counts or sizes by more than about 20%, the model is rebuilt on the traced
+  sequence and the decision is taken on that. Until then the result counts as
+  "Go, uncertain".
 - **No-go:** the whole sort is predicted to fit both budgets even at the slow
   end of the parameters; the whole-neighbourhood sort is filed and this
   experiment stops. Or the prefix layout is predicted to miss the budget that
   the whole sort misses; then the index side or the design is revisited first.
-- **Cloud-volume case (from (c)):** if the whole sort under the 3,000-IOPS cap
+- **Cloud-volume case (from step C):** if the whole sort under the 3,000-IOPS cap
   fits the budget at doubling 0 to 3, the cloud-volume claim is dropped from
   this spec.
 
@@ -1714,8 +1760,10 @@ reads the real shard files, with nothing else running:
   is reproduced. This is the I/O pattern of the proposed whole-neighbourhood
   sort.
 - **Ordered layout, whole-sorted:** the same order and reads.
-- **Ordered layout, whole runs:** runs of consecutive wanted slots, one large
-  read each (up to 17.2 MB), with one read in flight and, separately, with two.
+- **Ordered layout, whole runs:** runs as in step 3 of the read stage, reading
+  through gaps below `maxRunGap` (1 MiB), one large read each (up to 17.2 MB),
+  with one read in flight and, separately, with two. The tool reports the
+  distribution of gap sizes between wanted slots.
 - **Ordered layout, interleaved:** the 32 shards interleaved, slot-sized reads
   as above, to confirm the seek problem described in the read stage.
 - **Index share:** a cold timing of the `chunkBin` walk for the neighbourhood
