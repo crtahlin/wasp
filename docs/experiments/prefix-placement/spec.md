@@ -61,8 +61,19 @@ Labels used for numbers:
   issue) is a hypothesis case: such a store is not a supported Bee or wasp setup
   except through doubling 8 with `--max-reserve-capacity-doubling` raised from
   its floor of 1 (`pkg/node/node.go:295-327`). The model says only prefix
-  extents bring its sample inside the round there.
-- The work is split. **Phase 0** needs no placement code: it measures, on a
+  extents bring its sample inside the round there. The same operator, running a
+  Rust node with a 12-bit prefix split on 7200 rpm drives, reports lottery
+  samples of 2 to 3 minutes (operator report, conditions unknown; see
+  "An operator report"), the same order as our 80 to 130 s estimate.
+- **Prefix placement is opt-in only** (`sharky-placement`, default `arrival`),
+  chosen when a store is created; switching an existing node costs a resync.
+  It is meant for mechanical drives or IOPS-capped volumes, more than one
+  neighbourhood, and the index on an SSD (see Configuration).
+- The work is split. **Phase -1** runs on the SSD bench nodes and a laptop: a
+  layout analyzer and a drive service-time model on real bench indexes, a
+  trace-driven check, IOPS-capped emulation, and later an aging simulation of
+  the allocator; it decides whether to rent a mechanical drive. **Phase 0**
+  needs no placement code: it measures, on a
   rented mechanical-drive server, the read pattern of a whole-neighbourhood sort
   on today's layout against whole-run reads on an address-ordered layout built
   with export, an address sort and import, using a small read-pattern tool on
@@ -217,6 +228,44 @@ of the next commit phase (`pkg/storageincentives/agent.go:151`, phase layout at
 
 Both budgets are shown in the tables below.
 
+### An operator report (not measured by us)
+
+An operator ran a node rewritten in Rust that hosted many identities over one
+shared reserve. As they describe it:
+
+- Hardware: 2 x 8 TB 7200 rpm drives (HGST HUH721008ALE600), an i9-9900K and
+  64 GB of RAM.
+- Store: redb, "split into 4096 partitions", that is, a 12-bit address-prefix
+  split, with chunk data and index together in one B-tree per partition.
+- Earlier they kept part of the chunk index in RAM, so that pull-sync "do we
+  have it" lookups did not hit the drives.
+- Result: the lottery sample took **2 to 3 minutes** (operator report).
+- Their own view: "very good locality, but maybe it would degrade over time with
+  disk being fragmented".
+
+This is an operator report, not a measurement of ours, and its conditions are
+unknown. It is the only mechanical-drive figure available, and it points the
+same way as our estimate:
+
+- **Grouping.** 12 bits means that a neighbourhood at depth 9 spans 8
+  partitions, at depth 10 four (calculated: 2^(12-9), 2^(12-10)). Our design uses
+  14-bit groups, 32 and 16 per neighbourhood, to keep slack per group small (see
+  "Disk space"); for reading, both give a neighbourhood a few large regions.
+- **Time.** 2 to 3 minutes is 120 to 180 s, against our estimate of 80 to 130 s
+  for prefix extents with the index on an SSD. A B-tree that stores data in its
+  pages, with the index on the same drives, would be expected to be somewhat
+  slower than sequential extents (estimate). The two are of the same order; the
+  report fits the hypothesis and does not prove it.
+
+To be usable as data, the report needs:
+
+1. How full the store was and how many neighbourhoods it held.
+2. How old the store was when the sample was timed.
+3. Whether the sample time grew as the store aged.
+4. Whether the index (or the part that the sample walks) was in RAM at the time.
+5. Whether the time was measured from a cold or a warm page cache, and how the
+   lottery sample was timed.
+
 ## Hypothesis
 
 If chunks are stored grouped by an address prefix at least as long as the
@@ -230,6 +279,9 @@ cannot finish in the round into one that finishes in about 80 to 130 s, whatever
 the number of neighbourhoods held (estimate, see the cost and benefit section).
 With the index on the mechanical drive the index part adds an estimated 5 to 60
 s, unmeasured.
+
+The operator report above (2 to 3 minutes on 7200 rpm drives with a 12-bit
+prefix split) is consistent with this, under unknown conditions.
 
 The hypothesis is wrong, or not worth acting on, if any of these hold:
 
@@ -709,8 +761,9 @@ conversion.
   usable only for small stores or for stores on fast storage. The import side
   also needs a change first: `bee db import reserve` opens the store without
   the node's overlay (`cmd/bee/cmd/db.go:600-607`), so the imported reserve
-  indexes are binned for the zero address (see Phase 0, step 5). An option that
-  passes the overlay is part of Phase 1.
+  indexes are binned for the zero address (see Phase 0, step 5), filed as
+  [#887](https://github.com/crtahlin/wasp/issues/887). An option that passes the
+  overlay is part of Phase 1.
 - **A faster export** would iterate `retrievalIdx`, sort the reserve's
   locations, read the shard files sequentially, and write the archive sorted by
   address, so the import fills one group at a time. That is a separate tool,
@@ -1080,6 +1133,129 @@ gets the same or nearly the same result. If Phase 0 shows that the index, not
 the data reads, dominates on a mechanical-drive store, the order of work
 reverses: fix the index side first.
 
+## Degradation over time and remedies
+
+The operator report above raises the right concern: a layout that starts with
+good locality may lose it as the store ages. This section says why our design
+should age better than a copy-on-write B-tree, what can still degrade, and what
+to do about it.
+
+### Why a copy-on-write B-tree fragments
+
+redb, the store in the operator report, is a copy-on-write B-tree (as its
+documentation describes it; not checked against their code). A commit never
+overwrites a page in place: it writes the changed pages, and the parents up to
+the root, into free space wherever the file has it, and frees the old pages.
+Chunk data stored in the tree's pages moves too, whenever its page is
+rewritten. Over months of inserts and deletes, pages that are next to each
+other in key order end up scattered across the file, so a range scan of one
+partition turns into reads all over the file. How fast that happens depends on
+the write rate and on how the free space is allocated; the operator's own
+remark suggests they expected it, and did not measure it.
+
+### Why prefix extents are designed against it
+
+- **Chunk data never moves.** A chunk is written once into a slot and stays
+  there until it is evicted, as today (`chunkstore.go:94-117`).
+- **Slots are reused only inside the group's own extents** (see "Allocation").
+  A hole left by an eviction in group `g` is filled by a later chunk of `g`, so
+  the group does not spread into other regions of the disk.
+- **Extents are fixed runs.** The unit of locality, 4,096 slots (about 17.2 MB,
+  calculated), is allocated once and does not drift.
+
+What can still degrade is how full the extents are, how many there are per
+group, and how the file system places them.
+
+### What can still degrade
+
+**Table: degradation mechanisms of prefix extents, with an estimate of the
+effect on a cold doubling-3 sample on a 7200 rpm drive (base case 80 to 130 s,
+estimate)**
+
+| Mechanism | How it happens | Estimated effect |
+|---|---|---|
+| Holes inside a group's extents | Batch expiry evicts chunks spread over all groups; the group refills them only as its own chunks arrive. A run read reads through holes, so the transfer grows with the hole fraction. | At 10% holes (assumption): 18 GB instead of 16.2 GB per sample, about 7 to 12 s more (calculated at 150 to 250 MB/s). |
+| A group spilling into many partly used extents | A burst of arrivals opens new extents, and later evictions leave holes spread over all of them; radius decreases followed by increases do the same. | At an average fill of 50%: about 1,880 extents instead of 940, 32.4 GB swept, about 150 to 250 s in total (calculated from the device figures). Misses about 210 s at the slow end. |
+| File-system fragmentation | Shard files grow extent by extent over months. On a nearly full or aged file system, one 17.2 MB extent can be placed in several pieces. | Each extra piece is one more seek: at 2 pieces per extent about 8 to 11 s more, at 4 pieces about 23 to 34 s more (calculated: 940 extents x pieces-1 x 8 to 12 ms). |
+| `misc` growth and reserve chunks in `misc` | `misc` holds cache, upload and pinned chunks in arrival order; its size is bounded by the cache capacity plus local data. Reserve chunks that were first stored as cache data stay in `misc` and are read through the locked path (Rule 0), one random read and one random lookup each. | If 0.1% of the sample sits in `misc`: about 3,860 random reads, about 19 to 31 s more; at 1%, about 190 to 310 s more (calculated at 5 to 8 ms each; the fraction itself is unknown). |
+| Abandoned groups after a radius increase | Handed to `misc` (see "Allocation"); not read by any later sample. | No effect on the sample; a space cost, see "Disk space". |
+
+The `misc` row is the one with the largest possible effect and the least known
+input. Phase 1 measures the fraction of each sample read from `misc`.
+
+### Remedies, cheapest first
+
+**Preventive (in Phase 1):**
+
+- **Grow shard files in large preallocated runs**, with `fallocate` in its
+  size-changing mode (see "Allocation"), several extents at a time, for example
+  8 extents, about 138 MB per growth (calculated), so the file system can place
+  them as one contiguous piece. Unused preallocated extents are free extents
+  that any group can take, so the cost is disk space ahead of need, at most
+  about 4.4 GB (calculated: 32 shards x 138 MB).
+- **File system recommendation:** a dedicated XFS or ext4 file system for the
+  data directory, kept below about 85% full (estimate: both allocate large
+  contiguous runs while free space is plentiful and fragment as it runs out).
+  XFS is preferred for multi-terabyte stores because it keeps large
+  preallocations contiguous across its allocation groups and supports extent
+  size hints (estimate, not measured here). This goes in the operator
+  documentation, not in code.
+- **Reuse holes within a group before taking a new extent**, and **return an
+  empty extent to the free pool at once** (both already in "Allocation").
+
+**Monitoring (in Phase 1):**
+
+- Metrics: extents per group (histogram), fill ratio per extent (histogram),
+  holes per group, the fraction of the last sample read from `misc` and through
+  the locked path, and file-system pieces per extent, measured with the same
+  `FIEMAP` ioctl that `filefrag` uses on a sample of extents once an hour.
+- A derived figure: the predicted sweep of a sample, the total size of the
+  extents a neighbourhood's sample reads, as a multiple of the data it holds.
+- Alert thresholds (estimates, to be confirmed by the aging simulation in
+  Phase -1 (d)): predicted sweep above 1.25 times the data; average fill of a
+  group below 80%; more than 2 file-system pieces per extent on average;
+  more than 0.1% of a sample read from `misc`.
+
+**Repair: background per-group repack (deferred, see below):**
+
+- For a group whose fill ratio is below 80%, move chunks from its sparsest
+  extents into holes in its fullest extents or into a fresh extent, until the
+  sparse extents are empty and return to the free pool. Stop when the group's
+  fill is above 95%. The same pass moves reserve chunks found in `misc` into
+  their group.
+- Each move uses the existing transaction order: write the chunk to its new
+  slot, commit the `retrievalIdx` change under the per-address lock, then
+  release the old slot after the commit (`transaction.go:216-224`). A running
+  sample is protected by the release watch: the old slot's release sets its bit
+  (Rule 1), so a sample that saw the old location falls back to the locked path
+  (Rule 3), and the new slot is either in a watched extent or not (Rule 0).
+- It runs only when no sample is running (it checks `IsSampling`, as the
+  puller does, `pkg/puller/puller.go:457`) and is rate-limited; the rate becomes
+  a setting only if measured to matter (rule 8).
+- **Write cost** (estimates): assume a settled turnover of 1 to 10 chunks per
+  second per neighbourhood (the assumption used in option (c)), 86,000 to
+  864,000 chunks a day, and that 10% of that turnover ends up as spill that
+  needs moving (assumption). That is 8,600 to 86,000 moves a day, about 36 to
+  360 MB written and as much read per neighbourhood, plus one `retrievalIdx`
+  write per move (calculated at 4,201 bytes per move). For 256 neighbourhoods,
+  about 9 to 93 GB a day. A one-off repair after a radius change or a large
+  batch expiry can rewrite up to a whole neighbourhood, about 16 GB
+  (calculated).
+
+**Offline repack (deferred):** a store can be rebuilt with the
+Location-ordered export and an address-sorted import (see "Migration"; needs the
+import overlay fix, [#887](https://github.com/crtahlin/wasp/issues/887)), or
+with a `bee db repack` subcommand that does per group what `bee db compact`
+does per shard. Until then `bee db compact` refuses in prefix mode.
+
+**What is in Phase 1 and what triggers repair.** Phase 1 contains the
+preventive measures and the monitoring. The background repack is built only if
+the aging simulation (Phase -1 (d), run on the Phase 1 allocator) or Phase 1's
+own measurements show a group's fill falling below 80%, or the predicted sweep
+rising above 1.25 times the data, within about six simulated months at the
+assumed churn; then it is a separate issue with its own measurement. The
+offline repack is deferred until an operator needs it.
+
 ## Protocol impact
 
 None on the wire. The frozen surface (`.github/protocol-freeze.lock`) is not
@@ -1120,6 +1296,29 @@ touched. This was checked against the code, not assumed:
 
 - **The default is today's behaviour.** `arrival` uses the shared write channel
   and the lowest free slot at pop time, byte for byte as now.
+- **Opt-in only, chosen at store creation.** Prefix placement is never on
+  unless the operator sets `sharky-placement: prefix`, and it applies only to a
+  store created with it.
+- **Who should turn it on:** an operator whose chunk data sits on mechanical
+  drives or on an IOPS-capped cloud volume, whose store holds more than one
+  neighbourhood (`reserve-capacity-doubling` of 1 or more, which above 1 needs
+  `--max-reserve-capacity-doubling` raised), and whose index is on an SSD.
+- **Who should not:** nodes on SSD or NVMe; single-neighbourhood stores (a
+  whole-neighbourhood sort gives nearly the same); stores small enough to stay
+  in the page cache; nodes on SMR drives until the Phase 1 fill measurement
+  says otherwise.
+- **A recommendation, never an automatic switch.** At start, if the node can
+  resolve the data directory to a device whose `rotational` flag is 1, the
+  store is in arrival mode and the doubling is 1 or more, it logs one
+  information-level line recommending prefix placement for the next fresh
+  store, with a link to the operator documentation. The flag is unreliable (see
+  the read stage), so this is advice only, and the node never changes the
+  layout of a store by itself.
+- **Switching an existing node costs a resync.** The layout of a store is fixed
+  when it is created; switching means `bee db nuke` and filling the reserve
+  again from peers, about 9 hours for a doubling-3 reserve at 1,000 chunks per
+  second (calculated), or for small stores an export and import once the import
+  passes the node's overlay ([#887](https://github.com/crtahlin/wasp/issues/887)).
 - **Write-once, decided at initialisation** (rule 8: on-disk layout). The value
   is read when the sharky directory is created and recorded in `sharky/layout`.
   For an existing store the recorded mode wins. If the setting differs from it,
@@ -1186,7 +1385,112 @@ settle gate), normalised per chunk iterated.
   3x (estimate), so it is not a "no gain" control for cold runs. Warm runs bound
   the CPU and memory cost of the new stage.
 
+### Phase -1: model and emulate before renting a mechanical drive
+
+No mechanical drive is available now. Phase -1 runs on the existing SSD bench
+nodes and on a laptop, and decides whether Phase 0, the rented drive, is worth
+doing. Every condition is three runs where it is a run, as everywhere else.
+
+**(a) Layout analyzer.** A tool reads the real `retrievalIdx`, `chunkBin` and
+shard-file mapping of a bench node, from a copy of the index taken while the
+node is stopped (about 1.8 GB at doubling 0, measured, about 16 GB at doubling
+3, calculated), never from the live store. For one neighbourhood it computes
+the sequence of byte offsets that each read strategy would issue:
+
+- today, unsorted (`chunkBin` order);
+- the capped sort (`sampler-sort-window` at 1,048,576);
+- the whole-neighbourhood sort;
+- a simulated prefix layout: the node's chunks assigned to 14-bit groups and
+  4,096-slot extents in bin-ID order, as the allocator would place them on a
+  fill, read run by run.
+
+Each sequence goes through a mechanical-drive service-time model:
+
+- seek time as a function of distance, square-root shaped for short distances
+  and linear for long ones (the usual model from the disk-modelling literature),
+  fitted to the track-to-track, average and full-stroke seek times of the
+  HUH721008ALE600 datasheet;
+- rotation at 7,200 rpm, 8.33 ms per turn and 4.17 ms on average (calculated);
+  a request that starts within the current track, ahead of the head, waits only
+  for the rotation to it;
+- transfer at the datasheet's sustained rate, falling from the outer to the
+  inner tracks;
+- a queue-depth-1 variant and a simple command-queueing variant (the drive
+  serves the nearest of the queued requests first), reported side by side.
+
+Offsets inside shard files are mapped to device positions with the node's real
+file layout (`FIEMAP`) and, as a second case, with contiguous files, since a
+fresh drive would have them contiguous.
+
+The output is a predicted sample I/O time per strategy and per store size
+(doubling 0 and 3 from real bench indexes; larger stores by scaling the
+offsets, marked as extrapolated). The same offset sequences are replayed with
+`fio` (its replay of an I/O log) on the bench SSD. That checks the tool chain
+and the SSD prediction against a real device, and it cannot check seek costs,
+because an SSD has none; that limit is stated with the results.
+
+**(b) Trace-driven check.** Record the real block-level offsets of `/rchash`
+samples on a bench node with `blktrace` (or `bpftrace` on the block layer),
+three runs, at sort window 0 and at its cap, and replay them through the same
+model. This replaces the analyzer's idea of what the sampler issues with what
+it actually issued, including readahead, request merging and index reads.
+
+**(c) IOPS-capped emulation.** Limit the bench SSD with cgroup v2 `io.max` for
+the node's process: `riops=3000` and `rbps` at about 125 MB/s to emulate a
+3,000-IOPS cloud volume, and `riops=150` with `rbps` at about 200 MB/s for a
+rough mechanical-drive cap; run `/rchash` at sort window 0 and at its cap,
+three runs each. A cap reproduces the limit on operations and bandwidth. It
+does not reproduce seek times that grow with distance, so it is valid for the
+cloud-volume case and only indicative for mechanical drives. Whether `io.max`
+counts requests before or after the block layer merges them is checked in a
+trial run, because that changes what the cap means for large sequential reads.
+
+**(d) Aging simulation of the allocator.** Once the Phase 1 allocator exists,
+a unit-level or benchmark-level driver runs it against a synthetic churn trace
+for simulated months: puts at an assumed 1 to 10 chunks per second per
+neighbourhood, batch expiries of assumed sizes, a radius increase and a
+decrease every few simulated weeks, and cache churn through `misc`, with three
+different random seeds. It reports
+extents per group, holes, the `misc` fraction, and the predicted sweep length
+of a sample (fed through the model of (a)), with and without the repack. This
+answers the operator's degradation concern for our design, and it sets the
+repack thresholds of "Degradation over time and remedies". It belongs to Phase
+1 in time, but needs no mechanical drive, so it is listed here.
+
+**(e) Cheap real-drive options.**
+
+- A 7200 rpm drive attached by USB or SATA to any machine. Directional only: a
+  USB bridge adds latency and may not pass command queueing through. Good
+  enough to check the shape of the seek model, not the absolute times.
+- A rented dedicated server with mechanical drives billed by the hour, the
+  cheapest route to Phase 0 numbers.
+
+**The bench-free path.** (a) needs only a copy of a bench node's index and
+shard-file layout, and runs on a laptop; (d) needs only the allocator code.
+Neither uses bench node time beyond taking the copy. (b) and (c) need a bench
+node for a few hours. Copies of indexes and traces stay off the repository
+(rule 10).
+
+**Go and no-go for Phase 0** (decided at doubling 3, across the range of the
+datasheet parameters, with both queueing variants):
+
+- **Go:** the model predicts that the whole-neighbourhood sort misses about 520
+  s (or 210 s for 2 s blocks) and the prefix layout fits it, and (b) agrees
+  with the analyzer's request counts and sizes within about 20%. Phase 0 then
+  measures it on a real drive.
+- **Go, uncertain:** the predicted whole-sort time straddles a budget across
+  the parameter range. Only a real drive can settle it, so Phase 0 goes ahead.
+- **No-go:** the whole sort is predicted to fit both budgets even at the slow
+  end of the parameters; the whole-neighbourhood sort is filed and this
+  experiment stops. Or the prefix layout is predicted to miss the budget that
+  the whole sort misses; then the index side or the design is revisited first.
+- **Cloud-volume case (from (c)):** if the whole sort under the 3,000-IOPS cap
+  fits the budget at doubling 0 to 3, the cloud-volume claim is dropped from
+  this spec.
+
 ### Phase 0: is the ordered layout worth building? (no placement code)
+
+Phase 0 runs only if Phase -1 says go.
 
 **Building the stores.** Export from a mechanical drive is one random read per
 chunk, 46 to 93 hours at doubling 3 (calculated, see Migration), so stores are
@@ -1219,11 +1523,10 @@ filled and exported on the SSD and only then placed on the mechanical drive:
    store's `chunkBin`, which has the correct overlay; their locations in the
    ordered layout come from the ordered store's `retrievalIdx`. The `chunkBin`
    walk is timed on the arrival store's index, which holds the same chunks.
-   This needs no code change. An import that passes the node's overlay (an
-   option on `bee db import reserve`) is needed for Phase 1 and for migration
-   by import, and is part of Phase 1. Whether the missing overlay is also a
-   defect of the import command in normal use is not checked here; it would
-   need its own issue with a reproduction.
+   This needs no code change. The import defect is filed as
+   [#887](https://github.com/crtahlin/wasp/issues/887). An import that passes
+   the node's overlay (an option on `bee db import reserve`, the fix #887 asks
+   for) is needed for Phase 1 and for migration by import.
 7. Check before any timing: the import preserved address order (sample a few
    thousand locations), `filefrag -v` on the shard files, and, for a sample of
    a few thousand chunks, that the bytes at their ordered-layout locations hash
