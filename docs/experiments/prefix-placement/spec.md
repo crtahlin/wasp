@@ -432,9 +432,10 @@ to several hundred neighbourhoods**
   (calculated: 2^(15-9)).
 - Both are **written once when the sharky directory is created** and recorded in
   a new `sharky/layout` file with the mode and a version. The mode is also
-  recorded in the index directory, as the mode record in
-  `indexstore/.storage-layout` (see "Separating the index and chunk stores"),
-  so that a missing chunk-store drive cannot make a prefix store look fresh.
+  recorded in the index directory, as the mode record
+  `indexstore/.storage-mode` (see "Separating the index and chunk stores"), so
+  that a missing chunk-store drive makes the node refuse to start rather than
+  treat a prefix store as fresh.
   They are constants in the first version, not settings (rule 8: measure
   first, expose second).
 
@@ -790,7 +791,7 @@ conversion.
   `pkg/storer/internal/reserve/reserve.go:790-815`,
   `cmd/bee/cmd/db.go:432-452`): one random read per chunk on a mechanical drive.
   That is about 46 to 93 hours at doubling 3 and about 57 to 115 days at 256
-  neighbourhoods (calculated: 33.5 million and about 990 million chunks at 100
+  neighbourhoods (calculated: 33.55 million and about 990 million chunks at 100
   to 200 per second). It is usable only for small stores or for stores on fast
   storage. The import side also needs a change first: `bee db import reserve`
   opens the store without the node's overlay (`cmd/bee/cmd/db.go:600-607`), so
@@ -814,11 +815,11 @@ conversion.
 recovery), `pkg/storage` and `pkg/storer/internal/chunkstore` (the two `Sharky`
 interfaces), `pkg/storer/internal/transaction` (pass the address), `pkg/storer`
 (in-radius callback, sampler read stage, recovery wiring, compact refusal, the
-layout record in `indexstore/.storage-layout` and the shared start-up check
-used by the node, `bee db validate` and `bee db compact`), `cmd/bee/cmd` (the
-setting, and `bee db nuke` keeping a sharky link or mount point and emptying
-its target; see "`bee db nuke` on a split node"). The implementation is large;
-Phase 0 exists so it is built only if it pays.
+record files `indexstore/.storage-mode` and `.storage-split` and the shared
+start-up check inside `initDiskRepository` and the validate and compact paths),
+`cmd/bee/cmd` (the setting, and `bee db nuke` keeping a sharky link or mount
+point and emptying its target; see "`bee db nuke` on a split node"). The
+implementation is large; Phase 0 exists so it is built only if it pays.
 
 ## Cost and benefit
 
@@ -1268,9 +1269,10 @@ reserve chunk, x 1.5 headroom; doubling above 1 needs
 | 1 TB | 5 | 0.56 TB | 75-76 GB | 112-114 GB | 256 GB |
 | 4 TB | 7 | 2.26 TB | 299-304 GB | 448-456 GB | 512 GB |
 | 8 TB | 8 | 4.51 TB | 597-608 GB | 896-912 GB | 1 TB |
-| 16 TB | 9 | 9.02 TB | 1,194-1,215 GB | 1,791-1,823 GB | 2 TB |
+| 16 TB | 9 | 9.02 TB | 1,194-1,216 GB | 1,791-1,823 GB | 2 TB |
 
-Doubling 9 on a 16 TB drive is theoretical at today's network depth of about 9:
+Doubling 9 on a 16 TB drive is theoretical at today's network depth of about 9
+(measured: storage radius 9 on the bench nodes):
 it would mean a storage radius of 0, the whole network's data.
 
 ### RAM: what fits and what does not
@@ -1384,9 +1386,10 @@ missing drive cannot destroy data.
   `pkg/storer/storer.go:218-220`).
 - The offline paths use the same names under the same base path: `bee db
   compact` (`pkg/storer/compact.go:35`), the dirty-start recovery
-  (`pkg/storer/recover.go:33`), and `bee db validate`
-  (`pkg/storer/validate.go:41`, `:73`, `:194`). Whatever placement the running
-  node sees, these see too.
+  (`pkg/storer/recover.go:33`), and the validate functions behind `bee db
+  validate` and `bee db validate-pin` (`pkg/storer/validate.go:73`, `:194`;
+  `ValidateReserve` at `:41` is not called from the command line). Whatever
+  placement the running node sees, these see too.
 - There is no setting to place either store elsewhere. Placement is done by the
   file system.
 
@@ -1472,100 +1475,167 @@ node keeps writing to those hidden files.
   failing drive that stays mounted and returns I/O errors. A unit whose
   dependency failed at boot stays failed and does not start by itself when the
   drive appears later; the operator starts it.
-- **(b) Implementation requirement: a layout record in the index directory.** A
-  record on the chunk-store drive (`sharky/layout`) cannot protect against that
-  drive being missing, so the node keeps a small file next to the existing
-  engine marker in the index directory, `indexstore/.storage-layout`, written
-  the same way as `.storage-engine` (`pkg/storer/storer.go:379` onward). It
-  holds two kinds of record:
-  - **The mode record:** the placement mode. Written in prefix mode when the
-    store is created, whatever the devices. It never causes a refusal; it keeps
-    a missing `sharky/layout` from turning a prefix store into a fresh one.
-  - **The split record:** the `st_dev` of `indexstore` and of `sharky` at the
-    time they were first seen on different devices. Written in any mode, the
-    first time the node starts and sees the two stores on different devices.
-    The stored values are kept for diagnostics and the start log only; the
-    check below compares the current device numbers.
-  - **Write timing.** The split record is written only after `sharky.New` has
-    succeeded, so it is never written for a store that failed to open, and it
-    is written to a temporary file and renamed into place. It is written after
-    `initStore` and `resolveEngine`, and `indexDirHasData`
-    (`pkg/storer/storer.go:420-430`) ignores `.storage-layout` as it ignores
-    `.storage-engine`, so the record does not make an empty index look like a
-    goleveldb store with data.
-  - **The one refusal rule.** The node refuses to start when a split record
-    exists, and the sharky directory is missing, holds no shard files, or is now
-    on the same device as `indexstore` (comparing the two current device
-    numbers, so a device renumbered between boots does not cause a false
-    refusal). A node with no split record is never refused, in any mode: this
-    keeps today's behaviour for unsplit nodes, and for prefix stores on one
-    device, such as an IOPS-capped cloud volume.
-  - **Where the check runs.** In one shared function, called by every path that
-    opens sharky: the node's start, before the `os.Stat` and `os.Mkdir` of the
-    sharky directory (`pkg/storer/storer.go:624-628`), before the recovery that
-    writes `.DIRTY` (`:631`) and before `sharky.New` opens the shard files with
-    `O_CREATE` (`:218-220`); `bee db validate` (`pkg/storer/validate.go:41`,
-    which opens through `dirFS` with `O_CREATE` and would create empty shard
-    files on an empty mount point); and `bee db compact`
-    (`pkg/storer/compact.go:35`). A refused start must leave no file under the
+- **(b) Implementation requirement: two record files in the index directory.**
+  A record on the chunk-store drive (`sharky/layout`) cannot protect against
+  that drive being missing, so the node keeps two small files next to the
+  existing engine marker in the index directory, written the same way as
+  `.storage-engine` (`pkg/storer/storer.go:379` onward):
+  - **`indexstore/.storage-mode`, the mode record:** the placement mode.
+    Written when a prefix store is created, after `sharky.New` has succeeded,
+    whatever the devices. If it is missing on a store whose `sharky/layout`
+    says prefix, the node rewrites it from the layout.
+  - **`indexstore/.storage-split`, the split record:** the `st_dev` of
+    `indexstore` and of `sharky` at the time they were first seen on different
+    devices. Written in any mode, the first time the node starts and sees the
+    two stores on different devices, after `sharky.New` has succeeded. The
+    stored values are kept for diagnostics and the start log; the check below
+    compares the current device numbers.
+  - **How they are written.** Each through a named temporary file, a rename,
+    and an `fsync` of the directory. Both are written after `initStore` and
+    `resolveEngine`. `indexDirHasData` (`pkg/storer/storer.go:420-430`) ignores
+    both names, as it ignores `.storage-engine`, so a record does not make an
+    empty index look like a goleveldb store with data. A leftover temporary
+    file is harmless: `indexDirHasData` is consulted only when `.storage-engine`
+    is absent (`pkg/storer/storer.go:390-404`), and every store that writes
+    these records already has its engine marker.
+  - **Only the node start writes records.** `bee db validate`, `bee db
+    validate-pin`, `bee db compact` and the other `bee db` tools only read them.
+  - **The refusal rule.** The node, and every tool that opens sharky, refuses
+    when:
+    1. a split record exists and `sharky` is now on the same device as
+       `indexstore` (comparing the two current device numbers, so a device
+       renumbered between boots does not cause a false refusal); or
+    2. any record exists, mode or split, and the sharky directory is missing
+       or does not hold all 32 `shard_NNN` files (`sharkyNoOfShards`,
+       `pkg/storer/storer.go:223`; `sharky.NewRecovery` already fails on one
+       missing shard, `pkg/sharky/recovery.go:34-37`).
+
+    Case 2 with a mode record covers a prefix node on one device that loses its
+    sharky directory. Prefix mode is opt-in, so refusing there is consistent
+    with rule 8. A node with neither record, that is, any arrival-mode node
+    that was never split, is never refused, which keeps today's behaviour.
+  - **The refusal message.** For example: "refusing to open the chunk store:
+    the index records that it was on a separate device (split record in
+    indexstore/.storage-split), but <path> is missing, incomplete or on the
+    index device; mount the chunk-store drive, or if the stores were moved onto
+    one device on purpose see 'Clearing the split record' in the operator
+    documentation". The message names the record file that caused it.
+  - **Where the check runs.** In one shared function. It is called inside
+    `initDiskRepository` (`pkg/storer/storer.go:527` onward), before the
+    `os.Stat` and `os.Mkdir` of the sharky directory (`:624-628`), before the
+    recovery that writes `.DIRTY` (`:631`) and before `sharky.New` opens the
+    shard files with `O_CREATE` (`:218-220`). That covers every caller of
+    `storer.New`: the node start, and `bee db info`, `repair-reserve`,
+    `export` and `import` (`cmd/bee/cmd/db.go:82`, `:281`, `:408`, `:491`,
+    `:601`, `:685`). It is also called in the validate functions that open
+    sharky themselves: `ValidateRetrievalIndex`, behind `bee db validate`
+    (`cmd/bee/cmd/db.go:345`, `pkg/storer/validate.go:60`, `sharky.New` at
+    `:73`); `ValidatePinCollectionChunks`, behind `bee db validate-pin`
+    (`cmd/bee/cmd/db.go:219`, `pkg/storer/validate.go:181`, `dirFS` with
+    `O_CREATE` at `:194`); and `ValidateReserve` (`pkg/storer/validate.go:28`,
+    not called from the command line today). `bee db compact`
+    (`pkg/storer/compact.go:35`) already fails safely, because
+    `sharky.NewRecovery` errors on a missing shard file, but it gets the same
+    check for a clear message. A refused start must leave no file under the
     sharky path; otherwise the next start would find shard files and pass. The
     index store is already open at that point (`initStore` and the core
     migration, `pkg/storer/storer.go:532-540`, run first), so on refusal it is
     closed as the recovery error path does (`:633-634`, wasp #634).
   - **How it exits.** The storer cannot import the node package, so it returns
-    its own sentinel error, which the node wraps in `ErrConfig`; `ErrConfig`
-    maps to exit status 78 (`cmd/bee/main.go:24`, `:38-39`), and the packaged
-    unit does not restart on 78 (`RestartPreventExitStatus=78`,
-    `packaging/bee.service:23`). Stopping is right here, unlike the usual rule
-    that a node degrades rather than stops, because running in this state
-    destroys data.
+    its own sentinel error, which the node wraps in `ErrConfig`; the constant
+    for status 78 is at `cmd/bee/main.go:24` and the mapping from `ErrConfig`
+    at `:40-41`, and the packaged unit does not restart on 78
+    (`RestartPreventExitStatus=78`, `packaging/bee.service:23`). Stopping is
+    right here, unlike the usual rule that a node degrades rather than stops,
+    because running in this state destroys data.
   - **Logging.** In every mode, the node logs at start the device of both
-    stores: `st_dev`, and the resolved block device or "unknown".
-  - **Cost (rule 8).** For a node whose stores share a device and that has no
-    split record: no behaviour change, one log line. For a split node: one small
-    file in the index directory, a refused start where today it would start and
+    stores: `st_dev`, and the resolved block device or "unknown". It does not
+    judge whether the index device is an SSD.
+  - **Cost (rule 8).** For an arrival node that was never split: no behaviour
+    change, one log line. For a split node or a prefix node: one or two small
+    files in the index directory, a refused start where today it would start and
     lose data, and a refused start after a deliberate move of both stores onto
-    one device until the record is cleared (below).
-  - **Residual risk.** A split node set up before this build, or one that has no
-    split record yet, is not protected until it has started once with both
-    stores present, which writes the record. The drop-in in (a) covers that gap.
+    one device until the split record is cleared (below).
+  - **Residual risk, and a precondition for upgrading.** A node that was split
+    before this build has no split record until its first start on the new
+    build with both stores present, and is not protected until then. For such
+    nodes the `RequiresMountsFor=` drop-in in (a) is a precondition for
+    upgrading, not a recommendation.
 
 ### Clearing the split record
 
-To move a split node back onto one device on purpose:
+To move a split node back onto one device on purpose. These steps are not
+tested here.
+
+With the recommended link:
 
 1. Stop the node.
-2. Move the chunk store back: remove the link `<data-dir>/localstore/sharky`,
-   copy the contents of the link's target into a new directory
-   `<data-dir>/localstore/sharky` on the SSD (`rsync -aHAX` or `cp -a`, with
-   checksums compared), owned by the node's user.
-3. Delete `indexstore/.storage-layout`.
+2. Remove the link `<data-dir>/localstore/sharky`, and copy the contents of the
+   link's target into a new directory `<data-dir>/localstore/sharky` on the SSD
+   (`rsync -aHAX` or `cp -a`, with checksums compared), owned by the node's
+   user.
+3. Delete `indexstore/.storage-split` only. The mode record, if any, stays.
 4. Remove the drop-in, and the fstab line if the drive is no longer used.
 5. Start the node. Keep the copy on the drive until the node has run a sample.
 
-These steps are not tested here. A `bee db` subcommand that clears the record is
-a possible follow-up only.
+With a direct mount:
+
+1. Stop the node.
+2. Unmount the drive from `<data-dir>/localstore/sharky`, mount it somewhere
+   else, and copy its contents into the now empty directory
+   `<data-dir>/localstore/sharky` on the SSD, with checksums compared.
+3. Remove the fstab line and the drop-in.
+4. Delete `indexstore/.storage-split` only.
+5. Start the node. Keep the drive's copy until the node has run a sample.
+
+A `bee db` subcommand that clears the record is a possible follow-up only.
 
 ### `bee db nuke` on a split node
 
-`bee db nuke` runs `os.RemoveAll` on each entry of the localstore directory
-(`cmd/bee/cmd/db.go:816-820`, `:896`). On a split node that goes wrong:
+What `bee db nuke` does (`cmd/bee/cmd/db.go`): it runs `os.RemoveAll` on each
+entry of the localstore directory and of the kademlia directory
+(`:816-820`, `:896`); with `--forget-overlay` it then empties the statestore and
+the stamper store and returns (`:829-839`); otherwise it opens the statestore
+and calls `Nuke()` (`:841-858`), which deletes every key except those with the
+prefixes `non-mineable-overlay`, `overlayV2_nonce`, `pseudosettle`,
+`accounting` and `swap` (`pkg/statestore/storeadapter/storeadapter.go:187-204`),
+and with `--forget-stamps` also empties the stamper store (`:864-869`). The keys
+it deletes include the puller's `sync_interval_*` keys
+(`pkg/puller/puller.go:75`, `:722-724`), the record of which intervals were
+already synced.
 
-- With the recommended link, it removes the link, not the files behind it, so
-  the shard files stay orphaned on the drive, and the index directory, with its
-  record, is deleted. The next start creates a new sharky directory on the SSD
-  and silently runs unsplit.
-- With a direct mount, it deletes the drive's contents and then fails to remove
-  the mount point (`EBUSY`).
+On a split node that goes wrong:
+
+- **With the recommended link**, it removes the link, not the files behind it,
+  so the shard files stay orphaned on the drive, and the index directory, with
+  its records, is deleted. The next start creates a new sharky directory on the
+  SSD and silently runs unsplit.
+- **With a direct mount**, `removeContent` deletes the drive's contents, then
+  `os.RemoveAll` fails on the mount point with `EBUSY`, and nuke returns at
+  once (`:817-820`). Kademlia and the statestore are then not nuked. Whether
+  `indexstore` was deleted first depends on the unsorted order of
+  `Readdirnames`. To recover from that partial state: unmount the drive, then
+  run nuke again as below.
 
 **Implementation item:** nuke keeps a sharky symbolic link or mount point and
 empties its target instead of removing it.
 
-**Until that is built**, nuke a split node by hand: stop the node, empty the
-link's target directory on the drive, keep the link, delete
-`<data-dir>/localstore/indexstore` and empty `<data-dir>/kademlia` (the two
-things nuke also removes), and start the node. Every other mention of
-nuke in this spec refers here.
+**Until that is built**, nuke a split node as follows. Deleting the files by
+hand is not enough: it would skip the statestore `Nuke()`, keep the
+`sync_interval_*` keys, and the node is then expected not to pull the history
+again (inferred from the code, not tested). These steps are not tested either.
+
+- **With the recommended link:** stop the node; empty the link's target
+  directory on the drive; run `bee db nuke` with the flags the operator would
+  use anyway (`--forget-overlay` or `--forget-stamps` as wanted), which removes
+  the link, `indexstore`, the kademlia data and the statestore keys; recreate
+  the link to the (now empty) target; start the node.
+- **With a direct mount:** stop the node; unmount the drive; run `bee db nuke`
+  with the wanted flags (the empty mount point is then an ordinary directory
+  and is removed normally); recreate the mount point directory; mount the
+  drive; empty the drive's contents; start the node.
+
+Every other mention of nuke in this spec refers here.
 
 ### Possible follow-up: a setting for the sharky path
 
@@ -1799,8 +1869,9 @@ touched. This was checked against the code, not assumed:
   with a link to the operator documentation. The line names both conditions it
   cannot check: "if this volume is a mechanical drive and the index is on an
   SSD". The `rotational` flag is also 1 on hardware RAID and many virtual disks
-  (see the read stage), and the node does not check where the index is, so this
-  is advice only, and the node never changes the layout of a store by itself.
+  (see the read stage), and the node logs the devices of both stores but does
+  not judge whether the index device is an SSD, so this is advice only, and the
+  node never changes the layout of a store by itself.
 - **Switching an existing node costs a resync.** The layout of a store is fixed
   when it is created; switching means `bee db nuke` (on a split node, see "`bee
   db nuke` on a split node") and filling the reserve
@@ -1810,13 +1881,13 @@ touched. This was checked against the code, not assumed:
   ([#887](https://github.com/crtahlin/wasp/issues/887)).
 - **Write-once, decided at initialisation** (rule 8: on-disk layout). The value
   is read when the sharky directory is created and recorded in `sharky/layout`
-  and in `indexstore/.storage-layout`. For an existing store the recorded mode
-  wins; if the chunk-store drive is missing, the record in the index directory
-  makes the node refuse to start rather than treat the store as fresh (see
-  "Separating the index and chunk stores"). If the setting differs from it, the
-  node logs a warning at every start and keeps running in the recorded mode,
-  rather than refusing to start, and reports the active mode in its metrics.
-  Changing it means a migration (see Design).
+  and in `indexstore/.storage-mode`. For an existing store the recorded mode
+  wins; if the sharky directory is missing or incomplete, either record in the
+  index directory makes the node refuse to start rather than treat the store as
+  fresh (see "Separating the index and chunk stores"). If the setting differs
+  from it, the node logs a warning at every start and keeps running in the
+  recorded mode, rather than refusing to start, and reports the active mode in
+  its metrics. Changing it means a migration (see Design).
 - **Turning it on costs** (estimates, see the cost section): on mechanical
   drives, an SSD for the index, about 112 to 114 GB per TB of drive for one node
   and at most about 200 GB per TB of chunk storage used, the conservative bound
@@ -1859,7 +1930,7 @@ iterated.
   - mechanical drive (calculated): the arrival doubling-3 shard files, about
     145 GB (34.55 million slots including the cache); the ordered doubling-3
     store, about 141 GB of shard files (33.55 million reserve chunks, no cache)
-    plus its index written by the import, about 19 GB (33.5 million reserve
+    plus its index written by the import, about 19 GB (33.55 million reserve
     chunks x 556 to 566 bytes); a copy of the arrival store's index for
     condition 7, about 19 GB; the arrival doubling-0 shard files, about 21.8 GB;
     and the ordered doubling-0 store, about 17.6 GB plus its index, about 2.3
@@ -1869,12 +1940,15 @@ iterated.
     export archive and, while it is split, the 256 bucket files. A tar entry is
     about 5,120 bytes (a payload of 4 bytes of length, up to 4,104 bytes of data
     and the stamp, `cmd/bee/cmd/db.go:904-920`, padded to 4,608 bytes, plus a
-    512-byte header), so the archive is about 172 GB for about 33.5 million
+    512-byte header), so the archive is about 172 GB for about 33.55 million
     entries (calculated), more if a chunk with several stamps is exported once
     per stamp. The arrival store's own index, about 19 GB, also stays on the SSD
     (step 2). Peak use is during the split: source store, arrival index, archive
     and buckets, about 526 to 528 GB (calculated). If the doubling-0 source
-    store, about 26 GB with its index, is kept at the same time, about 552 to
+    store is kept at the same time, it adds about 20 to 26 GB (calculated:
+    4,194,304 reserve chunks, plus up to 1 million cache chunks, x 4,316 to
+    4,526 B, about 18.1 to 23.5 GB of shard files, plus 2.3 to 2.4 GB of index),
+    so about 546 to
     554 GB. A 1 TB SSD is specified.
   - The mechanical drive is mounted once, at `/mnt/hdd`, and each store gets a
     subdirectory: `arrival-d3/sharky` and `arrival-d0/sharky`, linked from the
@@ -2032,8 +2106,9 @@ filled and exported on the SSD and only then placed on the mechanical drive:
    `localstore/indexstore` stays on the SSD. The end-to-end sampler runs
    (condition 3) use this split, with `localstore/sharky` a symbolic link to
    `/mnt/hdd/arrival-d3/sharky` (the recommended method in "Separating the index
-   and chunk stores", on ext4 to match the hardware above); condition 7 is the
-   run with the index moved to the mechanical drive as well.
+   and chunk stores", on ext4 to match the hardware above); condition 7 is a
+   stopped-node tool run that reads a copy of the index on the mechanical
+   drive directly, with no link.
 3. `bee db export reserve` from the SSD copy, and `bee db export pinning` if
    anything is pinned. The cache is not exported and is lost.
 4. Sort the archive by entry name (the hex address). No tool exists for a 172 GB
@@ -2152,7 +2227,9 @@ restarted and settled), each three runs:
 5. Warm repeats of condition 3.
 6. The windowed sample's roughly 950 locations, read by the tool on both
    doubling-3 layouts.
-7. Condition 2 with the index on the mechanical drive.
+7. Condition 2 with the index on the mechanical drive: the same stopped-node
+   tool run, reading the index copy in `/mnt/hdd/index-copy-d3` directly; no
+   link.
 
 The decision uses conditions 1 and 2 against the time budget; see "What a
 negative result looks like". The sampler runs give today's end-to-end numbers
@@ -2245,8 +2322,11 @@ Each item three runs, each mode:
 
 - **Rollout**: an operator sets `sharky-placement: prefix` before creating a
   store, or nukes (on a split node, see "`bee db nuke` on a split node") and
-  resyncs (or, for a small store, exports, recreates and
-  imports). Nothing changes for any node that does not set it.
+  resyncs (or, for a small store, exports, recreates and imports). Nothing
+  changes for any node that does not set it. A node whose stores are already
+  split before it is upgraded to a build with the start-up check must have the
+  `RequiresMountsFor=` drop-in in place before the upgrade, because its first
+  start on the new build has no split record yet (see "Mitigations").
 - **Rollback to arrival mode or to stock Bee**: the shard files, the `free_NNN`
   files and every `Location` keep their current format. A prefix-mode store is a
   valid arrival-mode store, on two conditions the design keeps: the free-slot
