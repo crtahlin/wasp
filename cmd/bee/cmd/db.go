@@ -604,6 +604,9 @@ func dbImportReserveCmd(cmd *cobra.Command) {
 				Batchstore:      new(postage.NoOpBatchStore),
 				ReserveCapacity: storer.DefaultReserveCapacity,
 				CacheCapacity:   1_000_000,
+				// An import removes the temporary file of an unfinished
+				// record write, as a node start does (wasp #892).
+				RemoveRecordTempFiles: true,
 			})
 			if err != nil {
 				return fmt.Errorf("localstore: %w", err)
@@ -688,6 +691,9 @@ func dbImportPinningCmd(cmd *cobra.Command) {
 				Batchstore:      new(postage.NoOpBatchStore),
 				ReserveCapacity: storer.DefaultReserveCapacity,
 				CacheCapacity:   1_000_000,
+				// An import removes the temporary file of an unfinished
+				// record write, as a node start does (wasp #892).
+				RemoveRecordTempFiles: true,
 			})
 			if err != nil {
 				return fmt.Errorf("localstore: %w", err)

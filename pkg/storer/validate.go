@@ -38,6 +38,13 @@ func ValidateReserve(ctx context.Context, basePath string, opts *Options) error 
 		}
 	}()
 
+	// The shared start-up check (wasp #892): before sharky.New, which
+	// creates missing shard files.
+	check, err := checkChunkStore(basePath, store, opts)
+	if err != nil {
+		return err
+	}
+
 	sharky, err := sharky.New(&dirFS{basedir: path.Join(basePath, sharkyPath)},
 		sharkyNoOfShards, swarm.SocMaxChunkSize)
 	if err != nil {
@@ -48,6 +55,10 @@ func ValidateReserve(ctx context.Context, basePath string, opts *Options) error 
 			logger.Error(err, "failed closing sharky")
 		}
 	}()
+
+	if err := check.recordSplit(); err != nil {
+		return err
+	}
 
 	logger.Info("performing chunk validation")
 
@@ -70,6 +81,13 @@ func ValidateRetrievalIndex(ctx context.Context, basePath string, opts *Options)
 		}
 	}()
 
+	// The shared start-up check (wasp #892): before sharky.New, which
+	// creates missing shard files.
+	check, err := checkChunkStore(basePath, store, opts)
+	if err != nil {
+		return err
+	}
+
 	sharky, err := sharky.New(&dirFS{basedir: path.Join(basePath, sharkyPath)},
 		sharkyNoOfShards, swarm.SocMaxChunkSize)
 	if err != nil {
@@ -80,6 +98,10 @@ func ValidateRetrievalIndex(ctx context.Context, basePath string, opts *Options)
 			logger.Error(err, "failed closing sharky")
 		}
 	}()
+
+	if err := check.recordSplit(); err != nil {
+		return err
+	}
 
 	logger.Info("performing chunk validation")
 	validateWork(logger, store, sharky.Read)
@@ -191,6 +213,13 @@ func ValidatePinCollectionChunks(ctx context.Context, basePath, pin, location st
 		}
 	}()
 
+	// The shared start-up check (wasp #892): before sharky.New, whose
+	// dirFS creates missing shard files.
+	check, err := checkChunkStore(basePath, store, opts)
+	if err != nil {
+		return err
+	}
+
 	fs := &dirFS{basedir: path.Join(basePath, sharkyPath)}
 	sharky, err := sharky.New(fs, sharkyNoOfShards, swarm.SocMaxChunkSize)
 	if err != nil {
@@ -201,6 +230,10 @@ func ValidatePinCollectionChunks(ctx context.Context, basePath, pin, location st
 			logger.Error(err, "failed closing sharky")
 		}
 	}()
+
+	if err := check.recordSplit(); err != nil {
+		return err
+	}
 
 	logger.Info("performing chunk validation")
 
