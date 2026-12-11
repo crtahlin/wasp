@@ -92,6 +92,35 @@ func TestFiemapMap(t *testing.T) {
 	}
 }
 
+// TestUnwrittenExtents: an extent marked unwritten, by the word or by the
+// FIEMAP_EXTENT_UNWRITTEN flag, is served without device I/O, like a hole.
+func TestUnwrittenExtents(t *testing.T) {
+	t.Parallel()
+
+	const in = `file shard_000 size 16384
+extent shard_000 0 1000000 4096 0
+extent shard_000 4096 2000000 4096 2048 unwritten
+extent shard_000 8192 3000000 4096 2048
+extent shard_000 12288 4000000 4096 1
+`
+	files, err := parseFiemap(strings.NewReader(in))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ext := files[0].extents
+	if ext[0].unwritten || !ext[1].unwritten || !ext[2].unwritten || ext[3].unwritten {
+		t.Fatalf("unwritten flags: %+v", ext)
+	}
+	got, noIO := fiemapMap{files: files}.mapRead(0, 0, 16384, nil)
+	want := []devReq{{1_000_000, 4096}, {4_000_000, 4096}}
+	if !reflect.DeepEqual(got, want) || noIO != 8192 {
+		t.Fatalf("got %v no-I/O %d, want %v and 8192", got, noIO, want)
+	}
+	if _, err := parseFiemap(strings.NewReader("extent shard_000 0 0 4096 0 written\n")); err == nil {
+		t.Fatal("unknown seventh field: want an error")
+	}
+}
+
 func TestContiguousMap(t *testing.T) {
 	t.Parallel()
 

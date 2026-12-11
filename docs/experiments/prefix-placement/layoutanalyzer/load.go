@@ -35,6 +35,7 @@ type loadOpts struct {
 // dataset is what the analysis needs from one index store.
 type dataset struct {
 	engine string
+	dirty  bool // goleveldb's record of an unclean shutdown
 	// items is the neighbourhood, in chunkBin order, after the chunk-type
 	// filter, with locations.
 	items []item
@@ -66,7 +67,7 @@ func load(o loadOpts) (*dataset, error) {
 	}
 	defer st.Close()
 
-	ds := &dataset{engine: st.Engine()}
+	ds := &dataset{engine: st.Engine(), dirty: st.Dirty()}
 	var addrs [][swarm.HashSize]byte
 	batches := map[string]struct{}{}
 

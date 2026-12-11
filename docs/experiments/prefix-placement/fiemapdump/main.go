@@ -8,7 +8,7 @@
 // with the FIEMAP ioctl, which is Linux only, and writes one line per extent:
 //
 //	file shard_000 size <bytes>
-//	extent shard_000 <logical> <physical> <length> <flags>
+//	extent shard_000 <logical> <physical> <length> <flags> [unwritten]
 //
 // It only reads: the files are opened read-only, and the ioctl asks the
 // filesystem to flush pending writes of the file first so that every extent
@@ -36,6 +36,11 @@ type fileExtent struct {
 }
 
 var shardName = regexp.MustCompile(`^shard_[0-9]{3}$`)
+
+// fiemapExtentUnwritten is FIEMAP_EXTENT_UNWRITTEN from linux/fiemap.h: the
+// extent is allocated but was never written, so a read returns zeros without
+// device I/O. Such extents are marked "unwritten" in the output.
+const fiemapExtentUnwritten = 0x800
 
 func main() {
 	if len(os.Args) != 2 {
@@ -97,6 +102,10 @@ func dump(dir string, w io.Writer) error {
 func writeFile(w io.Writer, name string, size int64, extents []fileExtent) {
 	fmt.Fprintf(w, "file %s size %d\n", name, size)
 	for _, e := range extents {
-		fmt.Fprintf(w, "extent %s %d %d %d %d\n", name, e.logical, e.physical, e.length, e.flags)
+		mark := ""
+		if e.flags&fiemapExtentUnwritten != 0 {
+			mark = " unwritten"
+		}
+		fmt.Fprintf(w, "extent %s %d %d %d %d%s\n", name, e.logical, e.physical, e.length, e.flags, mark)
 	}
 }

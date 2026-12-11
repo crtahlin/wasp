@@ -140,6 +140,21 @@ func TestRunOnRealStore(t *testing.T) {
 		t.Fatalf("fio log has %d reads, want %d", n, wantInNbhd)
 	}
 
+	// -hide-prefix keeps the neighbourhood's address out of the report.
+	shown := hex.EncodeToString(base.Bytes()[:1])
+	if !strings.Contains(report, "prefix "+shown+" at depth") {
+		t.Fatalf("report does not show the prefix %s", shown)
+	}
+	out.Reset()
+	if err := run([]string{
+		"-index", indexDir, "-prefix", base.String(), "-depth", fmt.Sprint(depth), "-extrapolate", "", "-hide-prefix",
+	}, &out); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "prefix (hidden) at depth") || strings.Contains(out.String(), shown+" at depth") {
+		t.Fatalf("-hide-prefix: header is %q", strings.SplitN(out.String(), "\n", 2)[0])
+	}
+
 	// Bad input is refused before anything is opened.
 	for _, args := range [][]string{
 		{},

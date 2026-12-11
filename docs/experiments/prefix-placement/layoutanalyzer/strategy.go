@@ -180,7 +180,8 @@ type extentRun struct {
 // buildRuns groups wanted slots into runs (spec, "Sampling in prefix mode",
 // step 3): the slots are sorted by (shard, slot), and a run continues to the
 // next wanted slot if it is in the same extent and the gap of unwanted slots
-// in between is at most maxGap bytes. A gap above maxGap ends the run.
+// in between is smaller than maxGap bytes (adjacent slots always continue a
+// run). A gap of maxGap or more ends the run.
 func buildRuns(slots []simSlot, extentSlots, maxGap int64) []extentRun {
 	s := append([]simSlot(nil), slots...)
 	sort.Slice(s, func(i, j int) bool {
@@ -194,7 +195,7 @@ func buildRuns(slots []simSlot, extentSlots, maxGap int64) []extentRun {
 		if k := len(runs); k > 0 {
 			r := &runs[k-1]
 			gap := (x.slot - r.last - 1) * slotSize
-			if r.shard == x.shard && r.first/extentSlots == x.slot/extentSlots && gap <= maxGap {
+			if r.shard == x.shard && r.first/extentSlots == x.slot/extentSlots && (gap <= 0 || gap < maxGap) {
 				if x.slot != r.last {
 					r.wanted++
 				}
@@ -247,37 +248,80 @@ func scaleSim(l simLayout, k, extentSlots int64) simLayout {
 	return out
 }
 
+// pageSet records which pages of each shard file have been read.
+type pageSet map[int][]uint64
+
+func (ps pageSet) has(shard int, p int64) bool {
+	b := ps[shard]
+	i := p / 64
+	return i < int64(len(b)) && b[i]&(1<<(p%64)) != 0
+}
+
+func (ps pageSet) add(shard int, from, to int64) {
+	b := ps[shard]
+	if need := (to + 63) / 64; int64(len(b)) < need {
+		b = append(b, make([]uint64, need-int64(len(b)))...)
+	}
+	for p := from; p < to; p++ {
+		b[p/64] |= 1 << (p % 64)
+	}
+	ps[shard] = b
+}
+
+// devResult is what a read sequence asks of the device.
+type devResult struct {
+	reqs     []devReq
+	noIO     int64 // bytes in holes or unwritten extents, served without device I/O
+	cached   int   // reads served wholly from pages read earlier in the sequence
+	trimmed  int   // reads that needed only part of their pages from the device
+	fileReqs int   // reads in the sequence
+}
+
 // deviceReqs aligns each read to whole pages, as the page cache reads them,
-// and maps it to device requests. page 0 disables the alignment.
+// and maps the pages not read before to device requests. page 0 disables the
+// alignment and the page cache model.
 //
-// A slot of 4,201 bytes is not page aligned, so two reads of adjacent slots
-// share a page. The page cache keeps the page the previous read brought in, so
-// a read that starts inside the previous read's last page of the same shard
-// asks the device only for the rest. Without this, every read of a dense
-// sorted sweep would look like a short backward seek. Only the immediately
-// preceding read is considered; the page cache is not otherwise modelled.
-func deviceReqs(reqs []fileReq, m mapper, page int64) ([]devReq, int64) {
-	out := make([]devReq, 0, len(reqs))
-	var unmapped int64
-	prevShard, prevEnd := -1, int64(0)
+// The page cache is modelled as keeping every page read earlier in the same
+// sequence. That covers the two cases that matter:
+//
+//   - a slot of 4,201 bytes is not page aligned, so reads of adjacent slots
+//     share a page, and the second read needs only the rest;
+//   - a chunk stored under several stamps has one chunkBin entry per stamp,
+//     so the sampler reads it several times, and every read after the first
+//     is served from memory.
+//
+// Leading and trailing pages already read are trimmed from a read; a read
+// whose pages were all read before issues no device request. Pages read
+// earlier in the middle of a read are read again, as one request does.
+func deviceReqs(reqs []fileReq, m mapper, page int64) devResult {
+	res := devResult{reqs: make([]devReq, 0, len(reqs)), fileReqs: len(reqs)}
+	read := pageSet{}
 	for _, r := range reqs {
 		off, end := r.off, r.off+r.n
 		if page > 0 {
-			off = off / page * page
-			end = (end + page - 1) / page * page
-		}
-		if r.shard == prevShard && off < prevEnd && prevEnd-off <= page {
-			off = prevEnd
-		}
-		prevShard, prevEnd = r.shard, max(end, off)
-		if end <= off {
-			continue
+			p0, p1 := off/page, (end+page-1)/page
+			q0, q1 := p0, p1
+			for q0 < q1 && read.has(r.shard, q0) {
+				q0++
+			}
+			for q1 > q0 && read.has(r.shard, q1-1) {
+				q1--
+			}
+			if q0 == q1 {
+				res.cached++
+				continue
+			}
+			if q0 != p0 || q1 != p1 {
+				res.trimmed++
+			}
+			read.add(r.shard, q0, q1)
+			off, end = q0*page, q1*page
 		}
 		var u int64
-		out, u = m.mapRead(r.shard, off, end-off, out)
-		unmapped += u
+		res.reqs, u = m.mapRead(r.shard, off, end-off, res.reqs)
+		res.noIO += u
 	}
-	return out, unmapped
+	return res
 }
 
 // fioLog writes reqs as a fio version 2 I/O log over the shard files in dir,

@@ -140,6 +140,15 @@ func TestBuildRuns(t *testing.T) {
 		t.Fatalf("fourth run read: got %+v", reqs[3])
 	}
 
+	// The gap must be smaller than maxGap: a gap of exactly maxGap ends the
+	// run (spec, "smaller than maxRunGap").
+	if n := len(buildRuns([]simSlot{{0, 0}, {0, 250}}, es, 249*slotSize)); n != 2 {
+		t.Fatalf("gap equal to maxGap: got %d runs, want 2", n)
+	}
+	if n := len(buildRuns([]simSlot{{0, 0}, {0, 250}}, es, 249*slotSize+1)); n != 1 {
+		t.Fatalf("gap one byte below maxGap: got %d runs, want 1", n)
+	}
+
 	// A maxGap of 0 reads only adjacent slots together.
 	if n := len(buildRuns([]simSlot{{0, 0}, {0, 1}, {0, 3}}, es, 0)); n != 2 {
 		t.Fatalf("maxGap 0: got %d runs, want 2", n)
@@ -167,30 +176,51 @@ func TestScale(t *testing.T) {
 func TestDeviceReqs(t *testing.T) {
 	t.Parallel()
 
-	m := newContiguousMap([]int64{10 * slotSize, 10 * slotSize}, 1_000_000)
+	const base = 1_000_000
+	m := newContiguousMap([]int64{10 * slotSize, 10 * slotSize}, base)
 	// Slot 1 of shard 1: bytes 4201 to 8305 of the file, pages 4096 to 12288.
-	got, unmapped := deviceReqs([]fileReq{readOf(loc(1, 1))}, m, 4096)
-	want := []devReq{{pos: 1_000_000 + 10*slotSize + 4096, n: 8192}}
-	if !reflect.DeepEqual(got, want) || unmapped != 0 {
-		t.Fatalf("got %v unmapped %d, want %v", got, unmapped, want)
+	res := deviceReqs([]fileReq{readOf(loc(1, 1))}, m, 4096)
+	want := []devReq{{pos: base + 10*slotSize + 4096, n: 8192}}
+	if !reflect.DeepEqual(res.reqs, want) || res.noIO != 0 || res.cached != 0 || res.trimmed != 0 {
+		t.Fatalf("got %+v, want %v", res, want)
 	}
-	got, _ = deviceReqs([]fileReq{readOf(loc(0, 1))}, m, 0)
-	if !reflect.DeepEqual(got, []devReq{{pos: 1_000_000 + 4201, n: 4104}}) {
-		t.Fatalf("no alignment: got %v", got)
+	res = deviceReqs([]fileReq{readOf(loc(0, 1))}, m, 0)
+	if !reflect.DeepEqual(res.reqs, []devReq{{pos: base + 4201, n: 4104}}) {
+		t.Fatalf("no alignment: got %v", res.reqs)
 	}
 
-	// Adjacent slots share a page: slot 0 is pages [0, 8192), slot 1 pages
-	// [4096, 12288), of which only [8192, 12288) is not cached yet. A read of
-	// another shard in between breaks that.
-	got, _ = deviceReqs([]fileReq{readOf(loc(0, 0)), readOf(loc(0, 1)), readOf(loc(1, 0)), readOf(loc(0, 2))}, m, 4096)
+	// Pages read earlier in the sequence are not read again. Slot 0 is pages
+	// 0-1, slot 1 pages 1-2 (page 1 cached), slot 0 of shard 1 is another
+	// file, slot 2 pages 2-3 (page 2 cached, though shard 1 was read in
+	// between), and the second read of slot 1, a chunk with a second stamp,
+	// is wholly cached.
+	res = deviceReqs([]fileReq{
+		readOf(loc(0, 0)), readOf(loc(0, 1)), readOf(loc(1, 0)), readOf(loc(0, 2)), readOf(loc(0, 1)),
+	}, m, 4096)
 	want = []devReq{
-		{pos: 1_000_000, n: 8192},
-		{pos: 1_000_000 + 8192, n: 4096},
-		{pos: 1_000_000 + 10*slotSize, n: 8192},
-		{pos: 1_000_000 + 8192, n: 8192},
+		{pos: base, n: 8192},
+		{pos: base + 8192, n: 4096},
+		{pos: base + 10*slotSize, n: 8192},
+		{pos: base + 12288, n: 4096},
 	}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("adjacent slots: got %v, want %v", got, want)
+	if !reflect.DeepEqual(res.reqs, want) || res.cached != 1 || res.trimmed != 2 {
+		t.Fatalf("got %+v\nwant %v, 1 cached, 2 trimmed", res, want)
+	}
+
+	// The same duplicate far apart, with other reads in between, is still
+	// cached; a read only partly covered keeps the pages in its middle.
+	res = deviceReqs([]fileReq{
+		readOf(loc(0, 5)), readOf(loc(1, 3)), readOf(loc(0, 9)), readOf(loc(0, 5)),
+		{shard: 0, off: 0, n: 6 * slotSize},
+	}, m, 4096)
+	if res.cached != 1 {
+		t.Fatalf("far duplicate: %d cached, want 1", res.cached)
+	}
+	last := res.reqs[len(res.reqs)-1]
+	// Slot 5 is bytes 21005 to 25109: pages 5 and 6. The last read covers
+	// pages 0 to 6, of which the trailing pages 5 and 6 are cached.
+	if last.pos != base || last.n != 5*4096 {
+		t.Fatalf("partly cached read: got %+v, want pages 0 to 4", last)
 	}
 }
 

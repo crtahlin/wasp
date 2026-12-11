@@ -121,7 +121,9 @@ type strategyResult struct {
 	name      string
 	stats     seqStats
 	devReqs   int
-	unmapped  int64
+	unmapped  int64 // bytes served without device I/O: holes and unwritten extents
+	cached    int   // reads served wholly from pages read earlier in the sequence
+	trimmed   int   // reads of which some pages were already read
 	preds     []prediction
 	minS      float64
 	maxS      float64
@@ -141,22 +143,90 @@ func (r *strategyResult) totalRange() (float64, float64) {
 	return r.minS + r.allowance[0], r.maxS + r.allowance[1]
 }
 
-// indication applies the Phase 0 go and no-go rules of the spec to one budget,
-// using the whole-neighbourhood sort (w) and the prefix layout (p) time ranges.
-// It is the step A part of the decision only: the spec also requires step B
-// to agree with the request counts and sizes.
-func indication(wMin, wMax, pMin, pMax, budget float64) string {
+// decisionDoubling is the store size at which the spec takes the Phase 0
+// decision ("decided at doubling 3").
+const decisionDoubling = 3
+
+// Outcomes of the spec's "Go and no-go for Phase 0" rules, step A part.
+const (
+	callGo             = "Go"
+	callGoUncertain    = "Go, uncertain"
+	callNoGoWholeFits  = "No-go: the whole sort fits both budgets even at the slow end"
+	callNoGoPrefixMiss = "No-go: the prefix layout misses the budget the whole sort misses"
+)
+
+// budgetOutcome is the result of the rules for one budget.
+type budgetOutcome int
+
+const (
+	outcomeWholeFits    budgetOutcome = iota + 1 // the whole sort fits at every parameter
+	outcomeGo                                    // whole misses at every parameter, prefix fits at every parameter
+	outcomeStraddles                             // the whole sort, or the prefix where the whole misses, straddles the budget
+	outcomePrefixMisses                          // both miss at every parameter
+)
+
+func budgetResult(wMin, wMax, pMin, pMax, b float64) budgetOutcome {
 	switch {
-	case wMax <= budget:
-		return "No-go: the whole sort fits even at the slow end"
-	case wMin <= budget:
-		return "Go, uncertain: the whole sort straddles the budget"
-	case pMax <= budget:
-		return "Go: the whole sort misses and the prefix layout fits"
-	case pMin <= budget:
-		return "Go, uncertain: the prefix layout straddles the budget"
+	case wMax <= b:
+		return outcomeWholeFits
+	case wMin <= b:
+		return outcomeStraddles
+	case pMax <= b:
+		return outcomeGo
+	case pMin <= b:
+		return outcomeStraddles
 	default:
-		return "No-go: the prefix layout misses the budget the whole sort misses"
+		return outcomePrefixMisses
+	}
+}
+
+func (o budgetOutcome) String() string {
+	switch o {
+	case outcomeWholeFits:
+		return "the whole sort fits at every parameter"
+	case outcomeGo:
+		return "the whole sort misses at every parameter and the prefix layout fits at every parameter"
+	case outcomeStraddles:
+		return "the result straddles the budget across the parameter range"
+	case outcomePrefixMisses:
+		return "the whole sort and the prefix layout both miss at every parameter"
+	}
+	return "unknown"
+}
+
+// decision applies the spec's "Go and no-go for Phase 0" rules once, to the
+// whole-neighbourhood sort (w) and prefix layout (p) total time ranges of the
+// doubling-3 store, over all budgets:
+//
+//   - No-go if the whole sort fits every budget even at the slow end.
+//   - Go if, for some budget, the whole sort misses it and the prefix layout
+//     fits it, across the whole parameter range.
+//   - Go, uncertain if a budget is straddled across the parameter range.
+//   - No-go if the prefix layout misses the budget the whole sort misses.
+//
+// The rules are applied in that order. The spec does not say which wins when
+// the budgets disagree; this order lets a clear Go on one budget stand, and
+// lets an uncertain budget send the question to Phase 0 rather than end it.
+// The spec's step B condition (trace and model agree within about 20%) is not
+// part of step A and is not checked here.
+func decision(wMin, wMax, pMin, pMax float64, budgets []float64) (string, []budgetOutcome) {
+	outcomes := make([]budgetOutcome, len(budgets))
+	has := map[budgetOutcome]bool{}
+	for i, b := range budgets {
+		outcomes[i] = budgetResult(wMin, wMax, pMin, pMax, b)
+		has[outcomes[i]] = true
+	}
+	switch {
+	case len(budgets) == 0:
+		return "no budgets given", outcomes
+	case !has[outcomeGo] && !has[outcomeStraddles] && !has[outcomePrefixMisses]:
+		return callNoGoWholeFits, outcomes
+	case has[outcomeGo]:
+		return callGo, outcomes
+	case has[outcomeStraddles]:
+		return callGoUncertain, outcomes
+	default:
+		return callNoGoPrefixMiss, outcomes
 	}
 }
 
@@ -205,7 +275,10 @@ type scenario struct {
 	// their positions past the end are clamped, so their times are not
 	// meaningful.
 	overCapacity []string
-	results      []*strategyResult
+	// decides marks the scenario the spec's decision is taken on: the
+	// doubling-3 store. Every other scenario is informational.
+	decides bool
+	results []*strategyResult
 }
 
 func writeScenario(w io.Writer, sc scenario, budgets []float64) {
@@ -220,14 +293,15 @@ func writeScenario(w io.Writer, sc scenario, budgets []float64) {
 	}
 
 	fmt.Fprintf(w, "Table: read sequences, %s, %s mapping\n\n", sc.title, sc.mapping)
-	fmt.Fprintln(w, "| Strategy | Requests | Total bytes | Device requests | Shard switches | Backward | Unmapped bytes |")
-	fmt.Fprintln(w, "|---|---|---|---|---|---|---|")
+	fmt.Fprintln(w, "| Strategy | Requests | Total bytes | Cached reads | Partly cached reads | Device requests | Shard switches | Backward | Bytes with no I/O (holes, unwritten) |")
+	fmt.Fprintln(w, "|---|---|---|---|---|---|---|---|---|")
 	// No total row: the rows are alternative ways to read the same chunks,
 	// so a sum across them means nothing.
 	for _, r := range sc.results {
-		fmt.Fprintf(w, "| %s | %d | %s | %d | %d | %d | %s |\n", r.name, r.stats.requests, fmtBytes(r.stats.bytes),
-			r.devReqs, r.stats.shardSwitch, r.stats.backward, fmtBytes(r.unmapped))
+		fmt.Fprintf(w, "| %s | %d | %s | %d | %d | %d | %d | %d | %s |\n", r.name, r.stats.requests, fmtBytes(r.stats.bytes),
+			r.cached, r.trimmed, r.devReqs, r.stats.shardSwitch, r.stats.backward, fmtBytes(r.unmapped))
 	}
+	fmt.Fprintln(w, "\nCached reads are served from pages read earlier in the same sequence (a chunk with several stamps is read once per stamp; adjacent slots share a page) and cost no device time.")
 	fmt.Fprintln(w)
 
 	for _, r := range sc.results {
@@ -291,12 +365,17 @@ func writeScenario(w io.Writer, sc scenario, budgets []float64) {
 			prefix = r
 		}
 	}
+	if !sc.decides {
+		fmt.Fprintf(w, "\nDecision: informational, no decision (the spec decides at doubling %d).\n", decisionDoubling)
+		return
+	}
 	if whole != nil && prefix != nil {
 		wl, wh := whole.totalRange()
 		pl, ph := prefix.totalRange()
-		fmt.Fprintf(w, "\nStep A indication (the spec's decision also needs step B):\n\n")
-		for _, b := range budgets {
-			fmt.Fprintf(w, "- %.0f s budget: %s.\n", b, indication(wl, wh, pl, ph, b))
+		call, outcomes := decision(wl, wh, pl, ph, budgets)
+		fmt.Fprintf(w, "\nDecision, step A part (the spec's Go also needs step B to agree within about 20%%): %s.\n\n", call)
+		for i, b := range budgets {
+			fmt.Fprintf(w, "- %.0f s budget: %s.\n", b, outcomes[i])
 		}
 	}
 }

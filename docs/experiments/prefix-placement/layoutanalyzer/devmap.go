@@ -17,15 +17,22 @@ import (
 //
 //	# any comment
 //	file shard_000 size <bytes>
-//	extent shard_000 <logical> <physical> <length> <flags>
+//	extent shard_000 <logical> <physical> <length> <flags> [unwritten]
 //
 // All numbers are decimal bytes. logical is the offset in the file, physical
 // the offset on the block device that holds the filesystem, as FIEMAP reports
-// them. flags is FIEMAP's fe_flags, in decimal.
+// them. flags is FIEMAP's fe_flags, in decimal. The optional word unwritten
+// marks an extent that is allocated but was never written
+// (FIEMAP_EXTENT_UNWRITTEN, 0x800 in flags); the kernel reads it as zeros
+// without device I/O, as it does a hole.
+
+// fiemapExtentUnwritten is FIEMAP_EXTENT_UNWRITTEN from linux/fiemap.h.
+const fiemapExtentUnwritten = 0x800
 
 // fileExtent is one mapped run of a file.
 type fileExtent struct {
 	logical, physical, length int64
+	unwritten                 bool
 }
 
 // fileMap is the physical layout of one shard file.
@@ -84,8 +91,8 @@ func parseFiemap(r io.Reader) (map[int]*fileMap, error) {
 				return nil, fmt.Errorf("line %d: bad size %q", line, fields[3])
 			}
 		case "extent":
-			if len(fields) != 6 {
-				return nil, fmt.Errorf("line %d: want \"extent <name> <logical> <physical> <length> <flags>\"", line)
+			if len(fields) != 6 && (len(fields) != 7 || fields[6] != "unwritten") {
+				return nil, fmt.Errorf("line %d: want \"extent <name> <logical> <physical> <length> <flags> [unwritten]\"", line)
 			}
 			f, err := get(fields[1])
 			if err != nil {
@@ -100,10 +107,12 @@ func parseFiemap(r io.Reader) (map[int]*fileMap, error) {
 			if v[2] == 0 {
 				return nil, fmt.Errorf("line %d: zero-length extent", line)
 			}
-			if _, err := strconv.ParseUint(fields[5], 10, 32); err != nil {
+			flags, err := strconv.ParseUint(fields[5], 10, 32)
+			if err != nil {
 				return nil, fmt.Errorf("line %d: bad flags %q", line, fields[5])
 			}
-			f.extents = append(f.extents, fileExtent{logical: v[0], physical: v[1], length: v[2]})
+			unwritten := len(fields) == 7 || flags&fiemapExtentUnwritten != 0
+			f.extents = append(f.extents, fileExtent{logical: v[0], physical: v[1], length: v[2], unwritten: unwritten})
 		default:
 			return nil, fmt.Errorf("line %d: unknown record %q", line, fields[0])
 		}
@@ -125,8 +134,8 @@ func parseFiemap(r io.Reader) (map[int]*fileMap, error) {
 
 // mapper translates a read of n bytes at offset off of a shard file into the
 // device requests that serve it. It appends to out and also returns how many
-// of the bytes had no physical location (holes, which the kernel serves as
-// zeros without device I/O).
+// of the bytes need no device I/O: holes and unwritten extents, which the
+// kernel serves as zeros.
 type mapper interface {
 	mapRead(shard int, off, n int64, out []devReq) ([]devReq, int64)
 }
@@ -181,6 +190,12 @@ func (m fiemapMap) mapRead(shard int, off, n int64, out []devReq) ([]devReq, int
 			pos = e.logical
 		}
 		segEnd := min(end, e.logical+e.length)
+		if e.unwritten {
+			unmapped += segEnd - pos
+			pos = segEnd
+			i++
+			continue
+		}
 		phys := m.base + e.physical + (pos - e.logical)
 		size := segEnd - pos
 		if k := len(out); k > 0 && out[k-1].pos+out[k-1].n == phys && pos != off {

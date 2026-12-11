@@ -18,11 +18,11 @@ func TestWriteFile(t *testing.T) {
 	var b bytes.Buffer
 	writeFile(&b, "shard_007", 8192, []fileExtent{
 		{logical: 0, physical: 1_048_576, length: 4096},
-		{logical: 4096, physical: 9_437_184, length: 4096, flags: 1},
+		{logical: 4096, physical: 9_437_184, length: 4096, flags: 1 | fiemapExtentUnwritten},
 	})
 	want := "file shard_007 size 8192\n" +
 		"extent shard_007 0 1048576 4096 0\n" +
-		"extent shard_007 4096 9437184 4096 1\n"
+		"extent shard_007 4096 9437184 4096 2049 unwritten\n"
 	if b.String() != want {
 		t.Fatalf("got\n%s\nwant\n%s", b.String(), want)
 	}

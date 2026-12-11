@@ -12,7 +12,7 @@
 //   - whole sort: the whole neighbourhood sorted by (shard, slot);
 //   - prefix layout: the store's chunks placed in a simulated prefix-extent
 //     layout (14-bit groups, 4,096-slot extents, filled in arrival order) and
-//     read run by run, reading through gaps of up to 1 MiB.
+//     read run by run, reading through gaps smaller than 1 MiB.
 //
 // It reports request counts, request and gap sizes and total bytes, and feeds
 // each sequence through a mechanical-drive service-time model to predict the
@@ -90,8 +90,8 @@ func run(args []string, out io.Writer) error {
 		storeBase  = fs.Int64("store-base", 0, "device position where contiguous shard files start, in bytes from the outer edge")
 		capacity   = fs.Int64("capacity", 8_000_000_000_000, "drive capacity in bytes")
 		window     = fs.Int("window", 1<<20, "sampler-sort-window for the capped sort")
-		maxRunGap  = fs.Int64("max-run-gap", 1<<20, "maxRunGap in bytes: a gap up to this size is read through in the prefix layout")
-		page       = fs.Int64("page", 4096, "page size each read is aligned to before it reaches the device (0: no alignment)")
+		maxRunGap  = fs.Int64("max-run-gap", 1<<20, "maxRunGap in bytes: a gap smaller than this is read through in the prefix layout")
+		page       = fs.Int64("page", 4096, "page size each read is aligned to, and the unit of the page cache model (0: neither)")
 		queueDepth = fs.Int("queue-depth", 8, "requests outstanding in the queued variant (the sampler's reader count)")
 		groupBits  = fs.Uint("group-bits", 14, "prefix group length L in bits")
 		extentSlot = fs.Int64("extent-slots", 4096, "slots per extent")
@@ -109,6 +109,7 @@ func run(args []string, out io.Writer) error {
 		budgets    = fs.String("budgets", "520,210", "time budgets in seconds to check against")
 		fioDir     = fs.String("fio-dir", "", "if set, write fio iolog files of the measured sequences here")
 		fioShards  = fs.String("fio-shard-dir", "sharky", "shard file directory named in the fio iolog files")
+		hidePrefix = fs.Bool("hide-prefix", false, "do not print the neighbourhood prefix, so the report can go into the repository (rule 10)")
 	)
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -210,8 +211,16 @@ func run(args []string, out io.Writer) error {
 		return err
 	}
 
-	fmt.Fprintf(out, "# Layout analysis, prefix %s at depth %d\n\n", hex.EncodeToString(prefix[:(*depth+7)/8]), *depth)
+	shown := hex.EncodeToString(prefix[:(*depth+7)/8])
+	if *hidePrefix {
+		shown = "(hidden)"
+	}
+	fmt.Fprintf(out, "# Layout analysis, prefix %s at depth %d\n\n", shown, *depth)
 	fmt.Fprintf(out, "Index engine: %s. Counts are calculated from the index copy.\n\n", ds.engine)
+	if ds.dirty {
+		fmt.Fprintln(out, "WARNING: goleveldb records that the last writer of this store did not close it cleanly. The copy may have been taken from a running or crashed node; take it again with the node stopped.")
+		fmt.Fprintln(out)
+	}
 	fmt.Fprintf(out, "- chunkBin entries walked: %d; in the neighbourhood: %d; dropped by the chunk-type filter: %d\n",
 		ds.chunkBinScanned, ds.inNeighbourhood, ds.rogue)
 	fmt.Fprintf(out, "- neighbourhood entries read: %d (%d distinct chunks, %d batches); with no retrievalIdx entry: %d\n",
@@ -286,14 +295,15 @@ func analyze(ds *dataset, cfg config) []scenario {
 	sim := simulatePrefix(ds.stored, cfg.lp)
 
 	type scale struct {
-		k     int64
-		title string
-		extra bool
+		k       int64
+		title   string
+		extra   bool
+		decides bool
 	}
-	scales := []scale{{1, fmt.Sprintf("doubling %d (measured store)", cfg.doubling), false}}
+	scales := []scale{{1, fmt.Sprintf("doubling %d (measured store)", cfg.doubling), false, cfg.doubling == decisionDoubling}}
 	for _, t := range cfg.targets {
 		if t > cfg.doubling && t-cfg.doubling < 40 {
-			scales = append(scales, scale{int64(1) << (t - cfg.doubling), fmt.Sprintf("doubling %d", t), true})
+			scales = append(scales, scale{int64(1) << (t - cfg.doubling), fmt.Sprintf("doubling %d", t), true, t == decisionDoubling})
 		}
 	}
 
@@ -314,7 +324,7 @@ func analyze(ds *dataset, cfg config) []scenario {
 			}{"FIEMAP", fiemapMap{files: cfg.fiemap, base: cfg.fiemapBase}})
 		}
 		for _, mp := range mappings {
-			sc := scenario{title: s.title, extrapolated: s.extra, mapping: mp.name, storeBytes: sum(sizes)}
+			sc := scenario{title: s.title, extrapolated: s.extra, mapping: mp.name, storeBytes: sum(sizes), decides: s.decides}
 			capacity := cfg.drives[0].capacity
 			if mp.name == "contiguous" && cfg.storeBase+sum(sizes) > capacity {
 				sc.overCapacity = append(sc.overCapacity, "arrival layout")
@@ -371,8 +381,9 @@ func prefixNotes(r *strategyResult, runs []extentRun, sim simLayout, simSizes []
 // evaluate computes the statistics and the modelled times of one sequence.
 func evaluate(name string, reqs []fileReq, m mapper, cfg config, oneOutstanding bool) *strategyResult {
 	r := &strategyResult{name: name, stats: sequenceStats(reqs), allowance: cfg.allowance[name]}
-	dev, unmapped := deviceReqs(reqs, m, cfg.page)
-	r.devReqs, r.unmapped = len(dev), unmapped
+	res := deviceReqs(reqs, m, cfg.page)
+	dev := res.reqs
+	r.devReqs, r.unmapped, r.cached, r.trimmed = len(dev), res.noIO, res.cached, res.trimmed
 	for _, d := range cfg.drives {
 		qd1 := serviceQD1(d, dev)
 		r.preds = append(r.preds, prediction{drive: d.name, queue: "1 outstanding", seconds: qd1})

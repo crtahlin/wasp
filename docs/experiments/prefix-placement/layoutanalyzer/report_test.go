@@ -7,6 +7,7 @@ package main
 import (
 	"bytes"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -53,23 +54,87 @@ func TestNewDist(t *testing.T) {
 	}
 }
 
-func TestIndication(t *testing.T) {
+// TestDecision covers each outcome of the spec's "Go and no-go for Phase 0"
+// rules, with the budgets 520 s and 210 s. Ranges are [fast end, slow end].
+func TestDecision(t *testing.T) {
 	t.Parallel()
 
+	budgets := []float64{520, 210}
 	for _, tc := range []struct {
-		w, p   [2]float64
-		budget float64
-		prefix string
+		name     string
+		w, p     [2]float64
+		call     string
+		outcomes []budgetOutcome
 	}{
-		{[2]float64{100, 200}, [2]float64{50, 80}, 520, "No-go: the whole sort fits"},
-		{[2]float64{400, 600}, [2]float64{50, 80}, 520, "Go, uncertain: the whole sort"},
-		{[2]float64{600, 900}, [2]float64{50, 80}, 520, "Go: "},
-		{[2]float64{600, 900}, [2]float64{500, 550}, 520, "Go, uncertain: the prefix"},
-		{[2]float64{600, 900}, [2]float64{530, 550}, 520, "No-go: the prefix"},
+		{
+			name: "whole sort fits both budgets at the slow end",
+			w:    [2]float64{100, 200}, p: [2]float64{50, 80},
+			call:     callNoGoWholeFits,
+			outcomes: []budgetOutcome{outcomeWholeFits, outcomeWholeFits},
+		},
+		{
+			name: "whole sort misses both, prefix fits both",
+			w:    [2]float64{600, 900}, p: [2]float64{80, 130},
+			call:     callGo,
+			outcomes: []budgetOutcome{outcomeGo, outcomeGo},
+		},
+		{
+			name: "whole sort fits 520 but misses 210, prefix fits 210",
+			w:    [2]float64{300, 500}, p: [2]float64{80, 130},
+			call:     callGo,
+			outcomes: []budgetOutcome{outcomeWholeFits, outcomeGo},
+		},
+		{
+			name: "whole sort straddles 520 and 210 is a clear Go",
+			w:    [2]float64{400, 600}, p: [2]float64{80, 130},
+			call:     callGo,
+			outcomes: []budgetOutcome{outcomeStraddles, outcomeGo},
+		},
+		{
+			name: "whole sort fits 520 and straddles 210",
+			w:    [2]float64{150, 300}, p: [2]float64{80, 130},
+			call:     callGoUncertain,
+			outcomes: []budgetOutcome{outcomeWholeFits, outcomeStraddles},
+		},
+		{
+			name: "whole sort misses both, prefix straddles 210",
+			w:    [2]float64{600, 900}, p: [2]float64{150, 250},
+			call:     callGo,
+			outcomes: []budgetOutcome{outcomeGo, outcomeStraddles},
+		},
+		{
+			name: "whole sort misses 210 only, prefix straddles it",
+			w:    [2]float64{300, 500}, p: [2]float64{150, 250},
+			call:     callGoUncertain,
+			outcomes: []budgetOutcome{outcomeWholeFits, outcomeStraddles},
+		},
+		{
+			name: "prefix misses the budget the whole sort misses",
+			w:    [2]float64{300, 500}, p: [2]float64{250, 300},
+			call:     callNoGoPrefixMiss,
+			outcomes: []budgetOutcome{outcomeWholeFits, outcomePrefixMisses},
+		},
+		{
+			name: "prefix misses both budgets the whole sort misses",
+			w:    [2]float64{900, 1200}, p: [2]float64{600, 700},
+			call:     callNoGoPrefixMiss,
+			outcomes: []budgetOutcome{outcomePrefixMisses, outcomePrefixMisses},
+		},
+		{
+			name: "exactly on the budget counts as fitting",
+			w:    [2]float64{300, 520}, p: [2]float64{50, 80},
+			call:     callGo,
+			outcomes: []budgetOutcome{outcomeWholeFits, outcomeGo},
+		},
 	} {
-		got := indication(tc.w[0], tc.w[1], tc.p[0], tc.p[1], tc.budget)
-		if !strings.HasPrefix(got, tc.prefix) {
-			t.Errorf("w %v p %v: got %q, want prefix %q", tc.w, tc.p, got, tc.prefix)
+		call, outcomes := decision(tc.w[0], tc.w[1], tc.p[0], tc.p[1], budgets)
+		if call != tc.call {
+			t.Errorf("%s: got %q, want %q", tc.name, call, tc.call)
+		}
+		for i := range tc.outcomes {
+			if outcomes[i] != tc.outcomes[i] {
+				t.Errorf("%s: budget %v: got %q, want %q", tc.name, budgets[i], outcomes[i], tc.outcomes[i])
+			}
 		}
 	}
 }
@@ -175,9 +240,91 @@ func TestAnalyze(t *testing.T) {
 		writeScenario(&buf, sc, cfg.budgets)
 	}
 	out := buf.String()
-	for _, want := range []string{"EXTRAPOLATED", "calculated from the index copy", "| whole sort |", "Step A indication", "Fits 520 s", "gap histogram"} {
+	for _, want := range []string{"EXTRAPOLATED", "calculated from the index copy", "| whole sort |", "Fits 520 s", "gap histogram", "Cached reads"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("report lacks %q:\n%s", want, out)
+		}
+	}
+
+	// The decision is printed once, for the doubling-3 store only.
+	if scs[0].decides || !scs[1].decides {
+		t.Fatalf("decides: measured %v, doubling 3 %v; want false, true", scs[0].decides, scs[1].decides)
+	}
+	if n := strings.Count(out, "Decision, step A part"); n != 1 {
+		t.Fatalf("want one decision, got %d:\n%s", n, out)
+	}
+	if n := strings.Count(out, "Decision: informational, no decision"); n != 1 {
+		t.Fatalf("want one informational scenario, got %d", n)
+	}
+	if strings.Index(out, "Decision: informational") > strings.Index(out, "## doubling 3") {
+		t.Fatal("the informational label is not on the measured store")
+	}
+}
+
+// TestAnalyzeDecidesOnMeasuredDoubling3: a measured doubling-3 store decides
+// on both its mappings, and an extrapolated doubling 8 does not.
+func TestAnalyzeDecidesOnMeasuredDoubling3(t *testing.T) {
+	t.Parallel()
+
+	ds := syntheticDataset()
+	cfg := testConfig()
+	cfg.doubling = 3
+	cfg.targets = []int{8}
+	var b strings.Builder
+	for s := range 32 {
+		size := ds.shardSlots[s] * slotSize
+		fmt.Fprintf(&b, "file shard_%03d size %d\n", s, size)
+		fmt.Fprintf(&b, "extent shard_%03d 0 %d %d 1\n", s, int64(s)*1_000_000_000, (size+4095)/4096*4096)
+	}
+	files, err := parseFiemap(strings.NewReader(b.String()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.fiemap = files
+	scs := analyze(ds, cfg)
+	if len(scs) != 3 {
+		t.Fatalf("want 3 scenarios, got %d", len(scs))
+	}
+	if !scs[0].decides || !scs[1].decides || scs[2].decides {
+		t.Fatalf("decides: %v %v %v, want true true false", scs[0].decides, scs[1].decides, scs[2].decides)
+	}
+}
+
+// TestDuplicateReadsAreCached: a chunk stored under two stamps has two
+// chunkBin entries. The second read is served from the page cache, in the
+// sorted strategies (where the two reads are adjacent) and in the unsorted
+// one (where they are far apart), and costs no device time.
+func TestDuplicateReadsAreCached(t *testing.T) {
+	t.Parallel()
+
+	items := make([]item, 0, 200)
+	for i := range 200 {
+		items = append(items, loc(i%4, int64(i*37%1000)))
+	}
+	withDups := append(append([]item(nil), items...), items[:50]...) // 50 chunks with a second stamp
+	m := newContiguousMap([]int64{1000 * slotSize, 1000 * slotSize, 1000 * slotSize, 1000 * slotSize}, 0)
+	p := defaultDrives(8e12)[1]
+
+	for name, f := range map[string]func([]item) []fileReq{
+		// The duplicates come last in chunkBin order, far from their first read.
+		nameUnsorted: strategyUnsorted,
+		// A window of 200: the duplicates form a second window of their own.
+		nameCapped: func(it []item) []fileReq { return strategyCapped(it, 200) },
+		// Sorted: each duplicate lands right after its first read.
+		nameWhole: strategyWhole,
+	} {
+		base := deviceReqs(f(items), m, 4096)
+		dup := deviceReqs(f(withDups), m, 4096)
+		if dup.cached-base.cached != 50 {
+			t.Errorf("%s: %d more cached reads with 50 duplicates, want 50", name, dup.cached-base.cached)
+		}
+		if !reflect.DeepEqual(dup.reqs, base.reqs) {
+			t.Errorf("%s: duplicates changed the device requests: %d against %d", name, len(dup.reqs), len(base.reqs))
+		}
+		for _, q := range []int{1, 8} {
+			if got, want := serviceQueued(p, dup.reqs, q), serviceQueued(p, base.reqs, q); got != want {
+				t.Errorf("%s, queue %d: duplicates cost %v s of device time", name, q, got-want)
+			}
 		}
 	}
 }
