@@ -15,10 +15,13 @@ Not specified here:
 - **ABI**: application binary interface, the description of a contract's functions and how calls to them are encoded.
 - **BZZ**: the Swarm token; on Gnosis Chain it is called xBZZ.
 - **EEZ**: the name Gnosis uses for its planned move to 2-second blocks, described in GIP-153.
+- **EIP-1559**: the Ethereum fee rule that splits a transaction's price into a base fee, which the chain sets per block and burns, and a tip to the block producer; a transaction states a fee cap and a tip cap.
 - **EVM**: Ethereum Virtual Machine; an EVM chain runs the same contract code as Ethereum.
 - **GIP-153**: Gnosis Improvement Proposal 153, the proposal for that move.
 - **L1**: layer 1, the base chain on which a rollup posts its data.
 - **OP Stack**: the software stack of Optimism, on which several rollups are built.
+- **PUSH4**: the EVM instruction that places a 4-byte value on the stack; a compiled contract uses it for each function selector it dispatches on.
+- **RANDAO**: the random value Ethereum's consensus layer produces per block, read in a contract as `block.prevrandao`.
 - **RPC**: remote procedure call; here, the JSON-RPC endpoint of a chain node that wasp reads from and sends to.
 - **TTL**: time to live; for a postage stamp, how long it stays valid.
 
@@ -53,7 +56,7 @@ Decisions this spec makes that differ from the issue texts, each explained where
 | #905: `fees.lottery.tip-from-history`, `fees.lottery.on-ambiguous-send`, and `fees.l1-data-fee` | `tip-from-history` and `on-ambiguous-send` are dropped: both are fixed parts of the lottery's logic (`lotteryPricing`, #772), not tuning values (section 9.2). `l1-data-fee` moves to the top level of the profile, because it states a property of the chain (section 11). | 9.2, 11 |
 | #906: `l1-data-fee: arbitrum` | Not a value. No Arbitrum chain is in scope, and an Arbitrum chain is refused anyway through `block-number: parent-chain` and `randomness: constant`. | 11 |
 | #903 item 3: check the phase split at start | Not at start. A phase-split read needs the boundary blocks of the current round, which the pin of the first round change provides; at start the node confirms the length with one `currentRound()` read (section 5.3), and the phase split is read before the first reveal and claim. | 5.2, 5.3 |
-| #916: `round.source: compiled \| inferred \| stated` and `lastCheckedBlock` | `stated \| learned \| unconfirmed` and `confirmedAtBlock`. Every length is either stated (a preset or a setting, which covers today's compiled-in 152) or learned (`auto`); `unconfirmed` says that no check has confirmed it yet, which is what an operator needs to know. `confirmedAtBlock` names the block of the last agreeing read, not of the last read. | 13 |
+| #916: `round.source: compiled \| inferred \| stated` and `lastCheckedBlock` | `stated \| learned \| unconfirmed` and `confirmedAtBlock`. A length is stated (a preset or a setting, which covers today's compiled-in 152) or learned (`auto`); until a check confirms it, it is reported as `unconfirmed`, which is what an operator needs to know. Section 5.3 defines the three values. `confirmedAtBlock` names the block of the last agreeing read, not of the last read. | 13 |
 | #902: `finality.postage-finality-tag: none \| safe \| finalized` | Dropped from this spec. It needs its own design (what the postage listener applies, how it combines with the confirmation depth, and a start check that the chain serves the tag), none of the four presets needs it, and #908 first measures whether the chains in scope serve `safe` and `finalized`. Today's behaviour, head minus `postage.confirmation-depth`, stays. | 3 |
 | #902: a `network-id` key in each preset | Not a profile key, and a profile that sets it refuses the start. The network ID is part of the overlay derivation, so a profile that changed it would change the node's overlay; it stays a flag (Protocol impact). | 2 |
 | #903 item 6: compute the minimum stake age from the stake's `lastUpdatedBlockNumber` and the learned length | Not computed by the node. The contract enforces it (`MustStake2Rounds()` in `commit` and in `isParticipatingInUpcomingRound`), and the node already asks the contract through its play check, so a node-side copy could only disagree with it. | 6 |
@@ -61,6 +64,8 @@ Decisions this spec makes that differ from the issue texts, each explained where
 | #907 check 8: block continuity owned by #907 | The highest-head record, the step-back detection and the node's response are built in #912, which needs them for its outcome and can be merged first; #907 only reports the detection as check 8. | 7, Implementation order |
 | #909: the debug gas limit checked against `MinGasLimit` (21,000) and `MaxGasLimit` | Checked against `fees.lottery.min-gas-limit` (800,000) and `fees.gas.max` (10,000,000). A provided gas limit skips the estimate and the 800,000 minimum, so 21,000 would make every lottery transaction run out of gas, and a reveal that runs out of gas freezes the stake. | 10.1 |
 | #913: the baseline run against `main` at 380-block rounds | At 76-block rounds. 380 does not fit `PriceOracle`'s `uint8` constant, so it needs a second source change, while #913 asks that the round length be the only change; 76 fits. 380 stays in the run matrix with the type change recorded. | 14 |
+| #903, on a mismatch: only an explicit `redistribution-blocks-per-round` that disagrees refuses the start; otherwise the node starts and does not play | A preset's stated value that disagrees at start also refuses the start. After a redeployment the preset is wrong, and a node that starts and never plays hides that from the operator; the refusal names the stated length and says to set the correct one or `auto`. The refusal runs after `startRevealer`, so an owed reveal is waited for (section 12). | 5.4 |
+| #910: either #910 or #850 can be merged first; #910 refines #905's `gas-each` | #910 is ordered after #905, because #905 creates the `fees.funds-check` block that `gas-from-receipts` belongs to. The order against #850 stays free. | Implementation order |
 
 ## Problem
 
@@ -130,11 +135,32 @@ A negative result would be a chain-specific value that cannot be expressed in th
 | 1 | `gnosis` | built from `chaincfg.Mainnet` and today's constants |
 | 10 | `sepolia` | built from `chaincfg.Testnet` |
 | 5 (staging) | `sepolia` with `block-time.fallback` from the `block-time` default (5 s) | `start.go:589-590` gives staging the Sepolia chain ID and the flag default |
-| any other | `custom`: chain ID from the endpoint. When that chain ID is 100 or 11155111, `custom` resolves to the `gnosis` or `sepolia` values; for any other chain ID it uses the v0.9.4 ABI set and testnet token symbols | `start.go:595-596` sets the chain ID to -1, so the node takes it from the endpoint, and `config.GetByChainID` (`chain.go:102-117`, called at `node.go:795, 915`) returns the full Mainnet or Testnet configuration for 100 and 11155111. Only another chain ID gets the fallback at `chain.go:108-116`. `custom` adds one warning line naming the ABI set in use for that fallback (section 8.2) |
+| any other | `custom`: chain ID from the endpoint. When that chain ID is 100 or 11155111, `custom` takes the values `config.GetByChainID` returns for it, which are the `gnosis` or `sepolia` contracts, ABIs, token symbols and chequebook hash, and nothing else from those presets: `block-time.fallback` stays the flag default of 5 s (`start.go:580-583, 595-596`), and every other key keeps today's compiled-in value. For any other chain ID it uses the v0.9.4 ABI set and testnet token symbols | `start.go:595-596` sets the chain ID to -1, so the node takes it from the endpoint, and `config.GetByChainID` (`chain.go:102-117`, called at `node.go:795, 915`) returns the full Mainnet or Testnet configuration for 100 and 11155111. Only another chain ID gets the fallback at `chain.go:108-116`. `custom` adds one warning line naming the ABI set in use for that fallback (section 8.2) |
 
 Boot nodes stay keyed by network ID, as today (`start.go:586, 592`). They belong to the Swarm network, not to the chain.
 
-**File profiles.** A file may name `base: <preset>`. Every key it omits takes the base's value. Without `base`, omitted node-chosen keys take the `gnosis` values, and the chain-bound keys `chain-id` and `contracts` are required. An unknown key refuses the start, so a misspelt key cannot silently keep a default.
+**File profiles.** A file may name `base: <preset>`. Every key it omits takes the base's value. Without `base`, omitted node-chosen keys take the `gnosis` values. The chain-bound keys are each either required or take the default in the table below. A missing required key, or an unknown key, refuses the start (deferred until after `startRevealer`, section 12), so a misspelt key cannot silently keep a default.
+
+**Table: chain-bound keys in a file profile without `base`**
+
+| Key | Without `base` | Why |
+|---|---|---|
+| `chain-id` | required | check 1 compares it with the endpoint |
+| `contracts.postage-stamp`, `contracts.redistribution`, `contracts.staking` | required | no other chain has today's addresses |
+| `contracts.abi` | `v0.9.4` | the only built-in set; check 2 refuses code that does not match |
+| `contracts.swap-factory`, `contracts.swap-price-oracle` | unset, as for an unknown chain today; a node with swap enabled then needs them, as today | no default is right on another chain |
+| `contracts.chequebook-bytecode-hashes` | empty, as for an unknown chain today (`chain.go:108-116`), so no peer chequebook is accepted until it is set | accepting a wrong chequebook costs more than accepting none |
+| `block-time.fallback` | required | Gnosis's 5 s is wrong on most other chains, and the fallback sets the stamp TTL and the phase timing until the first measurement |
+| `randomness` | required | assuming `beacon` would let a node play on a chain whose round seed is predictable |
+| `block-number` | `own-chain` | check 6 detects a parent-chain number independently |
+| `block-production` | `regular` | a wrong value costs RPC calls or early phase changes, which the checks and the measurement show |
+| `l1-data-fee` | `none` | on an OP Stack chain this underestimates the funds check; the operator states `op-stack` |
+| `tokens.native.symbol`, `tokens.swarm.symbol`, `tokens.swarm.decimals` | the testnet values (`ETH`, `sBZZ`, 16), as for an unknown chain today | they change only log text |
+| `tokens.native.funding-hint` | empty | the funding service does not fund an unknown chain |
+| `tokens.swarm.address` | required | check 3 compares it with the contracts' `bzzToken()` |
+| `postage.snapshot` | `off` | the snapshot holds chain-100 events only (check 11) |
+| `fees.model` | `eip1559` | the only value; check 9 refuses a chain without a base fee |
+| `fees.base-fee-max-change` | 12.5%, Ethereum's rule | the value most EVM chains keep; #908 measures it before a preset is accepted |
 
 **Precedence**, lowest first: preset, then file profile, then individual flags. Only settings that already exist as flags today, plus the four new flags named in this spec, can be set individually. Everything else is set through a file profile. This keeps the number of new flags small.
 
@@ -213,7 +239,7 @@ Durations accept Go duration text (`250ms`, `2s`). Percentages accept `12.5%`. N
 
 ### 4. Block time
 
-**Parsing.** `block-time` becomes a text flag that accepts a duration or a plain number. A plain number means seconds, so `block-time: 5`, `--block-time 5` and `BEE_BLOCK_TIME=5` keep working. `0` keeps its meaning of today: not set, so the network's default applies (`start.go:256` applies the flag only when it is not 0). Any other value below 100 ms or above 60 s refuses the start, since no EVM chain in scope is outside that range. Today a whole number of seconds above 60 is accepted, so this refusal is a behaviour change (section 16, change 12). `start.go:248-257` converts it, and nothing else changes in how the value is used: an explicit value wins (`pkg/node/blocktime.go:35-40`); otherwise the measured value is used once there is one.
+**Parsing.** `block-time` becomes a text flag that accepts a duration or a plain number. A plain number means seconds, so `block-time: 5`, `--block-time 5` and `BEE_BLOCK_TIME=5` keep working. `0` keeps its meaning of today: not set, so the network's default applies (`start.go:256` applies the flag only when it is not 0). Any other value below 100 ms or above 30 s refuses the start, since no EVM chain in scope is outside that range. The upper bound is `maxAverageBlockTime` (30 s, `wrapped.go:22`), above which the wrapped backend treats a measured average as a stall and does not use it (`wrapped.go:169-173`); a configured block time above it could never be confirmed by a measurement. `maxAverageBlockTime` is kept fixed in code for the same reason: it separates a stall from a block time, which does not depend on the chain within the accepted range. Today a whole number of seconds above 30 is accepted, so this refusal is a behaviour change (section 16, change 12). `start.go:248-257` converts it, and nothing else changes in how the value is used: an explicit value wins (`pkg/node/blocktime.go:35-40`); otherwise the measured value is used once there is one.
 
 **Check 12 at start.** When `block-time` is set explicitly and `block-time.refuse-factor` is not 0, the node reads two real headers at start: the head and the block 100 below it. Their timestamps give the mean block time over 100 blocks. If the explicit value is more than `refuse-factor` times larger or smaller than that mean, the node refuses to start, and the error names both values and says to remove `block-time` or correct it. If either header cannot be read, or the chain has fewer than 100 blocks, the check is skipped with a debug log, as a failed read keeps today's behaviour (section 12).
 
@@ -306,7 +332,18 @@ A pin typically costs one header and 9 `eth_call` reads per round: one at `h` (s
 
 **`auto`** (preset `ethereum`, and any file profile that sets it). The node does not play until two pins agree on one length. That takes up to two rounds after start.
 
-Why the presets state 152 instead of `auto`: a node that restarts in the reveal phase must reveal its commit (`docs/experiments/reveal-owed/spec.md`), and the reveal phase of round `r` starts 38 blocks after the boundary, which may be outside the read window. With `auto` that node could not reveal until it pins a boundary, and a missed reveal freezes its stake. With a stated length it reveals as today, and the check follows.
+Why the presets state 152 instead of `auto`: a node that restarts in the reveal phase must reveal its commit (`docs/experiments/reveal-owed/spec.md`), and the reveal phase of round `r` starts 38 blocks after the boundary, which may be outside the read window. A stated length lets that node reveal as today, and the check follows. With `auto`, the persisted length below covers the same case.
+
+**Persisted length.** The node stores the round length it plays with, and the block of the read that last confirmed it, in the state store next to the highest-head record (section 7). It writes them with a synced write before its first commit with that length, and again whenever a check confirms the length at a later block. This applies to a learned length and to a stated one.
+
+**The early reveal after a restart** (`startRevealer`, `node.go:815-816`) uses the persisted length, not the configured one, because that is the length the commit was made with. A configured length that differs, or `auto`, does not change the early reveal; the checks of section 5.3 then apply to the new setting as the node runs. When a commit key is stored and no persisted length exists, the commit was made by a build before this spec, which always used the compiled-in 152 (`agent.go:39`), so the early reveal uses 152. This build writes the length before its first commit, so no other case can occur. This rule was chosen over refusing an `auto` start, which would leave the owed reveal without a length, and over making the `ethereum` preset state a length, which no deployment yet fixes. It is behaviour change 17 in section 16.
+
+**Round source.** The node reports where its round length comes from with one of three values, used in `GET /chain` (section 13) and the metric label:
+- `unconfirmed`: no check has confirmed the length in use since start. This covers a stated length before its first confirming read, a persisted length loaded at start, and `auto` before two pins agree (the length is then `null`).
+- `stated`: the length comes from a preset or a setting, and at least one check has confirmed it since start.
+- `learned`: the setting is `auto`, and two pins have agreed on the length since start.
+
+`confirmedAtBlock` is the block of the last read that agreed with the length; `null` while the source is `unconfirmed`.
 
 #### 5.4 Outcomes
 
@@ -424,12 +461,17 @@ This is what the defaults reproduce. Each constant named here becomes a paramete
    - When the estimate fails without a revert (or in that one exception), the gas limit is `MinEstimatedGasLimit` when one is set and `FallbackOnEstimateError` is not set, which is the case for all three lottery transactions (800,000). Otherwise a contract call gets `max(gas-limit-fallback, MinEstimatedGasLimit)` and a plain transfer 21,000 (`transaction.go:632-641`).
    - When the request carries a gas limit, the estimate is skipped and the gas limit is `min(max(limit, 21,000), 10,000,000)` (`transaction.go:663`); the 800,000 minimum does not apply. A lottery transaction carries one when `transaction-debug-mode` is set: its limit is `max(Gas-Limit header, the debug gas limit)` (`redistribution.go:151`, `node.go:778-783`). Section 10.1 states the range the debug gas limit is validated against.
 2. Tip: the endpoint's suggested tip plus 50% (`BoostTipPercent`, `redistribution.go:23`), at least `minimum-gas-tip-cap` (default 0; the floor applies to the boosted tip, `fee.go:65-67`).
-3. History tip: raised to the median, over the last 20 blocks (`historyTipBlocks`), of each block's 10th-percentile included tip (`historyTipPercentile`), plus 10% (`historyTipMarginPercent`), rounded up, at most 100 gwei (`maxHistoryTip`) (`historytip.go:24-44`). For an even count the median is the mean of the two middle values. It never lowers the tip. Read at most once per block with a 5 s timeout (`historyTipTimeout`); without an answer the suggested tip stays.
+3. History tip: raised to the median, over the last 20 blocks (`historyTipBlocks`), of each block's 10th-percentile included tip (`historyTipPercentile`), plus 10% (`historyTipMarginPercent`), rounded up, at most 100 gwei (`maxHistoryTip`) (`historytip.go:24-44`). For an even count the median is the mean of the two middle values, rounded down (`median`, `historytip.go:217-225`). It never lowers the tip. Read at most once per block with a 5 s timeout (`historyTipTimeout`); without an answer the suggested tip stays.
 4. Fee cap: 2 × the latest base fee plus the tip (`baseFeeMultiplier`, `pkg/transaction/wrapped/fee.go:16`, applied at `fee.go:79`), raised by the history tip's increase, then to at least 4 × the base fee plus the tip (`RevealBaseFeeMultiple`, `redistribution.go:30`; `raiseFeeCap`, `transaction.go:720-728`). When `raiseFeeCap` cannot read the latest header, the 2 × fee cap stays (`transaction.go:722-725`).
 
 **Within the phase** (`pkg/storageincentives/phasetx.go`, `revealer.go`):
 5. A pending lottery transaction is replaced when it is 6 blocks old (`revealReplaceAfterBlocks`, `revealer.go:32`), or sooner when its fee cap is below the base fee that 3 full blocks could reach at 9/8 per block (`revealFeeHeadroomBlocks`, `revealer.go:43`; `baseFeeAfterFullBlocks`, `revealer.go:820-828`).
-6. A replacement (`ReplaceTransaction`, `transaction.go:836-880`) takes the highest of: the new suggestion; the stored tip and fee cap raised by 12% (`ReplacementBumpPercent`, `transaction.go:55`); the history tip and the recent tip over the last 3 blocks (`recentTipBlocks`, `historytip.go:31`); and 4 × the base fee plus the tip, kept from the first send (`transaction.go:860-864`, #854).
+6. A replacement (`ReplaceTransaction`, `transaction.go:836-880`), in this order:
+   - the suggestion is taken with the boost stored with the transaction (`stored.GasTipBoost`, `transaction.go:846`), so `lottery.tip-boost` (50%) applies to a lottery replacement as to its first send;
+   - for a lottery transaction, the tip is raised to the history tip and the recent tip over the last 3 blocks (`recentTipBlocks`, `historytip.go:31`), starting from the larger of the suggested tip and the stored tip plus 12%; the fee cap is raised by the amount this tip exceeds the suggested tip (`addToFeeCap`, `transaction.go:854-856`; `historytip.go:241-247`);
+   - the fee cap and the tip are each at least the stored value plus 12% (`ReplacementBumpPercent`, `transaction.go:55`; `transaction.go:858-859`);
+   - the fee cap is raised to at least 4 × the base fee plus the tip, kept from the first send (`transaction.go:860-864`, #854);
+   - the fee cap is at least the tip (`transaction.go:865`).
 7. Cancellations. Both kinds are a zero-value transfer to the node's own address at the nonce being cancelled, with a gas limit of 21,000 (`MinGasLimit`; `cancelAtNonce`, `pkg/transaction/cancelreveal.go:134-175`). Both are priced by `CancellationFees` (`cancelreveal.go:59-63`): the fee cap and the tip are each the larger of the endpoint's suggestion, taken with no tip boost (`cancelreveal.go:146`), and the cancelled transaction's value plus 12% (`ReplacementBumpPercent`); the fee cap is never below the tip. The suggestion's fee cap is 2 × the base fee plus the tip (`fee.go:16`), so every cancellation's fee cap is at least that.
    - `CancelForReveal` (`cancelreveal.go:75`) cancels a non-lottery transaction that blocks the nonce in front of an owed reveal (`revealguard.go:125`). It adds no floor of its own (it passes 0 to `cancelAtNonce`), so its fee cap is the larger of 2 × the base fee plus the tip and the bumped value.
    - `CancelLateLottery` (`cancelreveal.go:115`) cancels a lottery transaction that was not mined in its phase; on `origin/main` only a late commit is cancelled this way (`revealer.go:643`, #845). It also raises the fee cap to at least 4 times the latest base fee plus the tip (`lateCancelBaseFeeMultiple`, `cancelreveal.go:106`). It is not a lottery transaction, so the watchdog (step 10) also watches it and can raise its fee (`cancelreveal.go:108-114`).
@@ -437,13 +479,16 @@ This is what the defaults reproduce. Each constant named here becomes a paramete
 
 **Other sends** (stamps, staking, swap):
 9. Fee cap 2 × the base fee plus the tip (`fee.go:16`), tip boost 25% (`DefaultTipBoostPercent`, `transaction.go:118`).
-10. The watchdog checks pending transactions every 6 blocks (`checkBlocks`) and sends one that is more than 12 blocks old (`overdueBlocks`) again to every endpoint (`watchdog.go:22-31`). It replaces a transaction only when an endpoint answers that the fee is too low, or when the transaction's fee cap is below the latest base fee (`watchdog.go:276-288`). A replacement (`replaceWithin`, `watchdog.go:333-350`) takes the larger of the new suggestion and the stored value plus 12% (`ReplacementBumpPercent`), and never has a fee cap above 4 times the original's (`maxFeeRaise`); past that, the transaction is marked blocked. Lottery transactions (`SelfReplacing`) are sent again but never replaced by the watchdog (`watchdog.go:278-282`); the lottery replaces them itself (steps 5 and 6).
+10. The watchdog checks pending transactions every 6 blocks (`checkBlocks`) and sends one that is more than 12 blocks old (`overdueBlocks`) again to every endpoint (`watchdog.go:22-31`). It replaces a transaction only when an endpoint answers that the fee is too low, or when the transaction's fee cap is below the latest base fee (`watchdog.go:276-288`). A replacement (`replaceWithin`, `watchdog.go:333-350`) takes the larger of the new suggestion, taken with the boost stored with the transaction (`stored.GasTipBoost`, `watchdog.go:340`, so `other-sends.tip-boost` of 25% applies again), and the stored value plus 12% (`ReplacementBumpPercent`), and never has a fee cap above 4 times the original's (`maxFeeRaise`); past that, the transaction is marked blocked. Lottery transactions (`SelfReplacing`) are sent again but never replaced by the watchdog (`watchdog.go:278-282`); the lottery replaces them itself (steps 5 and 6).
 
 **Funds check before a round** (`HasEnoughFundsToPlay`, `pkg/storageincentives/agent.go:1009-1031`):
 11. The balance must exceed 15 transactions (`minTxCountToCover`, `agent.go:43`) × 250,000 gas (`avgTxGas`, `agent.go:46`) × a price. The price is the suggestion of `SuggestedFeeAndTip` with the lottery's 50% tip boost (`agent.go:1015`): 2 × the base fee (`fee.go:16`) plus the boosted tip, which `minimum-gas-tip-cap` floors; then raised by the history tip's increase over that tip, the history tip being capped at 100 gwei (`agent.go:1023-1025`, step 3). In short: 2 × base fee + max(max(1.5 × suggested tip, minimum tip), history tip).
 
 **A request that carries a gas price** (the `Gas-Price` header of an API request, read with `sctx.GetGasPrice`):
 12. The suggestion is the given price: the fee cap is the gas price and the tip is the gas price less the latest base fee (`SuggestedFeeAndTip`, `fee.go:28-47`). `prepareTransaction` then skips the history tip and the base-fee floor (`transaction.go:683-693`), and `ReplaceTransaction` skips them as well (`transaction.go:845-864`); the 12% bump over the stored values still applies to a replacement. The lottery requests read the gas price from their context (`redistribution.go:150, 174, 198`), but lottery sends never carry one: their context comes from the agent's phase events, not from an API request, and only the API sets it (`pkg/api/api.go:650`, `pkg/api/transaction.go:274`). No fee key changes this branch.
+
+**A cancellation through the API** (`CancelTransaction`, `transaction.go:960-990`, the transaction cancel endpoint):
+13. The suggestion is taken with no boost, or the API gas price when one is given. The tip is the larger of the suggested and the stored tip, times 110/100 with integer division. The fee cap is the larger of the suggested and the stored fee cap, plus that tip. The gas limit is the literal 21,000. The 10% (the literal `10` in `110/100`) is kept fixed in code (section 9.2).
 
 #### 9.2 Parameters
 
@@ -462,7 +507,7 @@ fees:                             # gnosis preset; every value is today's
     max: 10000000                 # step 1
   lottery:
     base-fee-multiple: 4          # steps 4 and 6
-    tip-boost: 50%                # steps 2 and 11
+    tip-boost: 50%                # steps 2, 6 and 11 (table below)
     min-gas-limit: 800000         # step 1
     history:                      # steps 3, 6 and 11
       blocks: 20                  # also the included tip in logOutcome
@@ -478,7 +523,7 @@ fees:                             # gnosis preset; every value is today's
     tip-boost: 0%                 # cancelAtNonce and the reveal guard's fundsCover
     late-lottery-base-fee-multiple: 4   # CancelLateLottery (lateCancelBaseFeeMultiple)
   other-sends:
-    tip-boost: 25%                # step 9
+    tip-boost: 25%                # steps 9 and 10 (table below)
   watchdog:
     overdue-blocks: 12            # step 10
     check-blocks: 6
@@ -489,7 +534,7 @@ fees:                             # gnosis preset; every value is today's
     gas-from-receipts: false      # #910, section 10.2
 ```
 
-Besides `replacement-bump` (steps 6, 7 and 10), four keys are read in more than one place. Each place must read the key, so that a changed value acts everywhere the constant acts today.
+Besides `replacement-bump` (steps 6, 7 and 10), six keys are read in more than one place. Each place must read the key, so that a changed value acts everywhere the constant acts today.
 
 **Table: where each key with several uses is read**
 
@@ -497,6 +542,8 @@ Besides `replacement-bump` (steps 6, 7 and 10), four keys are read in more than 
 |---|---|---|
 | `minimum-tip` | `minimumGasTipCap` (flag `minimum-gas-tip-cap`) | every `SuggestedFeeAndTip` call without a gas price, which floors the tip (`fee.go:65-67`); so every place in the next row |
 | `suggested-fee-cap-multiple` | `baseFeeMultiplier` (`fee.go:16`, applied at `fee.go:79`) | every `SuggestedFeeAndTip` call without a gas price: the lottery's first send (`historytip.go:170`) and its fee cap when the header cannot be read (step 4); other sends (`transaction.go:686`, step 9); lottery replacements (`transaction.go:846`, step 6); watchdog replacements (`watchdog.go:340`, step 10); both cancellations (`cancelreveal.go:146`, step 7); the reveal guard's balance check for a cancellation (`fundsCover`, `revealguard.go:154, 166`); the funds check (`agent.go:1015`, step 11); and, without an API gas price, `CancelTransaction` (`transaction.go:966`) and the chequebook deployment (`pkg/settlement/swap/chequebook/init.go:63`) |
+| `lottery.tip-boost` | `BoostTipPercent` (`redistribution.go:23`) | the lottery's first send (step 2), the funds check (step 11), and lottery replacements, through the boost stored with each transaction (`transaction.go:846`, step 6) |
+| `other-sends.tip-boost` | `DefaultTipBoostPercent` (`transaction.go:118`) | other first sends (step 9), and their replacements by the watchdog and by `ReplaceTransaction`, through the stored boost (`watchdog.go:340`, `transaction.go:846`) |
 | `cancellation.tip-boost` | the literal 0 | `cancelAtNonce` (`cancelreveal.go:146`) and `fundsCover` (`revealguard.go:154`), so the balance check prices the cancellation as it is sent |
 | `lottery.history.blocks` | `historyTipBlocks` (`historytip.go:24`) | the history tip (steps 3, 6 and 11, `historytip.go:111`) and the included tip that `logOutcome` logs (`IncludedTip`, `phasetx.go:579`) |
 
@@ -507,9 +554,11 @@ Three keys of the issue text become one key each with another, because they are 
 **Kept fixed in code, not exposed:**
 - The per-type ambiguous-send handling (step 8). It is a correctness decision (#772), not a tuning value.
 - `NoSendOnEstimateRevert` for commit, reveal and claim, with its one exception, the last-chance reveal (step 1). Same reason.
-- The 21,000 gas limit of a cancellation (step 7). It is the cost of a plain transfer, not a tuning value.
+- The 21,000 gas limit of a cancellation (steps 7 and 13). It is the cost of a plain transfer, not a tuning value.
+- The 10% tip raise of an API cancellation (step 13). It is an operator action through the API, never sent by the node on its own, and the operator can set the price with the `Gas-Price` header. The risk: on a chain whose nodes require a larger raise, or for a tip small enough that the integer division rounds the raise below 10%, the cancellation is refused as underpriced, and the operator must retry with a higher `Gas-Price`.
 - `CancelForReveal`'s own base-fee floor of 0 (step 7). It is a literal in the call, not a constant; its fee cap follows `suggested-fee-cap-multiple` and `replacement-bump`.
-- The mean-of-two-middle-values median. It is part of the method, not a tuning value.
+- The mean-of-two-middle-values median, rounded down. It is part of the method, not a tuning value.
+- `lotteryAttemptTimeout`, 10 s (`agent.go:164`), the time one attempt of a lottery call gets on one endpoint before the next is asked. It matches the failover backend's floor for a shared deadline (`agent.go:160-163`), which is wall-clock time, not blocks. At 0.25 s blocks it is 40 blocks, still well inside a phase of 152-block rounds.
 
 **Open fee issues.** #850, #852, #734 and #770 change the same code. #905 is merged after any of them that changes a default, so the defaults it records are the final ones. Whichever is merged first, the other rebases; neither duplicates the other.
 
@@ -563,7 +612,7 @@ per round   = gas(commit) + gas(reveal) + gas(claim)
 required    = max(transactions × gas-each, (transactions / 3) × per round) × price
 ```
 
-With 15 transactions, `transactions / 3` is 5 rounds, which is today's 15. The price side is today's (step 11 of section 9.1: `suggested-fee-cap-multiple` × base fee plus the larger of the boosted, floored suggested tip and the history tip), and #850 may change it.
+`transactions / 3` uses integer division, rounded down, so a value that is not a multiple of 3 counts only the whole rounds it covers. With 15 transactions, `transactions / 3` is 5 rounds, which is today's 15. The price side is today's (step 11 of section 9.1: `suggested-fee-cap-multiple` × base fee plus the larger of the boosted, floored suggested tip and the history tip), and #850 may change it.
 
 **Default `false`, which is today's formula.** A claim on Gnosis probably uses more than 250,000 gas: the median of on-chain claims over two rounds was 450,000 (the lottery fee-pricing replay, `docs/experiments/lottery-fee-pricing/replay/main.go:111-113`), too few rounds to set a default on, and a claim's calldata alone is 4,036 to 4,324 bytes; #910 measures the gas used over more rounds on `mainnet-canary`. If it holds, turning the change on by default would raise the required balance on Gnosis after a node's first win, which is a change of today's behaviour. A preset for a chain whose gas schedule differs (Glamsterdam's state gas) can turn it on.
 
@@ -609,7 +658,7 @@ All checks report the same way: one log line per occurrence (error for a refusal
 | 9 | Fee model | latest header | start | carries a base fee when `fees.model: eip1559` | refuse to start (today this fails at the first send, `fee.go:19`) | #907 |
 | 10 | Randomness | the profile | start | `beacon` | `constant`: does not play; `l1-origin`, `sequencer`: warning | #906 |
 | 11 | Snapshot | chain ID | start | 100 when `postage.snapshot: embedded` | snapshot not used, the listener syncs from the chain; info line | #904 |
-| 12 | Block time | two real headers 100 blocks apart | start, when `block-time` is explicit | within `block-time.refuse-factor` of their mean | refuse to start | #902 |
+| 12 | Block time | two real headers 100 blocks apart | start, when `block-time` is explicit | within `block-time.refuse-factor` of their mean | refuse to start | #907 |
 
 **When a read fails** (checks 2 to 8: no answer, timeout, revert without data, block outside history), today's behaviour is kept. At start, the read is tried on each failover endpoint; if none answers, the node starts with an error logged, as a node starts today without these checks. While running, a failed read does not stop play (`agent.go:352`). Only a read that answers and disagrees refuses a start or stops play. Changing what a failed read does is a behaviour change and is not part of this spec.
 
@@ -617,7 +666,11 @@ Check 2's selector test: a 4-byte function selector appears in the dispatch code
 
 Check 2 scans these addresses: `contracts.postage-stamp`, `contracts.redistribution`, `contracts.staking`, the storage-incentive `PriceOracle` (from `contracts.storage-price-oracle` or `Redistribution.OracleContract()`) and `tokens.swarm.address`, each against the ABI functions the node calls on it. The swap factory and the swap price oracle are not scanned; this spec does not change how the node uses them. Today's Gnosis and Sepolia deployments must pass the scan; the Measurement section checks this on both chains before any check 2 refusal is merged.
 
-**Where the start checks run.** Every new start refusal in this spec runs in `NewBee` after `startRevealer` (`node.go:815-816`; `startRevealer`, `node.go:2009-2013`): checks 2, 3, 4, 6, 7, 9 and 12, the block-time range of section 4 and the block-count validation of section 5.1. A refusal there returns a build error, which goes through `shutdownAfterBuildError` (`node.go:2015-2030`); that waits for a pending reveal, bounded by its reveal phase, before the node exits. So a node that owes a reveal at a refused restart still sends it, as after any build error today. `block-time` is parsed in `cmd/bee/cmd/start.go`, but its range is checked in `NewBee` for this reason. The early reveal uses the stated round length, so a refusal because that length is wrong (checks 4 and 6) still carries a stake risk (section 16, change 2). Check 1 exists and runs earlier, in `InitChain` (`node.go:746`), unchanged.
+**Where the start checks run.** Every new start refusal in this spec runs in `NewBee` after `startRevealer` (`node.go:815-816`; `startRevealer`, `node.go:2009-2013`): checks 2, 3, 4, 6, 7, 9 and 12, the block-time range of section 4 and the block-count validation of section 5.1. A refusal there returns a build error, which goes through `shutdownAfterBuildError` (`node.go:2015-2030`); that waits for a pending reveal, bounded by its reveal phase, before the node exits. So a node that owes a reveal at a refused restart still sends it, as after any build error today. `block-time` is parsed in `cmd/bee/cmd/start.go`, but its range is checked in `NewBee` for this reason.
+
+**Refusals found while loading the profile** are deferred to the same point. `pkg/chainprofile` and `cmd/bee/cmd/start.go` find these before `NewBee`: a file that cannot be read or parsed, an unknown key, a `network-id` key, `contracts.chequebook-bytecode-hashes` set on chain ID 100 or 11155111, and a file without `base` that lacks a required key (section 2). The loader does not return them as errors. It passes them into `NewBee` as a pending refusal, and builds the node meanwhile from the preset its network ID selects, with the flags applied, which is today's configuration. The early reveal therefore runs with today's inputs and the persisted round length (section 5.3), and `NewBee` raises the pending refusal right after `startRevealer`. So the sentence above holds for every new start refusal in this spec.
+
+**The reveal wait after a refusal.** `shutdownAfterBuildError` waits up to `WaitBudget`, which is the blocks left until the claim phase times the configured block time (`revealer.go:285-292`; `node.go:2019-2023`). A refused block time that is too short would end the wait early. For a refused start, the wait therefore uses the largest of the configured block time, the block time check 12 measured (when it ran), and the network's default block time (5 s on network ID 1, 12 s on network ID 10, `start.go:586-593`; the flag default, 5 s, on any other network ID). The wait still ends as soon as the reveal is mined or the claim phase starts, so a longer budget never holds the node longer than the reveal needs. The early reveal uses the stated round length, so a refusal because that length is wrong (checks 4 and 6) still carries a stake risk (section 16, change 2). Check 1 exists and runs earlier, in `InitChain` (`node.go:746`), unchanged.
 
 **Which checks run in each node mode.** A light node, and a full node with storage incentives disabled, never play, so a check that only protects the game does not run on them and cannot refuse them. The storage incentives run only on a full node that is not a boot node and has them enabled (`node.go:794`). An ultra-light node has no chain endpoint and runs none of the checks.
 
@@ -671,9 +724,9 @@ A new endpoint `GET /chain` (the existing `/chainstate` describes the postage ch
 }
 ```
 
-`blockTime.source` is `explicit`, `measured` or `fallback`; `round.source` is `stated` (confirmed or not yet), `learned` or `unconfirmed`. `samplingWindowSeconds` and its metric are the sampling budget of section 12 (112 blocks at 152). The example values are illustrative.
+`blockTime.source` is `explicit`, `measured` or `fallback`; `round.source` is `unconfirmed`, `stated` or `learned`, as section 5.3 defines them. `samplingWindowSeconds` and its metric are the sampling budget of section 12 (112 blocks at 152). The example values are illustrative.
 
-Metrics: `bee_chain_block_time_in_use_seconds`; `bee_chain_block_time_source{source}` (1 for the active one); `bee_storageincentives_blocks_per_round`; `bee_storageincentives_sampling_window_seconds`; and the counters named in sections 5, 7 and 12. No existing field or metric changes name or meaning. `openapi/Swarm.yaml` gets the endpoint.
+Metrics: `bee_chain_block_time_in_use_seconds`; `bee_chain_block_time_source{source}` (1 for the active one); `bee_storageincentives_blocks_per_round{source}`, with the round source as a label; `bee_storageincentives_sampling_window_seconds`; and the counters named in sections 5, 7 and 12. No existing field or metric changes name or meaning. `openapi/Swarm.yaml` gets the endpoint.
 
 ### 14. Local test chain (#913)
 
@@ -724,11 +777,12 @@ A node with no profile on Gnosis, configured correctly, sees no change in what i
 | 9 | Phase check every block in `gnosis-eez` and `ethereum` | nodes that choose those presets | `gnosis` stays 5 | 10 s and 60 s of delay otherwise |
 | 10 | `transactions.monitor-poll: measured` in `gnosis-eez` and `ethereum` | nodes that choose those presets | `gnosis` stays `configured` | receipts noticed at the chain's speed |
 | 11 | New log lines (fallback block time, clock difference, ABI set on an unknown chain, flag overrides, checks passed), the native token named from the profile in the start-up RPC message (section 8.7) and new metrics and API fields | all nodes | n/a | information only |
-| 12 | Refuse to start on a `block-time` below 100 ms or above 60 s; `0` still means not set (section 4) | a node configured with more than 60 s, which today is accepted | none needed: the defaults are 5 s and 12 s | no EVM chain in scope is outside that range, so such a value is a mistake. The range is checked in `NewBee`, not while parsing the flag. **Stake risk: none**: the refusal runs after `startRevealer`, so a reveal owed at the restart is waited for before the node exits (section 12, "Where the start checks run"). |
+| 12 | Refuse to start on a `block-time` below 100 ms or above 30 s; `0` still means not set (section 4) | a node configured with more than 30 s, which today is accepted | none needed: the defaults are 5 s and 12 s | no EVM chain in scope is outside that range, so such a value is a mistake. The range is checked in `NewBee`, not while parsing the flag. **Stake risk: none**: the refusal runs after `startRevealer`, so a reveal owed at the restart is waited for before the node exits (section 12, "Where the start checks run"). |
 | 13 | `--resync` also clears the record of the highest head seen (section 7) | a node restarted with `--resync` | none needed: the record is new | the record is read only by the step-back check, and without clearing it a renumbered chain would stop play for good. **Stake risk: none**, because `--resync` does not touch the stored round data, so a reveal owed across the restart keeps its commit key |
 | 14 | Refuse to start, or do not play, when a block count inside a phase does not fit `L / 4` (section 5.1) | a deployment with short rounds, such as 76 blocks with the default `cancel-at-remaining-blocks` of 20 | none needed: 152 fits every default | a count longer than its phase makes the reveal guard or the reveal loop act on blocks that are not in the phase. **Stake risk while running: none**, because not playing still attempts an owed reveal (section 1). **Stake risk at start: none**: the refusal runs after `startRevealer`, so an owed reveal is waited for, and the round length itself is not in question, so the early reveal's timing is right (section 12, "Where the start checks run") |
 | 15 | More RPC calls from the round tracker and the checks | every node, including a node with no profile on Gnosis | none needed: the reads change nothing the node sends | per round, typically: 3 real-head fetches (one for the pin, one before reveal, one before claim) and 13 `eth_call` reads (9 for the pin, section 5.2, and 4 phase-split reads); a repeated step or a read retried on another endpoint adds to these, so they are not strict bounds. At Gnosis's 5.09 s blocks that is about 112 rounds a day, so typically about 340 header fetches and 1,460 `eth_call` reads a day per node (calculated). At start: one `eth_getCode` per contract address (check 2), 6 `eth_call` reads (check 3), one header and one `eth_call` (checks 4 and 6), one `eth_call` (check 7) and one header (check 9); check 12 adds 2 headers only when its factor is not 0. Each node pays these on its own RPC provider; no other node is affected |
 | 16 | Block-time measurement over a longer span when two header timestamps differ by less than 2 s (section 4) | nodes on chains with blocks shorter than 2 s | none needed: it cannot occur on Gnosis, where every measurement spans `block-sync-interval` 10 × 5 s | today such a measurement reports a 0 or 1 s difference and a wrong block time |
+| 17 | The node persists the round length it plays with and the block that confirmed it, and the early reveal after a restart uses that length (section 5.3) | every node that runs the storage incentives | none needed: on Gnosis the persisted length is 152, the length the early reveal uses today | without it, a node on `auto` that restarts while a reveal is owed has no length to reveal with. **Stake risk: lower than without it**, because the early reveal always has the length the commit was made with, or 152 for a commit made by an older build |
 
 ## Implementation order
 
@@ -754,8 +808,8 @@ Written before the change where a test can fail on `main`; each states what a mu
 **Profile (#902):**
 - Each preset loads; `gnosis` and `sepolia` equal, field by field, the values `origin/main` derives from `chaincfg.Mainnet` and `chaincfg.Testnet` and today's constants. Mutation: change one preset value; the test fails.
 - Precedence: preset, file, flag, with the info line on override. A file with an unknown key refuses. A file with `base`.
-- `block-time` parsing: `5`, `"5"`, `5s`, `250ms` accepted; `0` accepted and treated as not set, as today; `50ms` and `2m` refused.
-- An unchanged-behaviour test: with no profile, network IDs 1, 10, 5 and 4242 produce the same resolved chain configuration as `origin/main`.
+- `block-time` parsing: `5`, `"5"`, `5s`, `250ms` accepted; `0` accepted and treated as not set, as today; `30s` accepted; `50ms`, `31s` and `2m` refused.
+- An unchanged-behaviour test: with no profile, network IDs 1, 10 and 5, and network ID 4242 against an endpoint with chain ID 11155111 and against one with an unknown chain ID, produce the same resolved chain configuration as `origin/main`, including a 5 s fallback block time for network ID 4242.
 
 **Round timing (#903):** a fake backend that answers `currentRound()` and the phase functions per block for a given length and origin.
 - Pinning finds `B` within the window with at most 6 reads; fails cleanly when `B` is outside the window.
@@ -763,6 +817,8 @@ Written before the change where a test can fail on `main`; each states what a mu
 - Start-up refusal against running no-play, per section 5.4.
 - A failed read keeps play on the stated length. Mutation: make a failed read stop play; the test fails.
 - `auto` plays only after two agreeing pins.
+- Persisted length: on `auto`, the node learns a length, commits, and restarts in the reveal phase; the early reveal is sent with the persisted length before any new pin. With a commit key and no persisted length (state written by `origin/main`), the early reveal uses 152. Mutation: make the early reveal use the configured length; the `auto` test fails.
+- Deferred refusals: a file profile with an unknown key, started while a reveal is owed, sends the reveal before the node exits, and the exit reports the unknown key. The same for a `block-time` of 50 ms, where the wait uses the network's default block time, not 50 ms.
 - An owed reveal survives not playing, one test per path: the commit is mined, then (a) a phase-split read before the reveal disagrees, (b) a pin disagrees while running, (c) a real head steps back 65 blocks across a round boundary, so the owed round is above the stepped-back head's round; the revealer takes the round and its deadline from the stored highest head and the elapsed time, not from the stepped-back head. In each, the reveal is still sent, and no claim and no later commit is sent. Mutation: make not playing skip the reveal; each test fails.
 - Confirmation: one disagreement from one endpoint stops only that round; the same disagreement at the next check, or the same answer from a second endpoint, stops play for the run; a second endpoint that agrees with the stated length keeps play going.
 - Claim start at `L / 2` for `L = 150`, in the agent's phase check, in `revealer.claimStart` and in the reveal guard's cut-off. Fails on `main`. Mutation: make any one of the three compute `2 × (L / 4)`; the test fails.
@@ -813,7 +869,7 @@ Written before the change where a test can fail on `main`; each states what a mu
 
 **Rollout.** A node with no profile needs nothing. An operator who wants another preset sets `chain-profile: <name>`; for another chain, `chain-profile: /path/to/profile.yaml` with `base:` and the chain's values. Before the EEZ switch, the runbook (#915) says when to move to `gnosis-eez` and to remove an explicit `block-time`.
 
-**Rollback.** Remove `chain-profile`: the node returns to the preset its network ID selects, which is today's behaviour. To turn off the block-time refusal in `gnosis-eez` or `ethereum`, set `block-time.refuse-factor: 0` in a file profile with that `base`. Running a previous wasp release is always possible: nothing in this spec changes the on-disk format, except one new state-store key, the highest head seen, which an older release ignores, and one new field in the redistribution status, the recorded gas. An older release reads the status without that field and drops it on its next save; after a later upgrade the funds check uses `gas-each` until the gas is recorded again, which is the same as before the first recording.
+**Rollback.** Remove `chain-profile`: the node returns to the preset its network ID selects, which is today's behaviour. To turn off the block-time refusal in `gnosis-eez` or `ethereum`, set `block-time.refuse-factor: 0` in a file profile with that `base`. Running a previous wasp release is always possible: nothing in this spec changes the on-disk format, except two new state-store entries, the highest head seen and the persisted round length with its confirmation block, which an older release ignores (it uses the compiled-in 152), and one new field in the redistribution status, the recorded gas. An older release reads the status without that field and drops it on its next save; after a later upgrade the funds check uses `gas-each` until the gas is recorded again, which is the same as before the first recording.
 
 ## Upstream portability
 
