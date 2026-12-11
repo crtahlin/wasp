@@ -10,6 +10,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
+	"sort"
 	"strings"
 
 	"github.com/ethersphere/bee/v2/pkg/log"
@@ -73,6 +75,9 @@ type LocalstoreNuke struct {
 
 	kind   sharkyKind
 	target string // what is emptied (sharkyLink, sharkyMount) or named (sharkyDangling)
+	// targetInfo is the Lstat of target when the decision was made. Remove
+	// empties target only if it is still that same directory.
+	targetInfo fs.FileInfo
 }
 
 // NewLocalstoreNuke prepares the nuke of the localstore directory dir and
@@ -170,7 +175,7 @@ func (n *LocalstoreNuke) Check() error {
 // classify decides what Remove does with the sharky path and sets n.kind
 // and n.target.
 func (n *LocalstoreNuke) classify() error {
-	n.kind, n.target = sharkyNone, ""
+	n.kind, n.target, n.targetInfo = sharkyNone, "", nil
 
 	fi, err := n.lstat(n.sharkyDir)
 	switch {
@@ -206,8 +211,7 @@ func (n *LocalstoreNuke) classify() error {
 		if err := n.checkTarget(target); err != nil {
 			return err
 		}
-		n.kind, n.target = sharkyLink, target
-		return nil
+		return n.keepTarget(sharkyLink, target)
 	}
 
 	if fi.IsDir() {
@@ -218,8 +222,7 @@ func (n *LocalstoreNuke) classify() error {
 		if mount {
 			// The mount point is the sharky path itself, inside localstore:
 			// the one place under localstore that nuke empties.
-			n.kind, n.target = sharkyMount, n.sharkyDir
-			return nil
+			return n.keepTarget(sharkyMount, n.sharkyDir)
 		}
 	}
 	n.kind = sharkyPlain
@@ -244,62 +247,171 @@ func (n *LocalstoreNuke) linkTarget(junction bool) (string, error) {
 	return filepath.EvalSymlinks(p)
 }
 
+// keepTarget records a target that Remove keeps and empties, after the
+// content allowlist has passed, together with its identity for Remove.
+func (n *LocalstoreNuke) keepTarget(kind sharkyKind, target string) error {
+	if err := n.checkContents(target); err != nil {
+		return err
+	}
+	fi, err := os.Lstat(target)
+	if err != nil {
+		return fmt.Errorf("stat %s: %w", target, err)
+	}
+	n.kind, n.target, n.targetInfo = kind, target, fi
+	return nil
+}
+
 // checkTarget refuses a link target whose emptying would delete more than
-// the chunk store: the file system root, the data directory, anything
-// inside it or holding it, and localstore and indexstore. Paths are compared
-// cleaned and absolute, with links resolved on both sides.
+// the chunk store: the file system root, the data directory, localstore or
+// indexstore, anything inside one of them, and any directory that holds the
+// data directory. It compares file identity (os.SameFile), not path
+// strings, so a second spelling of the same directory (a different letter
+// case on a case-insensitive file system, a firmlink, a bind mount, a
+// junction) is caught. The content allowlist in checkContents is the
+// primary guard; this is a second one.
 func (n *LocalstoreNuke) checkTarget(target string) error {
 	target = filepath.Clean(target)
+	targetInfo, err := os.Stat(target)
+	if err != nil {
+		return fmt.Errorf("stat %s: %w", target, err)
+	}
 	if filepath.Dir(target) == target {
 		return n.targetRefusal(target, "is the root of the file system")
 	}
-	resolve := func(p string) string {
-		if r, err := filepath.EvalSymlinks(p); err == nil {
-			return filepath.Clean(r)
-		}
-		return filepath.Clean(p)
+	if root, err := os.Stat(filepath.VolumeName(target) + string(filepath.Separator)); err == nil && os.SameFile(targetInfo, root) {
+		return n.targetRefusal(target, "is the root of the file system")
 	}
-	localstore := resolve(n.dir)
-	protected := []struct{ path, name string }{
-		{resolve(filepath.Dir(n.dir)), "the data directory"},
-		{localstore, "the localstore directory"},
-		{resolve(n.indexDir), "the indexstore directory"},
+
+	dataDir := filepath.Dir(n.dir)
+	type protected struct {
+		name string
+		info fs.FileInfo
 	}
-	// The protected paths nest (data directory, localstore, indexstore), so
-	// each test names the most telling one: the same path first, then the
-	// outermost path the target holds, then the innermost it is inside.
-	for _, p := range protected {
-		if samePath(target, p.path) {
-			return n.targetRefusal(target, "is "+p.name+" "+p.path)
-		}
-	}
-	for _, p := range protected {
-		if isUnder(p.path, target) {
-			return n.targetRefusal(target, "holds "+p.name+" "+p.path)
+	var guarded []protected
+	for _, p := range []struct{ path, name string }{
+		{dataDir, "the data directory"},
+		{n.dir, "the localstore directory"},
+		{n.indexDir, "the indexstore directory"},
+	} {
+		// A directory that does not exist (indexstore after an interrupted
+		// nuke) cannot be emptied by mistake.
+		if fi, err := os.Stat(p.path); err == nil {
+			guarded = append(guarded, protected{p.name + " " + p.path, fi})
 		}
 	}
-	for i := len(protected) - 1; i >= 0; i-- {
-		if p := protected[i]; isUnder(target, p.path) {
-			return n.targetRefusal(target, "is inside "+p.name+" "+p.path)
+
+	// The target and each of its ancestors: "is" and "is inside".
+	for p := target; ; p = filepath.Dir(p) {
+		if fi, err := os.Stat(p); err == nil {
+			for _, g := range guarded {
+				if os.SameFile(fi, g.info) {
+					if p == target {
+						return n.targetRefusal(target, "is "+g.name)
+					}
+					return n.targetRefusal(target, "is inside "+g.name)
+				}
+			}
+		}
+		if filepath.Dir(p) == p {
+			break
+		}
+	}
+
+	// The data directory's ancestors: "holds". Walked as given, absolute
+	// and with links resolved.
+	starts := []string{dataDir}
+	if resolved, err := filepath.EvalSymlinks(dataDir); err == nil {
+		starts = append(starts, resolved)
+	}
+	for _, start := range starts {
+		for p := filepath.Dir(start); ; p = filepath.Dir(p) {
+			if fi, err := os.Stat(p); err == nil && os.SameFile(fi, targetInfo) {
+				return n.targetRefusal(target, "holds the data directory "+dataDir)
+			}
+			if filepath.Dir(p) == p {
+				break
+			}
 		}
 	}
 	return nil
 }
 
-// samePath reports whether a and b name the same path; filepath.Rel
-// compares without case on Windows.
-func samePath(a, b string) bool {
-	rel, err := filepath.Rel(b, a)
-	return err == nil && rel == "."
+// Top-level entries that nuke may find in a chunk store. The files sharky
+// and the recovery write, and operating-system metadata files, are removed
+// when the target is emptied; the file system's own directories at a mount
+// root are left in place. Anything else makes nuke refuse.
+var (
+	// chunkStoreFile matches sharky's shard and free-slot files.
+	chunkStoreFile = regexp.MustCompile(`^(shard|free)_[0-9]{3,}$`)
+	// chunkStoreFiles are the other files the recovery and the prefix mode
+	// (#894) write into the chunk store.
+	chunkStoreFiles = map[string]bool{
+		sharkyDirtyFileName:               true,
+		layoutFileName:                    true,
+		layoutFileName + recordTempSuffix: true,
+	}
+	// osMetadataFiles are removed with the chunk store.
+	osMetadataFiles = map[string]bool{
+		".DS_Store":   true,
+		"Thumbs.db":   true,
+		"desktop.ini": true,
+	}
+	// fileSystemDirs belong to the file system at a mount root and are
+	// left in place.
+	fileSystemDirs = map[string]bool{
+		"lost+found":                true,
+		"System Volume Information": true,
+		"$RECYCLE.BIN":              true,
+	}
+)
+
+// maxListedEntries bounds the entries a content refusal names.
+const maxListedEntries = 5
+
+// checkContents is the content allowlist, the primary guard against
+// emptying the wrong directory: nuke empties a kept target only when every
+// entry at its top level is a chunk-store file or known file-system or
+// operating-system metadata. It does not depend on how the path is
+// spelled. An empty target passes.
+func (n *LocalstoreNuke) checkContents(target string) error {
+	entries, err := os.ReadDir(target)
+	if err != nil {
+		return fmt.Errorf("read %s: %w", target, err)
+	}
+	var unexpected []string
+	for _, e := range entries {
+		if !allowedEntry(e) {
+			unexpected = append(unexpected, e.Name())
+		}
+	}
+	if len(unexpected) == 0 {
+		return nil
+	}
+	sort.Strings(unexpected)
+	listed, more := unexpected, ""
+	if len(listed) > maxListedEntries {
+		more = fmt.Sprintf(" and %d more", len(listed)-maxListedEntries)
+		listed = listed[:maxListedEntries]
+	}
+	return fmt.Errorf("%w: %s, which nuke would empty as the chunk store behind %s, "+
+		"holds entries that are not chunk-store files: %s%s; nuke empties only a "+
+		"directory that holds nothing but chunk-store files. Check the directory; if "+
+		"it is the chunk store and nothing else, empty it by hand with "+
+		"find %s -mindepth 1 -delete, then run nuke again",
+		ErrNukeRefused, target, n.sharkyDir, strings.Join(listed, ", "), more, target)
 }
 
-// isUnder reports whether child lies strictly inside parent.
-func isUnder(child, parent string) bool {
-	rel, err := filepath.Rel(parent, child)
-	if err != nil || rel == "." || filepath.IsAbs(rel) {
-		return false
+// allowedEntry reports whether a top-level entry of a chunk store is one
+// nuke may meet there.
+func allowedEntry(e fs.DirEntry) bool {
+	name := e.Name()
+	switch {
+	case chunkStoreFile.MatchString(name), chunkStoreFiles[name], osMetadataFiles[name]:
+		return e.Type().IsRegular()
+	case fileSystemDirs[name]:
+		return e.IsDir()
 	}
-	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+	return false
 }
 
 func (n *LocalstoreNuke) splitRefusal(target, reason string) error {
@@ -358,11 +470,17 @@ func (n *LocalstoreNuke) Remove() error {
 			return fmt.Errorf("delete %s: %w", sharkyPath, err)
 		}
 	case sharkyLink:
+		if err := n.sameTarget(); err != nil {
+			return err
+		}
 		if err := emptyDir(n.target); err != nil {
 			return fmt.Errorf("empty %s: %w", n.target, err)
 		}
 		n.logger.Info("kept the chunk store link and emptied its target", "link", n.sharkyDir, "target", n.target)
 	case sharkyMount:
+		if err := n.sameTarget(); err != nil {
+			return err
+		}
 		if err := emptyDir(n.target); err != nil {
 			return fmt.Errorf("empty %s: %w", n.target, err)
 		}
@@ -373,6 +491,21 @@ func (n *LocalstoreNuke) Remove() error {
 			"before the next start",
 			"link", n.sharkyDir, "target", n.target,
 			"remedy", fmt.Sprintf("find %s -mindepth 1 -delete", n.target))
+	}
+	return nil
+}
+
+// sameTarget checks, right before the target is emptied, that it is still
+// the directory the decision examined: not swapped for another directory,
+// and not replaced by a symbolic link, which is never followed here.
+func (n *LocalstoreNuke) sameTarget() error {
+	fi, err := os.Lstat(n.target)
+	if err != nil {
+		return fmt.Errorf("stat %s: %w", n.target, err)
+	}
+	if fi.Mode()&fs.ModeSymlink != 0 || !os.SameFile(fi, n.targetInfo) {
+		return fmt.Errorf("%w: %s changed after it was checked; nothing in it was "+
+			"removed. Check it and run nuke again", ErrNukeRefused, n.target)
 	}
 	return nil
 }
@@ -432,13 +565,17 @@ func (n *LocalstoreNuke) danglingTarget() string {
 	return n.sharkyDir
 }
 
-// emptyDir removes every entry of dir, hidden entries included, and keeps dir.
+// emptyDir removes every entry of dir, hidden entries included, except the
+// file system's own directories, and keeps dir.
 func emptyDir(dir string) error {
 	names, err := readDirNames(dir)
 	if err != nil {
 		return err
 	}
 	for _, name := range names {
+		if fileSystemDirs[name] {
+			continue
+		}
 		if err := os.RemoveAll(filepath.Join(dir, name)); err != nil {
 			return err
 		}
