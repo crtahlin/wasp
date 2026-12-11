@@ -89,3 +89,18 @@ func WithPasswordReader(r PasswordReader) func(c *Command) {
 func (c *Command) SetCfgFileForTest(f string) {
 	c.cfgFile = f
 }
+
+// WithNukeCountdown replaces the 10-second wait of bee db nuke.
+func WithNukeCountdown(f func()) func(c *Command) {
+	return func(c *Command) {
+		c.nukeCountdown = f
+	}
+}
+
+// WithNukeDeviceOf replaces the device reader of bee db nuke, so tests can
+// simulate a chunk store on a separate drive without mounts.
+func WithNukeDeviceOf(f func(path string) (uint64, error)) func(c *Command) {
+	return func(c *Command) {
+		c.nukeDeviceOf = f
+	}
+}

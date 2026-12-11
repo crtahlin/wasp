@@ -88,6 +88,12 @@ func TestExitCode(t *testing.T) {
 			why:  "the tools do not wrap the refusal in ErrConfig, so they exit 1 (#892)",
 		},
 		{
+			name: "nuke refused on a split node",
+			err:  storer.ErrNukeRefused,
+			want: 1,
+			why:  "bee db nuke is a tool, and a refused nuke exits 1 (#893)",
+		},
+		{
 			name: "any other failure",
 			err:  errors.New("dial tcp: connection refused"),
 			want: 1,
