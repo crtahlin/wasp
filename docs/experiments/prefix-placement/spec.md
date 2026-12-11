@@ -2577,4 +2577,3 @@ neighbourhood. This is an optimisation for a class of hardware, not a defect, so
 it gets no `affects-upstream` label.
 
 Generated with help of AI.
-
