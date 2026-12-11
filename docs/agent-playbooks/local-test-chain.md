@@ -74,7 +74,7 @@ environment variables:
 | `fault ...` | see "Faults" |
 | `report` | scans the chain and writes `rounds.tsv` and `summary.md` |
 | `status` | processes, head, round |
-| `down` | stops every process the run started; anvil saves its state |
+| `down` | stops every process the run started. anvil keeps no state after it stops (it runs without `--dump-state`); to keep a state, use `fault save` first |
 | `selftest` | chain-only checks, no wasp node; see "Checking the harness" |
 
 A typical run:
@@ -139,14 +139,16 @@ round 0: about 220 blocks at 0.25 s, about 55 at 1 s.
   `main`, so a sub-second chain is configured with 1 s; `run.json` records
   the value used (`node_block_time`).
 - **The nodes are connected with `POST /connect`, not as bootnodes.**
-  kademlia leaves bootnode connections out of the peers the health check
-  (`pkg/salud`) asks (`excludeFromIterator`, `pkg/topology/kademlia`). With
-  two nodes and `n1` as `n2`'s bootnode, `n2` never learned the network
-  storage radius. Its pushsync handlers then waited for the radius
-  indefinitely, so every chunk `n1` pushed was held and `n2`'s reserve stayed
-  empty. That was observed on 2026-12-11, and the exclusion was found in the
-  code. The bench-1 chain had three nodes, so the second and third nodes
-  each had a peer that was not their bootnode.
+  Observed on 2026-12-11 with two nodes and `n1` as `n2`'s bootnode: `n2`
+  never learned the network storage radius (its health-check counters stayed
+  at 0), a goroutine dump showed its pushsync handlers waiting for the
+  radius, every chunk `n1` pushed was held, and `n2`'s reserve stayed empty.
+  With `POST /connect` instead, every run synced. **The cause is a
+  hypothesis, reasoned from the code and not tested on its own:** kademlia
+  leaves bootnode connections out of the peers the health check
+  (`pkg/salud`) asks (`excludeFromIterator`, `pkg/topology/kademlia`), so a
+  node whose only peer is its bootnode never gets a radius. Why the bench-1
+  chain, with three nodes, did not show it is also unverified.
 - After every node has run the health check once, `n1` buys a batch and
   uploads random data until every node holds at least half its reserve
   capacity. That is one of the conditions the lottery agent checks before it
@@ -194,8 +196,18 @@ In the run directory:
   and revert error of each transaction.
 - `played`: a commit mined successfully in that round.
 - `not_played_reason`: the agent's reason, attributed to the round it is
-  about. The play check for round `n` runs in the claim phase of round
-  `n-1`.
+  about. **Log lines are attributed through the node's own phase changes,
+  not through the chain head at the time of the line**, because the node's
+  estimate of the block can run ahead of the chain. A line about the
+  current round (a commit refused, a winner check) counts for the contract
+  round of the node's most recent "entered new phase" block; "the node's
+  round disagrees" uses its own `contract_round` field. A line the node
+  writes in its claim phase about the next round (the play check, the
+  sample, the reasons for skipping them) counts for the contract round in
+  which the node's next commit phase starts.
+- Revert names in reasons: Solidity's `Panic` only when the error text says
+  `panic: ... (0xNN)`, a custom error by its name from its selector,
+  otherwise the end of the error text.
 - `winner_check_reverts`: winner checks that failed with `NotClaimPhase()`
   (`0x6f118d82`). `winner_check_retries`: retries by a build with #855.
 - `round_disagreement`: "the node's round disagrees with the redistribution
@@ -205,7 +217,11 @@ In the run directory:
 - `round_check`: the contract-side boundary check for that round.
 - `batch_ttl`: the batch TTL the node's API reported in that round (`-1`
   while the price is 0, before the first claim).
-- `sample_seconds`: `lastSampleDurationSeconds` for the round played.
+- `sample_seconds`: `logged` when the node logged "produced sample" for that
+  round; replaced by `lastSampleDurationSeconds` from the first poll after
+  that line in which the value changed. (The API's `lastPlayedRound` counts
+  the node's own rounds, which differ from the contract's when `L` is not
+  152, so it is not used.)
 
 ## Faults
 
@@ -221,6 +237,16 @@ In the run directory:
 
 Faults are logged in `faults.log` of the run.
 
+## When something fails
+
+If `start`, `up`, `nodes` or `selftest` fails, the script stops everything
+the run had started (anvil, header recorder, round check, poll loop,
+proxies, nodes) before it exits. `up` and `selftest` refuse to start while
+any process of the current run is still alive, and check every port they
+will use. The background loops and the proxies also stop on their own when
+the run's `STOP` file appears, when the run directory is removed, or when
+the run's anvil has not been running for 2 minutes.
+
 ## Checking the harness
 
 ```bash
@@ -230,8 +256,10 @@ LC_BLOCK_TIME=0.25 scripts/localchain/localchain.sh selftest
 
 The unit tests need no chain. They cover the phase arithmetic (including a
 length that is not a multiple of 4), log parsing, the assignment of log lines
-and transactions to contract rounds, the consecutive-round count, and every
-proxy mode against a fake upstream. Each test was checked by breaking the
+and transactions to contract rounds (including a node one block ahead of
+the chain at each boundary), the chain scan and the first boundary against a
+fake RPC endpoint, when the background loops stop, the consecutive-round
+count, and every proxy mode against a fake upstream. Each test was checked by breaking the
 code it covers and confirming that it fails.
 
 `selftest` runs anvil at the chosen block time for `L` = 76, 152 and 380
