@@ -1,6 +1,7 @@
-# Results: prefix placement, Phase -1 step A
+# Results: prefix placement, Phase -1 steps A to C
 
-Issue: [#889](https://github.com/crtahlin/wasp/issues/889), epic
+Issues: [#889](https://github.com/crtahlin/wasp/issues/889) (step A) and
+[#890](https://github.com/crtahlin/wasp/issues/890) (steps B and C), epic
 [#888](https://github.com/crtahlin/wasp/issues/888). Spec: [spec.md](spec.md).
 Method: [measurement.md](measurement.md).
 
@@ -11,12 +12,20 @@ model predicts that the whole-neighbourhood sort misses both sample budgets
 (520 s and 210 s) at every drive parameter, and that the prefix layout fits
 both at every parameter. The spec's full Go also needs step B
 ([#890](https://github.com/crtahlin/wasp/issues/890)) to agree with these
-request counts and sizes within about 20%; step B has not run yet.
+request counts and sizes within about 20%.
 
-All times below are estimates from the drive model, not measurements on a
-mechanical drive. The main tables use the datasheet values of the drive the
-spec names (see "Drive parameters"); the run with the analyzer's default
-parameter range gave the same decision and is kept at the end.
+**With steps B and C: Go, uncertain.** The block trace does not agree with the
+model: the kernel's readahead turns the sampler's 4 KiB reads into 89% to 98%
+fewer requests that are 22 to 130 times larger (measured on bench-2's SSD). By
+the spec's rule the result counts as "Go, uncertain" until the model is
+rebuilt on the traced sequence; see "What steps B and C mean for the Phase 0
+decision". The cloud-volume claim stays in the spec (step C).
+
+All times in the step A sections below are estimates from the drive model, not
+measurements on a mechanical drive; steps B and C label each number. The main
+tables use the datasheet values of the drive the spec names (see "Drive
+parameters"); the run with the analyzer's default parameter range gave the same
+decision and is kept at the end.
 
 ## Input
 
@@ -124,6 +133,176 @@ stay cached once the offsets are scaled apart (calculated).
 The simulated prefix layout used 17 prefix groups and 1,120 extents, and read
 through 168.2 KiB of gaps in total (calculated).
 
+## Step B: block trace
+
+Issue [#890](https://github.com/crtahlin/wasp/issues/890). Method:
+[measurement.md](measurement.md), "Steps B and C".
+
+**Setup (measured, 2026-12-11, bench-2).** wasp v0.1.6-rc.1 (`ae3046f5`),
+pebble index, storage radius 10, committed depth 10, doubling 0, 2,348,603 to
+2,348,691 chunks in the neighbourhood during the runs, 8 cores, 15 GiB RAM,
+one virtio block volume (the bench's SSD) with `read_ahead_kb` 8192 and
+`max_sectors_kb` 4096, 8 sampler readers. `/rchash` on the node's own
+neighbourhood at depth 10, cold page cache before every run. All 18 `/rchash`
+runs of steps B and C gave the same sample hash. `blktrace` was installed on
+bench-2 for this step.
+
+**Table: traced reads of one `/rchash` sample, bench-2, SSD, no cap
+(measured)**
+
+| Window | Run | Wall time | Requests to sharky | Bytes from sharky | Mean request | Median, p90, p99 request | Bios to sharky | Requests to other files | Reads in flight while busy |
+|---|---|---|---|---|---|---|---|---|---|
+| 0 | 1 | 45.8 s | 237,992 | 24.80 GiB | 109.3 KiB | 8, 80, 4,096 KiB | 242,866 | 29,685 | 15.6 |
+| 0 | 2 | 43.7 s | 223,593 | 24.74 GiB | 116.0 KiB | 8, 88, 4,096 KiB | 229,412 | 15,400 | 17.1 |
+| 0 | 3 | 42.9 s | 211,721 | 24.77 GiB | 122.7 KiB | 8, 96, 4,096 KiB | 217,204 | 8,026 | 18.9 |
+| 0 | spread | 2.9 s (6.6%) | 26,271 (11.7%) | 0.06 GiB (0.2%) | 13.4 KiB (11.6%) | | | | |
+| 1,048,576 | 1 | 67.4 s | 48,892 | 32.35 GiB | 693.8 KiB | 8, 4,096, 4,096 KiB | 96,885 | 40,112 | 2.5 |
+| 1,048,576 | 2 | 63.4 s | 51,125 | 33.26 GiB | 682.1 KiB | 8, 4,096, 4,096 KiB | 113,013 | 12,051 | 2.3 |
+| 1,048,576 | 3 | 64.2 s | 52,900 | 33.03 GiB | 654.8 KiB | 8, 4,096, 4,096 KiB | 113,884 | 7,969 | 2.3 |
+| 1,048,576 | spread | 3.9 s (6.1%) | 4,008 (7.9%) | 0.91 GiB (2.8%) | 39.0 KiB (5.8%) | | | | |
+
+"Requests" are the requests issued to the device (blktrace D events, after
+merging); "bios" are the reads submitted to the block layer (Q events, before
+merging). "Other files" are reads outside the shard files' extents, mostly the
+index; they were 272 to 429 MiB per run. The spread is the largest minus the
+smallest of the three runs, and that difference as a share of the mean.
+
+**Table: analyzer prediction for the same neighbourhood (calculated from an
+index copy taken at 10:24 CET, between the window-0 and the capped runs, FIEMAP
+mapping)**
+
+| Strategy | Device requests | Device bytes | Mean request | Median, p90, max request |
+|---|---|---|---|---|
+| Unsorted (window 0) | 2,087,540 | 10.61 GiB | 5.3 KiB | 4, 8, 12 KiB |
+| Capped sort (window 1,048,576) | 2,136,965 | 10.61 GiB | 5.2 KiB | 4, 8, 12 KiB |
+
+**Table: trace against the analyzer, mean of three runs (calculated)**
+
+| Window | Requests, traced / predicted | Mean request, traced / predicted | Bytes, traced / predicted |
+|---|---|---|---|
+| 0 | 224,435 / 2,087,540 (-89%) | 116.0 / 5.3 KiB (22x) | 24.77 / 10.61 GiB (2.3x) |
+| 1,048,576 | 50,972 / 2,136,965 (-98%) | 676.9 / 5.2 KiB (130x) | 32.88 / 10.61 GiB (3.1x) |
+
+**Verdict: the trace and the model disagree, far outside the spec's 20%.** The
+kernel does not issue one small read per chunk. Its readahead turns the
+sampler's 4 KiB reads into fewer, larger requests that read about 2.3 (window
+0) to 3.1 (capped) times the wanted bytes. Almost all requests (more than
+99.9%) carry the readahead flag, and the largest are 4 MiB, the device's
+`max_sectors_kb`.
+
+**Replay through the drive model.** The traced sharky requests, in their issue
+order, through the same HUH721008ALE600 model as step A (`layoutanalyzer
+-trace`, datasheet parameters):
+
+**Table: modelled I/O time of the traced requests, HUH721008ALE600 datasheet
+parameters (estimate)**
+
+| Window | Run | 1 outstanding, fast to slow | Queue 8, fast to slow | Analyzer's prediction for the same strategy (FIEMAP) |
+|---|---|---|---|---|
+| 0 | 1 | 16.9 to 17.3 min | 15.8 to 16.0 min | 2.6 h to 2.7 h |
+| 0 | 2 | 16.3 to 16.6 min | 15.3 to 15.5 min | |
+| 0 | 3 | 15.5 to 15.8 min | 14.5 to 14.7 min | |
+| 1,048,576 | 1 | 228 s to 229 s | 229 s to 230 s | 251 s to 255 s |
+| 1,048,576 | 2 | 232 s to 233 s | 234 s | |
+| 1,048,576 | 3 | 232 s to 233 s | 234 s to 235 s | |
+
+What this shows:
+
+- For the capped sort, the modelled time of the traced requests is within
+  about 10% of the analyzer's time (calculated), although the counts differ by
+  98%. Both end up as a forward sweep over the shard files, and the time is
+  then the transfer of the span, whatever the request sizes.
+- For window 0, the model overstates the time about tenfold, because it
+  charges a seek for every chunk that readahead already brought into memory.
+- The capped sort read about 33 GiB, more than the 18.4 GiB of shard files.
+  Hypothesis, not checked: each of the three sorted windows sweeps the shard
+  files once, and readahead pages of one sweep are evicted (15 GiB RAM) before
+  the next sweep needs them.
+- On this SSD the capped sort took 63 s to 67 s and window 0 took 43 s to 46 s
+  (measured): sorting read more bytes with about 2.3 reads in flight, against
+  16 to 19 for window 0.
+
+**What the model would need.** To predict requests and not only the sweep
+time, the analyzer would have to model the kernel's readahead (sequential
+detection on the shard file that all readers share, the window growing up to
+`read_ahead_kb`, requests split at `max_sectors_kb`), a page cache of the
+host's size with eviction, and the sampler's real concurrency. These depend on
+the host: an operator's mechanical-drive host may run the kernel default
+`read_ahead_kb` of 128 KiB and more or less RAM than the store.
+
+**Limit.** This is an SSD trace: on a slow device fewer reads are in flight,
+and the readahead pattern can differ (step C below traces the capped runs and
+shows the same request sizes under the caps).
+
+## Step C: capped reads
+
+**Trial: what `io.max` counts (measured).** `fio` in a separate transient
+scope capped at 100 reads per second, 15 s per pattern, reading one shard file
+read-only:
+
+**Table: `io.max` trial, `riops` 100 (measured)**
+
+| Pattern | fio reads per second | fio throughput | Device requests per second, after merging | Merges per second |
+|---|---|---|---|---|
+| 4 KiB direct, queue depth 32 | 100 | 402 KiB/s | 36 | 158 |
+| 1 MiB direct, queue depth 1 | 50 | 51,578 KiB/s | 126 | 61 |
+| 4 KiB buffered (readahead) | 7,565 | 30,260 KiB/s | 47 | 162 |
+
+The cap counts bios as they are submitted, before the block layer merges them:
+the 4 KiB direct reads were held at 100 per second although the device saw
+only 36 merged requests per second. A 1 MiB direct read counted as two, and a
+large readahead bio counts as one. In the bee runs below, the bios per second
+under the 150 cap were 135 to 149 (calculated from the traces), so the
+mechanical-drive cap bound on bios, and the cloud cap bound on bandwidth.
+
+**Table: `/rchash` wall time under `io.max` caps, bench-2 (measured)**
+
+| Cap | Window | Run 1 | Run 2 | Run 3 | Spread | Bound by (calculated from the traces) |
+|---|---|---|---|---|---|---|
+| none (step B) | 0 | 45.8 s | 43.7 s | 42.9 s | 2.9 s (6.6%) | |
+| none (step B) | 1,048,576 | 67.4 s | 63.4 s | 64.2 s | 3.9 s (6.1%) | |
+| 3,000 IOPS, 125 MB/s | 0 | 264.3 s | 266.9 s | 251.7 s | 15.2 s (5.8%) | bandwidth, 108 to 112 MB/s, 27 to 30 GB read |
+| 3,000 IOPS, 125 MB/s | 1,048,576 | 303.3 s | 304.6 s | 301.2 s | 3.4 s (1.1%) | bandwidth, 117 to 119 MB/s, 36 GB read |
+| 150 IOPS, 200 MB/s | 0 | 1,807.2 s | 1,968.1 s | 1,858.7 s | 160.8 s (8.6%) | bios, 148 to 149 per second |
+| 150 IOPS, 200 MB/s | 1,048,576 | 830.8 s | 899.2 s | 909.1 s | 78.3 s (8.9%) | bios, 135 to 142 per second |
+
+All runs returned HTTP 200. The traces under the caps show the same request
+sizes as step B (window 0: median 8 KiB, mean 115 to 140 KiB; capped: p90 4
+MiB). The window-0 runs under the 150 cap took slightly over 30 minutes each;
+all three were run.
+
+**Cloud-volume case.** The spec drops the cloud-volume claim if the whole sort
+fits the budget under the 3,000-IOPS cap at doublings 0 to 3. The node has no
+whole sort, so it was not measured. At doubling 0 both measured orders fit 520
+s and miss 210 s, and both are bound by the 125 MB/s, because readahead reads
+2.4 to 3.1 times the wanted bytes (calculated). At doubling 3 a sweep over a
+store eight times larger, if readahead again reads the span, is about 158 GB at
+125 MB/s, about 1,260 s (estimate); without readahead the 2.33 million requests
+take at least 778 s at 3,000 per second (calculated). **The cloud-volume claim
+is not dropped**: at doubling 0 the 210 s budget is already missed (measured),
+and at doubling 3 the whole sort is estimated to miss 520 s; no doubling-3
+store was measured.
+
+**Mechanical-drive cap (indicative only).** A cap has no seek time. Under it
+the capped sort took 13.8 to 15.2 min and window 0 30.1 to 32.8 min (measured),
+both far over 520 s at doubling 0.
+
+## What steps B and C mean for the Phase 0 decision
+
+- Step A's call was Go. The spec's full Go also needs step B to agree within
+  about 20%, and it does not: requests differ by 89% to 98% and sizes by 22 to
+  130 times.
+- By the spec's rule ("Model and trace disagree"), the result counts as **Go,
+  uncertain** until the model is rebuilt on the traced sequence, and Phase 0
+  goes ahead on that basis.
+- Hypothesis, to be checked by that rebuild: the decision itself does not
+  change. Readahead makes the sorted sample a sweep over the shard files, and
+  the traced capped sweep costs what step A predicted within about 10%. At
+  doubling 3 a whole-sort sweep over 147 GiB at the datasheet's 112 to 225
+  MB/s is about 700 s to 1,400 s (estimate), still over both budgets, and the
+  prefix layout's 576 runs of 16 MiB do not depend on readahead.
+- The cloud-volume claim stays in the spec (see above).
+
 ## Limits
 
 - **Model, not measurement.** No mechanical drive was used. The full-stroke
@@ -139,10 +318,11 @@ through 168.2 KiB of gaps in total (calculated).
 - **Unsorted column is optimistic.** The cache model assumes every page read
   earlier in the sample stays cached. The unsorted column does not feed the
   decision.
-- **Step B pending.** The decision above is the step A part only.
+- **Step B disagrees.** The request counts and sizes above are the model's,
+  without readahead; see "Step B".
 
 ## Next
 
-Step B and C ([#890](https://github.com/crtahlin/wasp/issues/890)): trace real
-`/rchash` samples on a bench node and compare the request counts and sizes with
-this analysis; cap the bench SSD with `io.max` for the cloud-volume case.
+Rebuild the request model on the traced sequences (readahead, page cache of
+the host's size, real concurrency), as the spec requires when model and trace
+disagree, and take the Phase 0 decision on that.

@@ -352,3 +352,108 @@ For each store size and mapping:
   its offsets; see above.
 - **The prefix simulation is a fresh fill.** Aging (eviction, radius changes,
   batch expiry) is step D, after the allocator exists.
+
+## Steps B and C: block trace and capped reads
+
+Issue: [#890](https://github.com/crtahlin/wasp/issues/890). Spec: section
+"Phase -1", steps B and C. Results are in [results.md](results.md).
+
+**Node and conditions.** One bench node, its own neighbourhood at the
+committed depth: `/rchash/<depth>/<overlay>/<random anchor2>`, so the sampled
+chunks are the ones step A analyses. Two read orders, set with
+`sampler-sort-window` (a start option, so each change is a restart; it was set
+through the environment variable `BEE_SAMPLER_SORT_WINDOW` in a runtime systemd
+drop-in, leaving `bee.yaml` unchanged):
+
+- window 0, the sampler reads in `chunkBin` order (the analyzer's "unsorted");
+- window 1,048,576, the cap (the analyzer's "capped sort").
+
+Every run starts cold: `sync` and `echo 3 > /proc/sys/vm/drop_caches` right
+before the call. Before each run the node is checked: health, out of warm-up,
+connected peers. Three runs per condition. The wall time is the time of the
+HTTP call; the response's `durationSeconds` and the sampler's log line are
+kept with it.
+
+**Step B, the trace.** `blktrace` on the whole block device, with the queue,
+issue and complete actions (`-a queue -a issue -a complete`), for the length
+of the `/rchash` call. The binary trace is converted with `blkparse` to
+action, direction flags, sector, length and time per event. A read is
+assigned to sharky if its position, minus the partition's first sector, falls
+in an extent of a shard file in a FIEMAP map taken with the node stopped
+(`fiemapdump`, as in step A); every other read is counted as "other" (the
+index, mostly). From the trace:
+
+- bios submitted (Q events, before merging) and requests issued to the device
+  (D events, after merging), with their sizes;
+- the number of reads in flight over time, from the D and C events;
+- the issued sharky requests, in issue order, as a replay file: one
+  `<position> <bytes>` per line.
+
+`layoutanalyzer -trace <file>` replays such a file through the same drive
+model as step A, with one request outstanding and with the queue, in the
+traced order. The index copy for the comparison is taken with the node stopped
+right after the window-0 traces, with the same 3-second stop as step A, and
+the analyzer runs on it with the datasheet parameters.
+
+**Agreement test.** The spec's criterion: the traced request counts and sizes
+within about 20% of the analyzer's device requests for the same strategy.
+
+**Step C, the caps.** cgroup v2 `io.max` on the node's service, set at runtime
+only (`systemctl set-property --runtime`), so a reboot removes it:
+
+| Case | `IOReadIOPSMax` | `IOReadBandwidthMax` |
+|---|---|---|
+| cloud volume | 3,000 | 125 MB/s |
+| rough mechanical-drive cap | 150 | 200 MB/s |
+
+Whether the cap counts I/Os before or after the block layer merges them is
+checked first, with `fio` in a separate transient scope (`systemd-run
+--scope`) capped at 100 I/Os per second, reading a shard file read-only, with
+three patterns: 4 KiB direct reads at queue depth 32 (adjacent, mergeable),
+1 MiB direct reads, and 4 KiB buffered reads (the kernel's readahead makes
+large bios). The device's own counters (`/proc/diskstats`) give the requests
+after merging. The trace runs on the capped runs too.
+
+**Limits.**
+
+- **An SSD trace.** It records the order, concurrency and merging that the
+  sampler produced at SSD speed. On a slow device fewer requests would be in
+  flight and the readahead and merging could differ.
+- **Readahead depends on the host.** The page cache size (RAM) and the
+  device's `read_ahead_kb` decide how much the kernel reads ahead; both are
+  recorded with the results.
+- **A cap is not a drive.** `io.max` limits operations and bandwidth; it has
+  no seek time that grows with distance. It is a fair stand-in for a cloud
+  volume and only indicative for a mechanical drive.
+
+## Step C extension: read patterns replayed with fio
+
+To see where prefix placement helps on SSD-class devices, each read pattern is
+also measured directly, without the sampler's hashing, under the same device
+conditions (no cap, the cloud-volume cap, the mechanical-drive cap).
+
+**Patterns**, from the analyzer's `-fio-dir` output on the same index copy as
+step B (fio version 2 I/O logs: `<file> add`, `<file> open`,
+`<file> read <offset> <length>`, `<file> close`):
+
+- whole-neighbourhood sort and capped sort: the real shard-file offsets;
+- prefix layout: an emulation. No prefix-ordered store exists on the bench
+  node, so the analyzer's 576 run reads (7.4 to 16.4 MiB) are placed at their
+  simulated offsets inside the existing shard files. On an SSD the cost
+  depends mostly on the number and size of the requests, not on where they
+  are, so this stands in for the layout on SSDs only. It says nothing about a
+  mechanical drive.
+
+**Runs.** `fio --read_iolog=<log> --readonly --ioengine=io_uring`, depth 8 for
+the two sorts (the sampler's reader count, max(4, cores), on an 8-core node)
+and 1 for the prefix pattern (one run read outstanding, as the design
+specifies). Direct I/O (`--direct=1`) for every condition, so the page cache
+does not hide the device; for direct I/O each read is widened to whole 4 KiB
+pages, as `O_DIRECT` needs aligned offsets. Without a cap, buffered reads of
+the unaligned chunk reads are run as well, because the sampler reads through
+the page cache. Each run starts cold (`sync`, `drop_caches`) and runs in its
+own transient scope (`systemd-run --scope`) with the cap as `IOReadIOPSMax`
+and `IOReadBandwidthMax`; the node keeps running without a cap. Its reads
+during each run (`read_bytes` in `/proc/<pid>/io`) are recorded as noise.
+Three runs per pattern and condition, except where one run would take more
+than about 30 minutes.
