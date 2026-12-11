@@ -17,3 +17,9 @@ func SetNukeInterrupt(o *NukeOptions, err error) {
 func SetNukeLstat(o *NukeOptions, f func(path string) (fs.FileInfo, error)) {
 	o.lstat = f
 }
+
+// SetNukeBeforeRemoveEntry calls f right before each entry of a kept target
+// is checked for the last time and removed.
+func SetNukeBeforeRemoveEntry(o *NukeOptions, f func(name string)) {
+	o.beforeRemoveEntry = f
+}

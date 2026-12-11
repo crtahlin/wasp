@@ -42,6 +42,10 @@ type NukeOptions struct {
 	// afterIndexRemoved is called after indexstore is removed and before
 	// anything else. An error stops the nuke there, as a crash would.
 	afterIndexRemoved func() error
+	// beforeRemoveEntry is called right before each entry of a kept target
+	// is checked for the last time and removed, so tests can change the
+	// directory at that point.
+	beforeRemoveEntry func(name string)
 }
 
 // sharkyKind is what nuke does with the sharky path, decided before any
@@ -72,6 +76,7 @@ type LocalstoreNuke struct {
 	seams             *storageCheckSeams
 	lstat             func(string) (fs.FileInfo, error)
 	afterIndexRemoved func() error
+	beforeRemoveEntry func(name string)
 
 	kind   sharkyKind
 	target string // what is emptied (sharkyLink, sharkyMount) or named (sharkyDangling)
@@ -102,6 +107,7 @@ func NewLocalstoreNuke(dir string, opts NukeOptions) (*LocalstoreNuke, error) {
 		seams:             &storageCheckSeams{deviceOf: opts.DeviceOf},
 		lstat:             lstat,
 		afterIndexRemoved: opts.afterIndexRemoved,
+		beforeRemoveEntry: opts.beforeRemoveEntry,
 	}
 	if err := n.Check(); err != nil {
 		return nil, err
@@ -404,12 +410,19 @@ func (n *LocalstoreNuke) checkContents(target string) error {
 // allowedEntry reports whether a top-level entry of a chunk store is one
 // nuke may meet there.
 func allowedEntry(e fs.DirEntry) bool {
-	name := e.Name()
+	return allowedMode(e.Name(), e.Type())
+}
+
+// allowedMode reports whether name, with the file type in mode (as Lstat
+// or a directory listing gives it), is an entry nuke may meet in a chunk
+// store: a regular file for the files it removes, a directory for the file
+// system's own directories it keeps.
+func allowedMode(name string, mode fs.FileMode) bool {
 	switch {
 	case chunkStoreFile.MatchString(name), chunkStoreFiles[name], osMetadataFiles[name]:
-		return e.Type().IsRegular()
+		return mode.IsRegular()
 	case fileSystemDirs[name]:
-		return e.IsDir()
+		return mode.IsDir()
 	}
 	return false
 }
@@ -473,7 +486,7 @@ func (n *LocalstoreNuke) Remove() error {
 		if err := n.sameTarget(); err != nil {
 			return err
 		}
-		if err := emptyDir(n.target); err != nil {
+		if err := n.emptyDir(n.target); err != nil {
 			return fmt.Errorf("empty %s: %w", n.target, err)
 		}
 		n.logger.Info("kept the chunk store link and emptied its target", "link", n.sharkyDir, "target", n.target)
@@ -481,7 +494,7 @@ func (n *LocalstoreNuke) Remove() error {
 		if err := n.sameTarget(); err != nil {
 			return err
 		}
-		if err := emptyDir(n.target); err != nil {
+		if err := n.emptyDir(n.target); err != nil {
 			return fmt.Errorf("empty %s: %w", n.target, err)
 		}
 		n.logger.Info("kept the chunk store mount point and emptied it", "path", n.target)
@@ -565,18 +578,50 @@ func (n *LocalstoreNuke) danglingTarget() string {
 	return n.sharkyDir
 }
 
-// emptyDir removes every entry of dir, hidden entries included, except the
-// file system's own directories, and keeps dir.
-func emptyDir(dir string) error {
+// emptyDir removes the chunk-store and metadata files of dir, hidden ones
+// included, keeps the file system's own directories, and keeps dir. The
+// content allowlist was checked before the countdown and after it, but the
+// directory can change after that, so every entry is checked again: all of
+// them first, then each one right before it is removed. A removable entry
+// must still be a regular file, and is removed with os.Remove, never
+// os.RemoveAll. On any other entry emptyDir stops at once, removes nothing
+// more, and names the entry.
+func (n *LocalstoreNuke) emptyDir(dir string) error {
 	names, err := readDirNames(dir)
 	if err != nil {
 		return err
 	}
+	sort.Strings(names)
+	check := func(name string) (keep bool, err error) {
+		p := filepath.Join(dir, name)
+		fi, err := os.Lstat(p)
+		if err != nil {
+			return false, fmt.Errorf("stat %s: %w", p, err)
+		}
+		if !allowedMode(name, fi.Mode()) {
+			return false, fmt.Errorf("%w: %s changed after it was checked and now holds %s, "+
+				"which is not a chunk-store file; stopped without removing anything more. "+
+				"Check the directory and run nuke again", ErrNukeRefused, dir, name)
+		}
+		return fileSystemDirs[name], nil
+	}
 	for _, name := range names {
-		if fileSystemDirs[name] {
+		if _, err := check(name); err != nil {
+			return err
+		}
+	}
+	for _, name := range names {
+		if n.beforeRemoveEntry != nil {
+			n.beforeRemoveEntry(name)
+		}
+		keep, err := check(name)
+		if err != nil {
+			return err
+		}
+		if keep {
 			continue
 		}
-		if err := os.RemoveAll(filepath.Join(dir, name)); err != nil {
+		if err := os.Remove(filepath.Join(dir, name)); err != nil {
 			return err
 		}
 	}

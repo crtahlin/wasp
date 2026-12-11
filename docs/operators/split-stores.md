@@ -300,13 +300,26 @@ target. A link pointing at the wrong directory, such as another node's data
 directory or a home directory, would otherwise have that directory emptied.
 Stock Bee only ever removed the link.
 
+For a mount point at the sharky path, this content rule is the only guard:
+the directory nuke empties is the sharky path itself, so there is no location
+to compare. Do not weaken the rule.
+
 Mount nothing under the target: a mounted directory there is an entry nuke
 does not expect, so nuke refuses.
+
+**Use a subdirectory of the drive, not the root of a volume.** A Windows drive
+root such as `D:\` is refused as the root of a file system. A macOS volume
+root under `/Volumes` holds `.fseventsd`, `.Spotlight-V100` and `.Trashes`,
+which are not on the list, so it is refused too. The recommended layout is a
+subdirectory such as `bee-sharky`.
 
 Right before it empties the directory, nuke checks that it is still the same
 directory it examined (same file identity) and has not been replaced by a
 symbolic link. If it has, nuke stops with an error and removes nothing from
-it.
+it. It then checks every entry again, all of them first and then each one
+right before removing it: a removable entry must still be a regular file and
+is removed on its own, never with its contents. On anything else nuke stops at
+once, removes nothing more and names the entry.
 
 Nuke removes `indexstore` first, and with it the split record, and empties the
 chunk store last. A nuke that stops halfway therefore leaves no record behind;
@@ -324,6 +337,11 @@ the same directory (other letter case on a case-insensitive file system, a
 macOS firmlink, a bind mount, a junction) is caught too. Point the link at a
 directory that holds only the chunk store, or remove the link, and run nuke
 again.
+
+This refusal applies even without a split record, so it also changes what
+nuke does on a node that was never split: a link into the data directory used
+to be removed (stock Bee only ever removed the link), and now nuke refuses
+and removes nothing.
 
 **A link that points at nothing, on a node without a split record** (for
 example an old split node whose drive is missing): nuke keeps the link, logs a

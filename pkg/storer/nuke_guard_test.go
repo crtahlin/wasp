@@ -216,3 +216,92 @@ func TestNukeTargetSwapped(t *testing.T) {
 		})
 	}
 }
+
+// TestNukeEntriesChangedAfterCheck: after the last Check, a shard name is
+// replaced by a directory holding a file, and an unknown file is added.
+// Remove re-checks every entry before it removes anything, refuses, and the
+// unexpected entries survive.
+func TestNukeEntriesChangedAfterCheck(t *testing.T) {
+	t.Parallel()
+
+	target := filepath.Join(t.TempDir(), "bee-sharky")
+	if err := os.Mkdir(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"shard_000", "free_000", ".DIRTY"} {
+		writeFile(t, filepath.Join(target, name), "x")
+	}
+	_, localstore := unsafeDataDir(t, func(string) string { return target }, false)
+	nuke, err := storer.NewLocalstoreNuke(localstore, guardOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := nuke.Check(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Remove(filepath.Join(target, "shard_000")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(target, "shard_000"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(target, "shard_000", "precious"), "x")
+	writeFile(t, filepath.Join(target, "intruder"), "x")
+
+	err = nuke.Remove()
+	if !errors.Is(err, storer.ErrNukeRefused) || !strings.Contains(err.Error(), "changed after it was checked") {
+		t.Fatalf("remove: %v, want a refusal for a changed entry", err)
+	}
+	for _, p := range []string{
+		filepath.Join(target, "shard_000", "precious"),
+		filepath.Join(target, "intruder"),
+		filepath.Join(target, "free_000"),
+		filepath.Join(target, ".DIRTY"),
+	} {
+		if !exists(t, p) {
+			t.Fatalf("%s was removed", p)
+		}
+	}
+}
+
+// TestNukeEntryChangedDuringRemoval: an entry changes while the target is
+// being emptied, after every entry passed the first pass. The check right
+// before each removal stops there, and the changed entry survives.
+func TestNukeEntryChangedDuringRemoval(t *testing.T) {
+	t.Parallel()
+
+	target := filepath.Join(t.TempDir(), "bee-sharky")
+	if err := os.Mkdir(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{".DIRTY", "free_000", "shard_000"} {
+		writeFile(t, filepath.Join(target, name), "x")
+	}
+	_, localstore := unsafeDataDir(t, func(string) string { return target }, false)
+	opts := guardOptions()
+	storer.SetNukeBeforeRemoveEntry(&opts, func(name string) {
+		if name != ".DIRTY" {
+			return
+		}
+		// Entries are handled in sorted order, so shard_000 comes later.
+		p := filepath.Join(target, "shard_000")
+		if err := os.Remove(p); err != nil {
+			t.Error(err)
+		}
+		if err := os.Mkdir(p, 0o700); err != nil {
+			t.Error(err)
+		}
+	})
+	nuke, err := storer.NewLocalstoreNuke(localstore, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = nuke.Remove()
+	if !errors.Is(err, storer.ErrNukeRefused) || !strings.Contains(err.Error(), "shard_000") {
+		t.Fatalf("remove: %v, want a refusal naming shard_000", err)
+	}
+	if fi, err := os.Lstat(filepath.Join(target, "shard_000")); err != nil || !fi.IsDir() {
+		t.Fatalf("the changed entry did not survive: %v", err)
+	}
+}
