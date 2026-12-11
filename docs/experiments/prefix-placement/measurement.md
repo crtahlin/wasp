@@ -59,9 +59,12 @@ is always taken from the live shard files, never from a copy.
    example `bench-1`).
 2. Stop the node and wait until the process has exited.
 3. Copy the index directory: `<datadir>/localstore/indexstore`, including its
-   `.storage-engine` marker. About 2.2 to 2.3 GB at doubling 0 (measured on
-   2026-12-10, see the spec), about 4.2 to 8.6 GB at doubling 1 or 2
-   (calculated in the spec).
+   `.storage-engine` marker and its `LOCK` file. About 2.2 to 2.3 GB at
+   doubling 0 (measured on 2026-12-10, see the spec), about 4.2 to 8.6 GB at
+   doubling 1 or 2 (calculated in the spec). Both engines take the `LOCK` file
+   even when they open a store read-only; if the copy has none, the engine
+   creates an empty one in the copy, which is the only file the analyzer
+   writes there.
 4. Without starting the node, run
    `fiemapdump <datadir>/localstore/sharky > shards.fiemap`. If
    `localstore/sharky` is a symbolic link, pass the link; the files it opens
@@ -72,6 +75,13 @@ is always taken from the live shard files, never from a copy.
 6. Move the copy and `shards.fiemap` to the analysis machine. **Neither goes
    into the repository** (rule 10): they contain chunk addresses and the
    node's layout. Keep them in a scratch directory outside the checkout.
+
+The analyzer refuses a store that a running node holds: both engines lock the
+store's `LOCK` file, so pointing the analyzer at a live node's directory by
+mistake fails instead of reading a store that is changing. A goleveldb copy
+that records an unclean shutdown (taken while the node was running, or after a
+crash) opens, but the report starts with a warning; take the copy again with the
+node stopped.
 
 The map's physical offsets are relative to the block device that holds the
 filesystem, usually a partition. `-fiemap-base` adds the partition's start if
@@ -87,8 +97,12 @@ at 0.
   -min-bin <storage radius> \
   -overlay <overlay, hex> -radius <storage radius> \
   -doubling <the store's reserve-capacity-doubling> -extrapolate 3 \
-  -fiemap shards.fiemap
+  -fiemap shards.fiemap -hide-prefix
 ```
+
+`-hide-prefix` leaves the neighbourhood prefix out of the report's heading. Use
+it for any report that goes into `results.md`: the prefix is taken from the
+node's overlay address, which rule 10 keeps out of the repository.
 
 **Choosing the neighbourhood.** The sample of a real round covers the anchor's
 neighbourhood, which for a playing node is its own. Use the overlay address as
@@ -129,15 +143,34 @@ open extent of 4,096 slots slot by slot; when the extent is full, a new one is
 appended to the shard with the fewest extents. A fill frees nothing, so no
 extent is reused. The wanted slots are then grouped into runs: a run continues
 to the next wanted slot of the same extent while the unwanted slots in between
-total at most `maxRunGap`, 1 MiB (assumption, the spec's default); a larger gap
-or an extent boundary ends the run. Without `-overlay`, every chunk is treated
-as within the radius.
+total less than `maxRunGap`, 1 MiB (assumption, the spec's default), as the
+spec says ("smaller than"); adjacent wanted slots always continue a run. A gap
+of `maxRunGap` or more, or an extent boundary, ends the run. Without
+`-overlay`, every chunk is treated as within the radius.
+
+**Fill order: a deviation from the spec.** The spec places the chunks "in
+bin-ID order". The analyzer uses the `retrievalIdx` timestamp instead, the time
+the chunk was first stored, with one-second resolution; chunks of the same
+second keep address order, which is as good as random because addresses are
+hashes. The reason: bin IDs are counted separately in each bin, so bin ID 1000
+in bin 9 and bin ID 1000 in bin 12 did not arrive at the same time, and
+bin-ID order cannot interleave the bins as a fill does. Within one bin the
+timestamp order and the bin-ID order agree.
 
 **From file offsets to device requests.** Each read is widened to whole 4 KiB
-pages, as the page cache reads a file. Because a 4,201-byte slot is not page
-aligned, two reads of adjacent slots share a page; the analyzer assumes the
-page brought in by the previous read is still cached and asks the device only
-for the rest. Requests are then mapped to device positions in two ways:
+pages, as the page cache reads a file. The page cache is modelled as keeping
+every page read earlier in the same sequence, which matters in two cases:
+
+- a 4,201-byte slot is not page aligned, so two reads of adjacent slots share a
+  page, and the second read needs only the rest;
+- a chunk stored under several postage stamps has one `chunkBin` entry per
+  stamp, and the sampler reads it once per entry. Every read after the first
+  is served from memory. Without this, a sorted sequence would charge each
+  duplicate a backward seek and half a rotation, about 5 ms at the slow end.
+
+Leading and trailing pages that were already read are dropped from a read; a
+read whose pages were all read before issues no device request and is counted
+as a cached read. Requests are then mapped to device positions in two ways:
 
 - **FIEMAP**, with the node's real file layout, for the measured store and the
   three strategies that read the real files;
@@ -146,8 +179,10 @@ for the rest. Requests are then mapped to device positions in two ways:
   drive would look like this. The prefix layout is simulated, so it is always
   mapped this way.
 
-A read that falls into a hole of a file (no extent) is counted as unmapped
-bytes and costs no device time, as the kernel serves holes as zeros.
+A read that falls into a hole of a file (no extent), or into an extent that
+FIEMAP reports as allocated but never written (`FIEMAP_EXTENT_UNWRITTEN`,
+marked `unwritten` in the map), costs no device time, because the kernel serves
+both as zeros. The report counts those bytes as bytes with no I/O.
 
 ## The drive model
 
@@ -212,8 +247,28 @@ each has a flag (`-allow-*`). Hashing is not modelled; it overlaps the reads.
 **Budgets.** The defaults are the spec's usable sample times: about 520 s at
 5 s blocks and about 210 s at 2 s blocks (calculated in the spec,
 "The time available"). Each row says whether the total range fits, misses or
-straddles each budget, and the report closes with the step A part of the
-spec's Go and No-go rules, applied to the whole sort and the prefix layout.
+straddles each budget.
+
+**The decision.** The spec decides once, at doubling 3 ("Go and no-go for
+Phase 0"). The analyzer prints one combined call for each doubling-3 scenario
+(the extrapolated store with contiguous files, or a measured doubling-3 store
+with contiguous files and with its FIEMAP map), from the total time ranges of
+the whole sort and the prefix layout. Every other scenario is labelled
+"informational, no decision". The rules, applied in this order:
+
+1. **No-go** if the whole sort fits both budgets even at the slow end of the
+   parameters.
+2. **Go** if, for a budget, the whole sort misses it and the prefix layout fits
+   it, across the whole parameter range.
+3. **Go, uncertain** if a budget is straddled across the parameter range, by
+   the whole sort, or by the prefix layout where the whole sort misses.
+4. **No-go** if the prefix layout misses the budget the whole sort misses.
+
+The spec does not say which rule wins when the two budgets disagree. The order
+above lets a clear Go on one budget stand, and lets an uncertain budget send
+the question to Phase 0 rather than end it. The spec's Go also needs step B to
+agree with the analyzer's request counts and sizes within about 20%; step A
+cannot check that, and the report says so.
 
 ## Extrapolation to higher doublings
 
@@ -249,9 +304,9 @@ valid as an I/O pattern only, and reads past a file's end are short.
 
 For each store size and mapping:
 
-- a table per strategy: requests, total bytes, device requests, consecutive
-  reads in different shards, reads that start behind the previous one, and
-  unmapped bytes;
+- a table per strategy: requests, total bytes, reads served wholly and partly
+  from the page cache, device requests, consecutive reads in different shards,
+  reads that start behind the previous one, and bytes with no I/O;
 - request sizes and forward gaps between consecutive reads of one shard, as
   minimum, median, 90th and 99th percentile, maximum and mean;
 - a gap histogram with bounds at 4 KiB, 64 KiB, 1 MiB (`maxRunGap`), 2 MiB
@@ -261,25 +316,38 @@ For each store size and mapping:
 - for the prefix layout: groups used, extents, runs, extents touched, and bytes
   read through gaps;
 - the modelled time for each drive end and queueing variant, the range, the
-  index allowance, the total range, and the budget columns.
+  index allowance, the total range, and the budget columns;
+- the decision line for a doubling-3 scenario, or "informational, no decision"
+  for any other.
 
 ## Limits
 
 - **A model, not a drive.** Every time it prints is an estimate. The seek curve
   is the usual two-part shape, not this drive's measured curve; the rotational
   wait is an average, not the real angle; zoned recording is a straight line.
-- **Only the previous read's last page is treated as cached.** Readahead,
-  request merging in the block layer, and the page cache in general are not
-  modelled. Step B, the block trace, records what the kernel really sends.
+- **The page cache is treated as large enough to keep every page the sample
+  has read.** That is right for duplicates read close together, as in a sorted
+  sequence. In the unsorted order on a dense store, a host with less RAM than
+  the sample (15.06 GB requested by one sample at today's depth, measured, see
+  the spec)
+  would have evicted some of those pages before they are needed again, so the
+  unsorted column is somewhat optimistic there. Readahead and request merging
+  in the block layer are not modelled. Step B, the block trace, records what the
+  kernel really sends.
 - **The sampler's concurrency is only approximated** by the queue variant. The
   real sampler runs one reader per core with no fixed issue order between
   them.
 - **The batch-balance filter is not applied** (see above).
+- **The prefix layout column is optimistic.** In the simulation, every
+  neighbourhood chunk sits in its group's extents. In the design, a reserve
+  chunk first stored as cache or upload data keeps its `misc` slot, because
+  `chunkstore.Put` does not write the data a second time, and the sampler reads
+  it through the locked path with one index lookup and one random read (spec,
+  "Sampling in prefix mode", Rule 0). How many chunks that affects is not known
+  until Phase 1 counts them, so the prefix column is a lower bound on that
+  design's time.
 - **Arrival order for the simulation** comes from the `retrievalIdx`
-  timestamp, which has a resolution of one second; chunks of the same second
-  keep address order, which is as good as random because addresses are hashes.
-  Bin IDs order chunks within one bin only, so they cannot order a fill across
-  bins.
+  timestamp, not from bin IDs as the spec says; see "Fill order" above.
 - **Extrapolated stores** keep the measured store's relative order and scale
   its offsets; see above.
 - **The prefix simulation is a fresh fill.** Aging (eviction, radius changes,
