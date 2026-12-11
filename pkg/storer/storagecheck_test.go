@@ -821,7 +821,7 @@ func TestSplitRecordWriteFailure(t *testing.T) {
 		d := newFakeDevices()
 		d.mount(t, drive, 2)
 		_, err := openWith(t, base, d, openConfig{nodeStart: true, hook: writeFails})
-		if err == nil || !strings.Contains(err.Error(), "write the split record") {
+		if err == nil || !strings.Contains(err.Error(), "split record indexstore/.storage-split cannot be written") {
 			t.Fatalf("got %v, want a refused start naming the split record", err)
 		}
 	})

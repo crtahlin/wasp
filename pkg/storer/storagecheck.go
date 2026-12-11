@@ -286,9 +286,9 @@ func (c *storageCheck) recordSplit() error {
 	content := fmt.Sprintf("version=%s\nindex_dev=%d\nsharky_dev=%d\n", recordVersion, c.indexDev, sharkyDev)
 	if err := writeRecord(c.indexDir, splitRecordName, []byte(content), c.seams); err != nil {
 		if c.nodeStart {
-			err = fmt.Errorf("write the split record indexstore/%s: %w", splitRecordName, err)
-			c.logger.Error(err, "the index and chunk stores are on separate devices but the split record cannot be written")
-			return err
+			// Not logged here: the node logs the returned error once.
+			return fmt.Errorf("the index and chunk stores are on separate devices but the "+
+				"split record indexstore/%s cannot be written: %w", splitRecordName, err)
 		}
 		c.logger.Warning("the index and chunk stores are on separate devices but the split record "+
 			"cannot be written; continuing without it", "file", filepath.Join(c.indexDir, splitRecordName), "error", err)

@@ -107,6 +107,13 @@ check needs this drop-in before the upgrade.** Its split record is written only
 by the first start, or the first `bee db` tool run, with both stores present;
 until then the check has nothing to protect it with.
 
+One case the check cannot catch: a link to the mount root (not recommended,
+see above) on a node with no record yet, whose `indexstore` is on a different
+file system from the one holding the bare mount point. If the drive is missing
+at that node's first start, the node creates empty shard files in the bare
+mount point, sees two devices, and writes a split record for that wrong
+layout. This existed before the check; the drop-in prevents it.
+
 ## The alternative: mount the drive at the sharky directory
 
 You can mount the drive at `/var/lib/bee/localstore/sharky` itself. The node
@@ -144,6 +151,8 @@ same check, before anything is created under the sharky path.
 - **`st_dev` identifies a mounted file system, not a disk.** Two Btrfs
   subvolumes or two LVM volumes on one disk count as two devices and get a
   split record. A bind mount shares its source's number.
+- **Windows.** There are no device numbers, so the device rules and the split
+  record do not exist there; only the record and shard rules apply.
 
 A node that never split its stores gets no record and is never refused. It
 logs the one extra line at start.
@@ -154,6 +163,12 @@ A refused node start exits with status 78. The packaged unit has
 `RestartPreventExitStatus=78`, so it stops instead of restarting every 5
 seconds, and `systemctl status bee` shows it as failed. A `bee db` command
 refuses with the same message and exits with status 1.
+
+Status 78 covers the refusals below, including an empty or unparsable record.
+A record, a directory or a device number that cannot be read at all (for
+example permission denied or an I/O error) is a plain error instead: the node
+exits with status 1 and the packaged unit restarts it every 5 seconds until the
+cause is fixed. In both cases nothing is created under the sharky path.
 
 - **"the index records that it was on a separate device (split record in
   indexstore/.storage-split), but ... is missing, incomplete or on the index
