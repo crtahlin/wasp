@@ -267,16 +267,46 @@ From the build with [#893](https://github.com/crtahlin/wasp/issues/893),
 
 What it does with `localstore/sharky`:
 
-- **A symbolic link** is kept, and the directory it points at is emptied
-  completely, hidden entries such as `.DIRTY` included. The drive's directory
-  stays, with its owner and permissions.
+- **A symbolic link** is kept, and the directory it points at is emptied,
+  hidden entries such as `.DIRTY` included. The drive's directory stays, with
+  its owner and permissions.
 - **A mount point**, that is, a directory on another device than `localstore`,
   is kept and emptied the same way. A Btrfs subvolume at that path has its own
   device number, so it is treated as a mount point too.
 - **A plain directory** is removed, as before.
 
-Emptying a target also empties any file system mounted inside it, so mount
-nothing under the target.
+**Nuke never empties a directory that holds anything except chunk-store
+files.** Before the countdown, and again after it, nuke reads the top level of
+the directory it would empty. It empties it only when every entry there is one
+of these:
+
+- the chunk store's own files: `shard_NNN`, `free_NNN`, `.DIRTY`, and
+  `layout` and `layout.tmp` (written by the planned prefix placement mode);
+- operating-system metadata files: `.DS_Store`, `Thumbs.db`, `desktop.ini`;
+  these are removed with the chunk store;
+- the file system's own directories at a mount root: `lost+found`,
+  `System Volume Information`, `$RECYCLE.BIN`; these are left in place.
+
+An empty directory passes. Anything else, for example a `keys` or
+`localstore` directory, an `.ssh` directory or any unknown file, makes nuke
+refuse, with or without a split record, before it removes anything. The
+message lists up to five of the unexpected entries. Check the directory; if it
+really is the chunk store and nothing else, empty it by hand with
+`find <target> -mindepth 1 -delete`, using the directory the message names,
+then run nuke again.
+
+This is stricter than the design in the spec, which says nuke empties the
+target. A link pointing at the wrong directory, such as another node's data
+directory or a home directory, would otherwise have that directory emptied.
+Stock Bee only ever removed the link.
+
+Mount nothing under the target: a mounted directory there is an entry nuke
+does not expect, so nuke refuses.
+
+Right before it empties the directory, nuke checks that it is still the same
+directory it examined (same file identity) and has not been replaced by a
+symbolic link. If it has, nuke stops with an error and removes nothing from
+it.
 
 Nuke removes `indexstore` first, and with it the split record, and empties the
 chunk store last. A nuke that stops halfway therefore leaves no record behind;
@@ -284,14 +314,16 @@ run it again with the drive mounted and it finishes the job.
 
 `--forget-overlay` and `--forget-stamps` mean what they meant before.
 
-**A link whose target holds more than the chunk store.** Nuke refuses, with
-or without a split record, before the countdown and before removing anything,
-when the link resolves to a file instead of a directory, to the root of the
-file system, to the data directory or anything inside it (such as
+**A link to the wrong place.** Independently of the contents, nuke refuses,
+with or without a split record, before the countdown and before removing
+anything, when the link resolves to a file instead of a directory, to the
+root of the file system, to the data directory or anything inside it (such as
 `localstore`, `indexstore` or `keys`), or to a directory that holds the data
-directory. Emptying such a target would delete the node's keys and state.
-Point the link at a directory that holds only the chunk store, or remove the
-link, and run nuke again.
+directory. It compares file identity, not path spelling, so a second name for
+the same directory (other letter case on a case-insensitive file system, a
+macOS firmlink, a bind mount, a junction) is caught too. Point the link at a
+directory that holds only the chunk store, or remove the link, and run nuke
+again.
 
 **A link that points at nothing, on a node without a split record** (for
 example an old split node whose drive is missing): nuke keeps the link, logs a
