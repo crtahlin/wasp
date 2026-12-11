@@ -234,3 +234,47 @@ func TestDBNukeSplitForgetStamps(t *testing.T) {
 		t.Fatal("the statestore was removed instead of nuked in place")
 	}
 }
+
+// TestDBNukeLinkToParentRefused: localstore/sharky linked to "..", the data
+// directory, with no split record. Nuke refuses before the countdown and
+// removes nothing: keys, statestore and stamper store stay.
+func TestDBNukeLinkToParentRefused(t *testing.T) {
+	t.Parallel()
+
+	dataDir := t.TempDir()
+	localstore := filepath.Join(dataDir, "localstore")
+	for _, dir := range []string{"keys", "statestore", "stamperstore", "localstore/indexstore"} {
+		if err := os.MkdirAll(filepath.Join(dataDir, dir), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	keep := []string{
+		filepath.Join(dataDir, "keys", "swarm.key"),
+		filepath.Join(dataDir, "statestore", "CURRENT"),
+		filepath.Join(dataDir, "stamperstore", "CURRENT"),
+		filepath.Join(localstore, "indexstore", "CURRENT"),
+	}
+	for _, p := range keep {
+		mustWrite(t, p, "x")
+	}
+	if err := os.Symlink("..", filepath.Join(localstore, "sharky")); err != nil {
+		t.Fatal(err)
+	}
+
+	var waited atomic.Bool
+	err := newCommand(t,
+		cmd.WithArgs("db", "nuke", "--data-dir", dataDir),
+		cmd.WithNukeCountdown(func() { waited.Store(true) }),
+	).Execute()
+	if !errors.Is(err, storer.ErrNukeRefused) {
+		t.Fatalf("nuke: %v, want ErrNukeRefused", err)
+	}
+	if waited.Load() {
+		t.Fatal("the countdown ran before the refusal")
+	}
+	for _, p := range keep {
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("a refused nuke removed %s: %v", p, err)
+		}
+	}
+}

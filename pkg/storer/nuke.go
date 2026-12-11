@@ -10,14 +10,16 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/ethersphere/bee/v2/pkg/log"
 )
 
-// ErrNukeRefused is returned when bee db nuke refuses to remove a split
-// store whose chunk-store drive is missing, incomplete or replaced by an
-// empty mount point (wasp #893). Nothing has been removed when it is
-// returned.
+// ErrNukeRefused is returned when bee db nuke refuses to remove the
+// localstore directory: a split store whose chunk-store drive is missing,
+// incomplete or replaced by an empty mount point, or a chunk-store link
+// whose target nuke must not empty (wasp #893). Nothing has been removed
+// when it is returned.
 var ErrNukeRefused = errors.New("refusing to nuke")
 
 // maxLinkHops bounds the link-by-link resolution of a dangling link, as the
@@ -32,34 +34,60 @@ type NukeOptions struct {
 	// reader; tests replace it to simulate separate drives without mounts.
 	DeviceOf func(path string) (uint64, error)
 
+	// lstat replaces os.Lstat for the sharky path, so tests can present
+	// a Windows junction on any system.
+	lstat func(path string) (fs.FileInfo, error)
 	// afterIndexRemoved is called after indexstore is removed and before
 	// anything else. An error stops the nuke there, as a crash would.
 	afterIndexRemoved func() error
 }
 
+// sharkyKind is what nuke does with the sharky path, decided before any
+// removal and carried into Remove.
+type sharkyKind int
+
+const (
+	sharkyNone     sharkyKind = iota // nothing at the sharky path
+	sharkyPlain                      // a plain directory or file: removed
+	sharkyLink                       // a link or junction: kept, target emptied
+	sharkyDangling                   // a link to nothing: kept, warning
+	sharkyMount                      // a mount point: kept and emptied
+)
+
 // LocalstoreNuke removes the localstore directory's contents for bee db
-// nuke. A sharky path that is a symbolic link or a mount point is kept and
-// its target emptied, instead of removed (wasp #893; spec "bee db nuke on a
-// split node" in docs/experiments/prefix-placement/spec.md).
+// nuke. A sharky path that is a symbolic link, a Windows junction or a
+// mount point is kept and its target emptied, instead of removed (wasp
+// #893; spec "bee db nuke on a split node" in
+// docs/experiments/prefix-placement/spec.md).
 //
-// Use: NewLocalstoreNuke makes the refusal decision before the countdown;
-// Check repeats it after the countdown; Remove removes.
+// Use: NewLocalstoreNuke makes the decision before the countdown; Check
+// makes it again after the countdown; Remove acts on the last decision.
 type LocalstoreNuke struct {
 	logger            log.Logger
 	dir               string
 	indexDir          string
 	sharkyDir         string
 	seams             *storageCheckSeams
+	lstat             func(string) (fs.FileInfo, error)
 	afterIndexRemoved func() error
+
+	kind   sharkyKind
+	target string // what is emptied (sharkyLink, sharkyMount) or named (sharkyDangling)
 }
 
 // NewLocalstoreNuke prepares the nuke of the localstore directory dir and
-// makes the refusal decision. It removes nothing. A refusal wraps
-// ErrNukeRefused.
+// makes the decision. It removes nothing. A refusal wraps ErrNukeRefused.
 func NewLocalstoreNuke(dir string, opts NukeOptions) (*LocalstoreNuke, error) {
 	logger := opts.Logger
 	if logger == nil {
 		logger = log.Noop
+	}
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
+	lstat := opts.lstat
+	if lstat == nil {
+		lstat = os.Lstat
 	}
 	n := &LocalstoreNuke{
 		logger:            logger.WithName(loggerName).Register(),
@@ -67,6 +95,7 @@ func NewLocalstoreNuke(dir string, opts NukeOptions) (*LocalstoreNuke, error) {
 		indexDir:          filepath.Join(dir, indexPath),
 		sharkyDir:         filepath.Join(dir, sharkyPath),
 		seams:             &storageCheckSeams{deviceOf: opts.DeviceOf},
+		lstat:             lstat,
 		afterIndexRemoved: opts.afterIndexRemoved,
 	}
 	if err := n.Check(); err != nil {
@@ -75,14 +104,24 @@ func NewLocalstoreNuke(dir string, opts NukeOptions) (*LocalstoreNuke, error) {
 	return n, nil
 }
 
-// Check is the refusal decision. It applies only when the split record
-// indexstore/.storage-split exists, whether or not it parses: device numbers
-// alone cannot tell an unmounted mount point from a plain sharky directory.
-// With the record, it refuses unless the sharky path resolves (not a dangling
-// link), its target is not on the device of indexstore (start-up rule 1) and
-// it holds all shard files. Call it again after the countdown, because the
-// drive can be unmounted while nuke waits.
+// Check makes the decision, and Remove acts on the last one. Call it again
+// after the countdown, because the drive can be unmounted while nuke waits.
+//
+// First it decides what to do with the sharky path, and refuses when a link
+// does not resolve to a directory, or resolves to a directory whose emptying
+// would delete more than the chunk store (see checkTarget).
+//
+// Then, only when the split record indexstore/.storage-split exists,
+// whether or not it parses, it refuses unless the sharky path resolves (not
+// a dangling link), its target is not on the device of indexstore
+// (start-up rule 1) and it holds all shard files. Device numbers alone
+// cannot tell an unmounted mount point from a plain sharky directory, which
+// is why the record gates this part.
 func (n *LocalstoreNuke) Check() error {
+	if err := n.classify(); err != nil {
+		return err
+	}
+
 	_, err := os.Lstat(filepath.Join(n.indexDir, splitRecordName))
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
@@ -91,18 +130,15 @@ func (n *LocalstoreNuke) Check() error {
 		return fmt.Errorf("check for the split record: %w", err)
 	}
 
-	target := n.target()
-	fi, err := os.Stat(n.sharkyDir)
-	switch {
-	case errors.Is(err, fs.ErrNotExist):
-		if n.isLink() {
-			return n.refusal(target, "is a dangling link")
+	switch n.kind {
+	case sharkyNone:
+		return n.splitRefusal(n.sharkyDir, "does not exist")
+	case sharkyDangling:
+		return n.splitRefusal(n.target, "is a dangling link")
+	case sharkyPlain:
+		if fi, err := os.Stat(n.sharkyDir); err == nil && !fi.IsDir() {
+			return n.splitRefusal(n.sharkyDir, "is not a directory")
 		}
-		return n.refusal(target, "does not exist")
-	case err != nil:
-		return fmt.Errorf("stat %s: %w", n.sharkyDir, err)
-	case !fi.IsDir():
-		return n.refusal(target, "is not a directory")
 	}
 
 	switch indexDev, err := n.seams.device(n.indexDir); {
@@ -117,7 +153,7 @@ func (n *LocalstoreNuke) Check() error {
 			return fmt.Errorf("read the device of %s: %w", n.sharkyDir, err)
 		}
 		if sharkyDev == indexDev {
-			return n.refusal(target, "is on the device of indexstore")
+			return n.splitRefusal(n.resolved(), "is on the device of indexstore")
 		}
 	}
 
@@ -126,12 +162,147 @@ func (n *LocalstoreNuke) Check() error {
 		return err
 	}
 	if shards.present < sharkyNoOfShards {
-		return n.refusal(target, fmt.Sprintf("does not hold all %d shard files", sharkyNoOfShards))
+		return n.splitRefusal(n.resolved(), fmt.Sprintf("does not hold all %d shard files", sharkyNoOfShards))
 	}
 	return nil
 }
 
-func (n *LocalstoreNuke) refusal(target, reason string) error {
+// classify decides what Remove does with the sharky path and sets n.kind
+// and n.target.
+func (n *LocalstoreNuke) classify() error {
+	n.kind, n.target = sharkyNone, ""
+
+	fi, err := n.lstat(n.sharkyDir)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return nil
+	case err != nil:
+		return fmt.Errorf("stat %s: %w", n.sharkyDir, err)
+	}
+
+	// resolves is false only when the path points at nothing.
+	stat, statErr := os.Stat(n.sharkyDir)
+	resolves := statErr == nil
+	if !resolves && !errors.Is(statErr, fs.ErrNotExist) {
+		return fmt.Errorf("stat %s: %w", n.sharkyDir, statErr)
+	}
+
+	// A symbolic link, or, on Windows since Go 1.23, a directory junction or
+	// mounted folder, which Lstat reports as irregular rather than as a link.
+	symlink := fi.Mode()&fs.ModeSymlink != 0
+	junction := !symlink && fi.Mode()&fs.ModeIrregular != 0 && resolves && stat.IsDir()
+	if symlink || junction {
+		if !resolves {
+			n.kind, n.target = sharkyDangling, n.danglingTarget()
+			return nil
+		}
+		if !stat.IsDir() {
+			return n.targetRefusal(n.resolved(), "is not a directory")
+		}
+		target, err := n.linkTarget(junction)
+		if err != nil {
+			return fmt.Errorf("resolve %s: %w", n.sharkyDir, err)
+		}
+		if err := n.checkTarget(target); err != nil {
+			return err
+		}
+		n.kind, n.target = sharkyLink, target
+		return nil
+	}
+
+	if fi.IsDir() {
+		mount, err := n.isMountPoint()
+		if err != nil {
+			return err
+		}
+		if mount {
+			// The mount point is the sharky path itself, inside localstore:
+			// the one place under localstore that nuke empties.
+			n.kind, n.target = sharkyMount, n.sharkyDir
+			return nil
+		}
+	}
+	n.kind = sharkyPlain
+	return nil
+}
+
+// linkTarget resolves the sharky link to the directory it points at.
+// filepath.EvalSymlinks does not follow a Windows junction, which Lstat
+// reports as irregular, so a junction is read with os.Readlink first.
+func (n *LocalstoreNuke) linkTarget(junction bool) (string, error) {
+	p := n.sharkyDir
+	if junction {
+		dest, err := os.Readlink(p)
+		if err != nil {
+			return "", err
+		}
+		if !filepath.IsAbs(dest) {
+			dest = filepath.Join(filepath.Dir(p), dest)
+		}
+		p = dest
+	}
+	return filepath.EvalSymlinks(p)
+}
+
+// checkTarget refuses a link target whose emptying would delete more than
+// the chunk store: the file system root, the data directory, anything
+// inside it or holding it, and localstore and indexstore. Paths are compared
+// cleaned and absolute, with links resolved on both sides.
+func (n *LocalstoreNuke) checkTarget(target string) error {
+	target = filepath.Clean(target)
+	if filepath.Dir(target) == target {
+		return n.targetRefusal(target, "is the root of the file system")
+	}
+	resolve := func(p string) string {
+		if r, err := filepath.EvalSymlinks(p); err == nil {
+			return filepath.Clean(r)
+		}
+		return filepath.Clean(p)
+	}
+	localstore := resolve(n.dir)
+	protected := []struct{ path, name string }{
+		{resolve(filepath.Dir(n.dir)), "the data directory"},
+		{localstore, "the localstore directory"},
+		{resolve(n.indexDir), "the indexstore directory"},
+	}
+	// The protected paths nest (data directory, localstore, indexstore), so
+	// each test names the most telling one: the same path first, then the
+	// outermost path the target holds, then the innermost it is inside.
+	for _, p := range protected {
+		if samePath(target, p.path) {
+			return n.targetRefusal(target, "is "+p.name+" "+p.path)
+		}
+	}
+	for _, p := range protected {
+		if isUnder(p.path, target) {
+			return n.targetRefusal(target, "holds "+p.name+" "+p.path)
+		}
+	}
+	for i := len(protected) - 1; i >= 0; i-- {
+		if p := protected[i]; isUnder(target, p.path) {
+			return n.targetRefusal(target, "is inside "+p.name+" "+p.path)
+		}
+	}
+	return nil
+}
+
+// samePath reports whether a and b name the same path; filepath.Rel
+// compares without case on Windows.
+func samePath(a, b string) bool {
+	rel, err := filepath.Rel(b, a)
+	return err == nil && rel == "."
+}
+
+// isUnder reports whether child lies strictly inside parent.
+func isUnder(child, parent string) bool {
+	rel, err := filepath.Rel(parent, child)
+	if err != nil || rel == "." || filepath.IsAbs(rel) {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+func (n *LocalstoreNuke) splitRefusal(target, reason string) error {
 	return fmt.Errorf("%w: indexstore/%s records that the chunk store is on a separate "+
 		"device, but %s (resolved to %s) %s; mount the chunk-store drive and run nuke "+
 		"again, or if the drive is gone for good, follow 'If the drive is gone for good' "+
@@ -140,17 +311,24 @@ func (n *LocalstoreNuke) refusal(target, reason string) error {
 		ErrNukeRefused, splitRecordName, n.sharkyDir, target, reason, splitRecordName)
 }
 
+func (n *LocalstoreNuke) targetRefusal(target, reason string) error {
+	return fmt.Errorf("%w: %s is a link that resolves to %s, which %s; nuke empties the "+
+		"target of a chunk-store link, and emptying this one would delete more than "+
+		"the chunk store; point the link at a directory that holds only the chunk "+
+		"store, or remove the link, and run nuke again",
+		ErrNukeRefused, n.sharkyDir, target, reason)
+}
+
 // Remove removes the localstore directory's contents: indexstore first, and
 // with it both record files, then every other entry except sharky, then
 // sharky. Because indexstore goes first, an interrupted nuke leaves no
 // record, and a rerun with the drive present empties the kept link or mount
 // point as usual.
 //
-// A plain sharky directory is removed, as before. A symbolic link is kept
-// and its target emptied, hidden entries included; a dangling link is kept,
-// and a warning names the target it could not empty. A mount point (a
-// directory on another device than the localstore directory, which includes
-// a Btrfs subvolume) is kept and emptied.
+// What happens to sharky is the decision of the last Check, not a new
+// reading: a plain directory is removed; a link, junction or mount point is
+// kept and its target emptied, hidden entries included, and is never
+// removed; a dangling link is kept, with a warning naming its target.
 func (n *LocalstoreNuke) Remove() error {
 	if err := os.RemoveAll(n.indexDir); err != nil {
 		return fmt.Errorf("delete %s: %w", indexPath, err)
@@ -173,63 +351,35 @@ func (n *LocalstoreNuke) Remove() error {
 			return fmt.Errorf("delete %s: %w", name, err)
 		}
 	}
-	return n.removeSharky()
-}
 
-func (n *LocalstoreNuke) removeSharky() error {
-	fi, err := os.Lstat(n.sharkyDir)
-	switch {
-	case errors.Is(err, fs.ErrNotExist):
-		return nil
-	case err != nil:
-		return fmt.Errorf("stat %s: %w", n.sharkyDir, err)
-	}
-
-	if fi.Mode()&fs.ModeSymlink != 0 {
-		if _, err := os.Stat(n.sharkyDir); errors.Is(err, fs.ErrNotExist) {
-			target := n.target()
-			n.logger.Warning("the chunk store link points at nothing; kept the link and did "+
-				"not empty its target. When the drive returns, empty the target completely "+
-				"before the next start",
-				"link", n.sharkyDir, "target", target,
-				"remedy", fmt.Sprintf("find %s -mindepth 1 -delete", target))
-			return nil
+	switch n.kind {
+	case sharkyPlain:
+		if err := os.RemoveAll(n.sharkyDir); err != nil {
+			return fmt.Errorf("delete %s: %w", sharkyPath, err)
 		}
-		target, err := filepath.EvalSymlinks(n.sharkyDir)
-		if err != nil {
-			return fmt.Errorf("resolve %s: %w", n.sharkyDir, err)
+	case sharkyLink:
+		if err := emptyDir(n.target); err != nil {
+			return fmt.Errorf("empty %s: %w", n.target, err)
 		}
-		if err := emptyDir(target); err != nil {
-			return fmt.Errorf("empty %s: %w", target, err)
+		n.logger.Info("kept the chunk store link and emptied its target", "link", n.sharkyDir, "target", n.target)
+	case sharkyMount:
+		if err := emptyDir(n.target); err != nil {
+			return fmt.Errorf("empty %s: %w", n.target, err)
 		}
-		n.logger.Info("kept the chunk store link and emptied its target", "link", n.sharkyDir, "target", target)
-		return nil
-	}
-
-	mount, err := n.isMountPoint(fi)
-	if err != nil {
-		return err
-	}
-	if mount {
-		if err := emptyDir(n.sharkyDir); err != nil {
-			return fmt.Errorf("empty %s: %w", n.sharkyDir, err)
-		}
-		n.logger.Info("kept the chunk store mount point and emptied it", "path", n.sharkyDir)
-		return nil
-	}
-
-	if err := os.RemoveAll(n.sharkyDir); err != nil {
-		return fmt.Errorf("delete %s: %w", sharkyPath, err)
+		n.logger.Info("kept the chunk store mount point and emptied it", "path", n.target)
+	case sharkyDangling:
+		n.logger.Warning("the chunk store link points at nothing; kept the link and did "+
+			"not empty its target. When the drive returns, empty the target completely "+
+			"before the next start",
+			"link", n.sharkyDir, "target", n.target,
+			"remedy", fmt.Sprintf("find %s -mindepth 1 -delete", n.target))
 	}
 	return nil
 }
 
 // isMountPoint reports whether the sharky directory is on another device
 // than the localstore directory that holds it.
-func (n *LocalstoreNuke) isMountPoint(fi fs.FileInfo) (bool, error) {
-	if !fi.IsDir() {
-		return false, nil
-	}
+func (n *LocalstoreNuke) isMountPoint() (bool, error) {
 	parentDev, err := n.seams.device(n.dir)
 	switch {
 	case errors.Is(err, errDeviceUnsupported):
@@ -244,24 +394,20 @@ func (n *LocalstoreNuke) isMountPoint(fi fs.FileInfo) (bool, error) {
 	return sharkyDev != parentDev, nil
 }
 
-func (n *LocalstoreNuke) isLink() bool {
-	fi, err := os.Lstat(n.sharkyDir)
-	return err == nil && fi.Mode()&fs.ModeSymlink != 0
+// resolved names what the sharky path resolves to, for messages.
+func (n *LocalstoreNuke) resolved() string {
+	if r, err := filepath.EvalSymlinks(n.sharkyDir); err == nil {
+		return r
+	}
+	return n.sharkyDir
 }
 
-// target names what the sharky path resolves to, for messages. For a link
-// that resolves it is filepath.EvalSymlinks; for a dangling link that fails,
-// so the link is followed link by link with os.Readlink, a relative link
-// resolved against the directory that holds it, up to the first path that
-// does not exist. A failure to resolve is never fatal: the link itself is
-// named then.
-func (n *LocalstoreNuke) target() string {
-	if resolved, err := filepath.EvalSymlinks(n.sharkyDir); err == nil {
-		return resolved
-	}
-	if !n.isLink() {
-		return n.sharkyDir
-	}
+// danglingTarget names the target of a link that points at nothing.
+// filepath.EvalSymlinks fails there, so the link is followed link by link
+// with os.Readlink, a relative link resolved against the directory that
+// holds it, up to the first path that does not exist. A failure to resolve
+// is never fatal: the link itself is named then.
+func (n *LocalstoreNuke) danglingTarget() string {
 	cur := n.sharkyDir
 	for range maxLinkHops {
 		fi, err := os.Lstat(cur)

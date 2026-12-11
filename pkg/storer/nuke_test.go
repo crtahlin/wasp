@@ -10,10 +10,12 @@ package storer_test
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -45,13 +47,32 @@ func (l nukeLayout) String() string {
 	return [...]string{"link to a subdirectory", "link to the mount root", "direct mount"}[l]
 }
 
+// newLocalstoreDir returns <data-dir>/localstore in a new data directory,
+// as nuke sees it: the data directory is the parent of localstore.
+func newLocalstoreDir(t *testing.T) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "localstore")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
 func newSplitNode(t *testing.T, layout nukeLayout) *splitNode {
 	t.Helper()
 	n := &splitNode{d: newFakeDevices()}
 	switch layout {
 	case linkToSubdir:
-		base, drive, target := linkedLayout(t)
-		n.base, n.shards = base, target
+		n.base = newLocalstoreDir(t)
+		drive := t.TempDir()
+		target := filepath.Join(drive, "bee-sharky")
+		if err := os.Mkdir(target, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, filepath.Join(n.base, "sharky")); err != nil {
+			t.Fatal(err)
+		}
+		n.shards = target
 		n.key = n.d.mount(t, drive, 2)
 		n.removeDrive = func(t *testing.T) {
 			t.Helper()
@@ -61,7 +82,7 @@ func newSplitNode(t *testing.T, layout nukeLayout) *splitNode {
 			n.d.unmount(n.key)
 		}
 	case linkToMountRoot:
-		n.base = t.TempDir()
+		n.base = newLocalstoreDir(t)
 		drive := t.TempDir()
 		if err := os.Symlink(drive, filepath.Join(n.base, "sharky")); err != nil {
 			t.Fatal(err)
@@ -74,7 +95,7 @@ func newSplitNode(t *testing.T, layout nukeLayout) *splitNode {
 			n.d.unmount(n.key)
 		}
 	case directMount:
-		n.base = t.TempDir()
+		n.base = newLocalstoreDir(t)
 		sharkyDir := filepath.Join(n.base, "sharky")
 		if err := os.Mkdir(sharkyDir, 0o700); err != nil {
 			t.Fatal(err)
@@ -145,6 +166,13 @@ func snapshot(t *testing.T, roots ...string) []string {
 	}
 	slices.Sort(paths)
 	return paths
+}
+
+// logged is s as pkg/log writes a string value: quoted, so a backslash in a
+// Windows path appears escaped.
+func logged(s string) string {
+	q := strconv.Quote(s)
+	return q[1 : len(q)-1]
 }
 
 func entries(t *testing.T, dir string) []string {
@@ -352,7 +380,7 @@ func TestNukeDanglingLinkWithoutRecord(t *testing.T) {
 		t.Parallel()
 		target := filepath.Join(t.TempDir(), "bee-sharky")
 		out := nukeAndLog(t, setup(t, target))
-		if !strings.Contains(out, "find "+target+" -mindepth 1 -delete") ||
+		if !strings.Contains(out, logged("find "+target+" -mindepth 1 -delete")) ||
 			!strings.Contains(out, "the chunk store link points at nothing") {
 			t.Fatalf("no warning naming the target: %s", out)
 		}
@@ -375,7 +403,7 @@ func TestNukeDanglingLinkWithoutRecord(t *testing.T) {
 		}
 		out := nukeAndLog(t, base)
 		want := filepath.Join(parent, "drive", "bee-sharky")
-		if !strings.Contains(out, want) {
+		if !strings.Contains(out, logged(want)) {
 			t.Fatalf("the warning does not name %s: %s", want, out)
 		}
 	})
@@ -439,4 +467,159 @@ func TestNukeDefaultUnchanged(t *testing.T) {
 	if err := nuke.Remove(); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// unsafeDataDir is a data directory with keys, a statestore, a stamper store
+// and a localstore whose sharky path is a link to linkTo, computed from the
+// data directory.
+func unsafeDataDir(t *testing.T, linkTo func(dataDir string) string, record bool) (dataDir, localstore string) {
+	t.Helper()
+	dataDir = filepath.Join(t.TempDir(), "data")
+	localstore = filepath.Join(dataDir, "localstore")
+	for _, dir := range []string{"keys", "statestore", "stamperstore", "kademlia-metrics", "localstore/indexstore"} {
+		if err := os.MkdirAll(filepath.Join(dataDir, dir), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFile(t, filepath.Join(dataDir, "keys", "swarm.key"), "{}")
+	writeFile(t, filepath.Join(dataDir, "statestore", "CURRENT"), "x")
+	writeFile(t, filepath.Join(dataDir, "stamperstore", "CURRENT"), "x")
+	writeFile(t, filepath.Join(localstore, "indexstore", "CURRENT"), "x")
+	if record {
+		writeFile(t, recordPath(localstore, storer.SplitRecordName), "version=1\nindex_dev=1\nsharky_dev=2\n")
+	}
+	if err := os.Symlink(linkTo(dataDir), filepath.Join(localstore, "sharky")); err != nil {
+		t.Fatal(err)
+	}
+	return dataDir, localstore
+}
+
+// TestNukeUnsafeLinkTarget: a link whose target nuke would empty, but which
+// holds more than the chunk store, is refused before anything is removed,
+// with or without a split record.
+func TestNukeUnsafeLinkTarget(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name   string
+		linkTo func(dataDir string) string
+		want   string
+	}{
+		{"relative link to the parent", func(string) string { return ".." }, "is the data directory"},
+		{"file system root", func(string) string { return string(filepath.Separator) }, "is the root of the file system"},
+		{"data directory", func(d string) string { return d }, "is the data directory"},
+		{"localstore", func(d string) string { return filepath.Join(d, "localstore") }, "is the localstore directory"},
+		{"indexstore", func(d string) string { return filepath.Join(d, "localstore", "indexstore") }, "is the indexstore directory"},
+		{"ancestor of the data directory", func(d string) string { return filepath.Dir(d) }, "holds the data directory"},
+		{"inside the data directory", func(d string) string { return filepath.Join(d, "keys") }, "is inside the data directory"},
+	}
+	for _, tc := range cases {
+		for _, record := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/record=%v", tc.name, record), func(t *testing.T) {
+				t.Parallel()
+				dataDir, localstore := unsafeDataDir(t, tc.linkTo, record)
+				before := snapshot(t, dataDir)
+				_, err := storer.NewLocalstoreNuke(localstore, storer.NukeOptions{DeviceOf: newFakeDevices().deviceOf})
+				if !errors.Is(err, storer.ErrNukeRefused) {
+					t.Fatalf("nuke: %v, want ErrNukeRefused", err)
+				}
+				if !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("error %q does not contain %q", err, tc.want)
+				}
+				if after := snapshot(t, dataDir); !slices.Equal(before, after) {
+					t.Fatalf("a refused nuke changed the files:\nbefore %v\nafter  %v", before, after)
+				}
+				for _, p := range []string{filepath.Join(dataDir, "keys", "swarm.key"), filepath.Join(dataDir, "statestore", "CURRENT")} {
+					if !exists(t, p) {
+						t.Fatalf("%s was removed", p)
+					}
+				}
+			})
+		}
+	}
+}
+
+// TestNukeLinkToFile: a link that resolves to something other than a
+// directory is refused before any removal, with or without a record.
+func TestNukeLinkToFile(t *testing.T) {
+	t.Parallel()
+
+	for _, record := range []bool{false, true} {
+		t.Run(fmt.Sprintf("record=%v", record), func(t *testing.T) {
+			t.Parallel()
+			file := filepath.Join(t.TempDir(), "not-a-directory")
+			writeFile(t, file, "x")
+			dataDir, localstore := unsafeDataDir(t, func(string) string { return file }, record)
+			before := snapshot(t, dataDir)
+			_, err := storer.NewLocalstoreNuke(localstore, storer.NukeOptions{DeviceOf: newFakeDevices().deviceOf})
+			if !errors.Is(err, storer.ErrNukeRefused) || !strings.Contains(err.Error(), "is not a directory") {
+				t.Fatalf("nuke: %v, want a refusal naming a target that is not a directory", err)
+			}
+			if after := snapshot(t, dataDir); !slices.Equal(before, after) {
+				t.Fatalf("a refused nuke changed the files:\nbefore %v\nafter  %v", before, after)
+			}
+			if !exists(t, file) {
+				t.Fatal("the link target was removed")
+			}
+		})
+	}
+}
+
+// TestNukeKeepsTheDecision: Remove acts on the decision of the last Check.
+// A mount point unmounted between Check and Remove is still kept and
+// emptied, never removed.
+func TestNukeKeepsTheDecision(t *testing.T) {
+	t.Parallel()
+
+	n := newSplitNode(t, directMount)
+	nuke, err := storer.NewLocalstoreNuke(n.base, n.nukeOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.d.unmount(n.key)
+	if err := nuke.Remove(); err != nil {
+		t.Fatal(err)
+	}
+	assertNuked(t, n.base, n.shards, false)
+}
+
+// irregularInfo presents a directory as Lstat reports a Windows junction
+// since Go 1.23: irregular, not a link and not a directory.
+type irregularInfo struct{ fs.FileInfo }
+
+func (irregularInfo) Mode() fs.FileMode { return fs.ModeIrregular }
+func (irregularInfo) IsDir() bool       { return false }
+
+// TestNukeJunction: a sharky path that Lstat reports as irregular and that
+// resolves to a directory is a junction: kept, and its target emptied.
+func TestNukeJunction(t *testing.T) {
+	t.Parallel()
+
+	base := newLocalstoreDir(t)
+	target := filepath.Join(t.TempDir(), "bee-sharky")
+	if err := os.Mkdir(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(target, "shard_000"), "x")
+	writeFile(t, filepath.Join(target, ".DIRTY"), "")
+	link := filepath.Join(base, "sharky")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	opts := storer.NukeOptions{DeviceOf: newFakeDevices().deviceOf}
+	storer.SetNukeLstat(&opts, func(p string) (fs.FileInfo, error) {
+		fi, err := os.Lstat(p)
+		if err != nil || p != link {
+			return fi, err
+		}
+		return irregularInfo{fi}, nil
+	})
+	nuke, err := storer.NewLocalstoreNuke(base, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := nuke.Remove(); err != nil {
+		t.Fatal(err)
+	}
+	assertNuked(t, base, target, true)
 }
