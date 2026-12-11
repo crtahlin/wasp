@@ -11,6 +11,7 @@ import (
 
 	"github.com/ethersphere/bee/v2/pkg/node"
 	"github.com/ethersphere/bee/v2/pkg/postage/listener"
+	"github.com/ethersphere/bee/v2/pkg/storer"
 )
 
 // TestExitCode is wasp #490.
@@ -73,6 +74,18 @@ func TestExitCode(t *testing.T) {
 			err:  fmt.Errorf("node stopped: %w", errors.New("update block number: disk full")),
 			want: 1,
 			why:  "a fault in the node or its data stays a plain failure (#583)",
+		},
+		{
+			name: "chunk store refused at node start",
+			err:  fmt.Errorf("localstore: %w: %w", node.ErrConfig, storer.ErrChunkStoreRefused),
+			want: exitConfig,
+			why:  "a missing chunk-store drive is not fixed by a restart (#892)",
+		},
+		{
+			name: "chunk store refused by a bee db tool",
+			err:  fmt.Errorf("localstore: %w", storer.ErrChunkStoreRefused),
+			want: 1,
+			why:  "the tools do not wrap the refusal in ErrConfig, so they exit 1 (#892)",
 		},
 		{
 			name: "any other failure",

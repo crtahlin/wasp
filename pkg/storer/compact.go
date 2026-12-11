@@ -32,6 +32,13 @@ func Compact(ctx context.Context, basePath string, opts *Options, validate bool)
 		}
 	}()
 
+	// The shared start-up check (wasp #892). NewRecovery already fails on a
+	// missing shard file; the check gives the reason and the remedy.
+	check, err := checkChunkStore(basePath, store, opts)
+	if err != nil {
+		return err
+	}
+
 	sharkyRecover, err := sharky.NewRecovery(path.Join(basePath, sharkyPath), sharkyNoOfShards, swarm.SocMaxChunkSize)
 	if err != nil {
 		return err
@@ -41,6 +48,10 @@ func Compact(ctx context.Context, basePath string, opts *Options, validate bool)
 			logger.Error(err, "failed closing sharky recovery")
 		}
 	}()
+
+	if err := check.recordSplit(); err != nil {
+		return err
+	}
 
 	if validate {
 		logger.Info("performing chunk validation before compaction")

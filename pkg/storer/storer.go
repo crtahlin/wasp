@@ -417,14 +417,19 @@ func resolveEngine(indexDir, requested string) (string, error) {
 }
 
 // indexDirHasData reports whether the index directory already holds store files,
-// ignoring the marker itself.
+// ignoring the engine marker and the split and mode records.
 func indexDirHasData(indexDir string) bool {
 	entries, err := os.ReadDir(indexDir)
 	if err != nil {
 		return false
 	}
 	for _, e := range entries {
-		if e.Name() != ".storage-engine" {
+		switch e.Name() {
+		case ".storage-engine",
+			splitRecordName, splitRecordName + recordTempSuffix,
+			modeRecordName, modeRecordName + recordTempSuffix:
+			// Marker and record files, not store data (wasp #892).
+		default:
 			return true
 		}
 	}
@@ -539,6 +544,14 @@ func initDiskRepository(
 		return nil, nil, nil, 0, errors.Join(store.Close(), fmt.Errorf("failed core migration: %w", err))
 	}
 
+	// The shared start-up check (wasp #892), before anything is created
+	// under the sharky path: the Mkdir below, the recovery that writes
+	// .DIRTY, and sharky.New, which opens the shard files with O_CREATE.
+	check, err := checkChunkStore(basePath, store, opts)
+	if err != nil {
+		return nil, nil, nil, 0, errors.Join(err, store.Close())
+	}
+
 	if opts.LdbStats.Load() != nil {
 		go func() {
 			ldbStats := opts.LdbStats.Load()
@@ -643,6 +656,10 @@ func initDiskRepository(
 		return nil, nil, nil, 0, errors.Join(fmt.Errorf("failed creating sharky instance: %w", err), store.Close())
 	}
 
+	if err := check.recordSplit(); err != nil {
+		return nil, nil, nil, 0, errors.Join(err, closer(store, sharky, recoveryCloser).Close())
+	}
+
 	pinIntegrity := &PinIntegrity{
 		Store:  store,
 		Sharky: sharky,
@@ -673,6 +690,22 @@ type Options struct {
 	LdbWritePauseTrigger    int
 	Logger                  log.Logger
 	Tracer                  *tracing.Tracer
+
+	// NodeStart marks the store as opened by the node start rather than by a
+	// bee db tool. When the index and chunk stores are on separate devices
+	// and the split record cannot be written, a node start refuses and a
+	// tool warns and continues. A node start also removes the temporary
+	// file of an unfinished record write. See wasp #892.
+	NodeStart bool
+	// RemoveRecordTempFiles removes the temporary file of an unfinished
+	// record write, as a node start does. Set by bee db import.
+	RemoveRecordTempFiles bool
+	// prefixRequested is the placement-mode setting of #894. Nothing sets it
+	// yet outside tests; the stale chunk store rule already reads it.
+	prefixRequested bool
+	// storageSeams replaces the device reader and the record writer's crash
+	// points in tests.
+	storageSeams *storageCheckSeams
 
 	Address           swarm.Address
 	StartupStabilizer stabilization.Subscriber

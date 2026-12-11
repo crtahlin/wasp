@@ -19,6 +19,7 @@ var (
 	ValidatePostageStallShutdown     = validatePostageStallShutdown
 	PostageReadyForLottery           = postageReadyForLottery
 	WarnSingleEndpoint               = warnSingleEndpoint
+	LocalstoreError                  = localstoreError
 )
 
 // NewTestBeeWithClosers builds a Bee with only the push-sync and retrieval

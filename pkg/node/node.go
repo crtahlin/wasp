@@ -337,6 +337,19 @@ func effectiveMaxDoubling(requested, configuredMax int) (int, error) {
 // outage into one that needs a human, which is worse than the loop it replaces.
 var ErrConfig = errors.New("node: invalid configuration")
 
+// localstoreError wraps an error from opening the local store. A refusal of
+// the storer's start-up check (the chunk-store drive is missing, incomplete or
+// on the index device, or a record file is unreadable) is wrapped in ErrConfig,
+// so the node exits with status 78 and the packaged unit does not restart it:
+// a restart cannot bring the drive back, and running in that state destroys
+// data (wasp #892). Every other error stays unwrapped and keeps restarting.
+func localstoreError(err error) error {
+	if errors.Is(err, storer.ErrChunkStoreRefused) {
+		return fmt.Errorf("localstore: %w: %w", ErrConfig, err)
+	}
+	return fmt.Errorf("localstore: %w", err)
+}
+
 // validatePostageConfirmationDepth refuses a depth of 0, which would apply
 // postage events from the chain head itself, where they can still be rolled
 // back, and a depth above listener.MaxConfirmationDepth, which would stall
@@ -1199,6 +1212,7 @@ func NewBee(
 	}
 
 	lo := &storer.Options{
+		NodeStart:                 true,
 		Address:                   swarmAddress,
 		CacheCapacity:             o.CacheCapacity,
 		StorageEngine:             o.StorageEngine,
@@ -1246,7 +1260,7 @@ func NewBee(
 
 	localStore, err := storer.New(ctx, path, lo)
 	if err != nil {
-		return nil, fmt.Errorf("localstore: %w", err)
+		return nil, localstoreError(err)
 	}
 	b.localstoreCloser = localStore
 	evictFn = func(id []byte) error { return localStore.EvictBatch(context.Background(), id) }
