@@ -288,6 +288,77 @@ func TestWalkCallbackError(t *testing.T) {
 	}
 }
 
+// TestOpenRefusesLiveStore: while a writer holds the store, as a running node
+// does, a read-only open fails on the store's LOCK file.
+func TestOpenRefusesLiveStore(t *testing.T) {
+	t.Parallel()
+
+	t.Run("pebble", func(t *testing.T) {
+		t.Parallel()
+		dir := buildPebble(t, synthChunks())
+		w, err := pebblestore.New(dir, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer w.Close()
+		if st, err := layoutscan.Open(dir, ""); err == nil {
+			_ = st.Close()
+			t.Fatal("open succeeded while a writer holds the store")
+		}
+	})
+	t.Run("leveldb", func(t *testing.T) {
+		t.Parallel()
+		dir := buildLevelDB(t, synthChunks())
+		w, _, err := leveldbstore.New(dir, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer w.Close()
+		if st, err := layoutscan.Open(dir, ""); err == nil {
+			_ = st.Close()
+			t.Fatal("open succeeded while a writer holds the store")
+		}
+	})
+}
+
+// TestDirty: a goleveldb copy that carries the unclean-shutdown marker is
+// reported as dirty; a clean one and a pebble one are not.
+func TestDirty(t *testing.T) {
+	t.Parallel()
+
+	clean := buildLevelDB(t, synthChunks())
+	st, err := layoutscan.Open(clean, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Dirty() {
+		t.Fatal("clean leveldb store reported dirty")
+	}
+	_ = st.Close()
+
+	dirty := buildLevelDB(t, synthChunks())
+	if err := os.WriteFile(filepath.Join(dirty, ".dirty-shutdown"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st, err = layoutscan.Open(dirty, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st.Dirty() {
+		t.Fatal("leveldb store with the dirty marker not reported dirty")
+	}
+	_ = st.Close()
+
+	st, err = layoutscan.Open(buildPebble(t, synthChunks()), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Dirty() {
+		t.Fatal("pebble store reported dirty")
+	}
+	_ = st.Close()
+}
+
 func TestDetectEngine(t *testing.T) {
 	t.Parallel()
 

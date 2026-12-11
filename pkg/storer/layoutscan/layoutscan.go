@@ -10,7 +10,10 @@
 //
 // The store is opened read-only. It is meant to be pointed at a copy of an
 // index store taken while the node was stopped, never at a live node's
-// directory.
+// directory. Both engines take the store's LOCK file while it is open, so
+// Open fails while a running node, or any other writer, holds the store. If
+// the copy has no LOCK file, the engine creates an empty one; that is the
+// only file a read-only open writes.
 package layoutscan
 
 import (
@@ -45,7 +48,14 @@ var ErrNoStore = errors.New("layoutscan: directory holds no index store")
 type Store struct {
 	st     storage.Store
 	engine string
+	dirty  bool
 }
+
+// Dirty reports whether goleveldb recorded that the last writer of the store
+// did not close it cleanly. A copy taken from a node that was still running,
+// or that crashed, shows this. Pebble keeps no such record, so it is always
+// false for pebble.
+func (s *Store) Dirty() bool { return s.dirty }
 
 // Engine returns the engine the store was opened with.
 func (s *Store) Engine() string { return s.engine }
@@ -101,11 +111,11 @@ func Open(dir, engine string) (*Store, error) {
 		}
 		return &Store{st: st, engine: engine}, nil
 	case EngineLevelDB:
-		st, _, err := leveldbstore.New(dir, &opt.Options{ReadOnly: true})
+		st, dirty, err := leveldbstore.New(dir, &opt.Options{ReadOnly: true})
 		if err != nil {
 			return nil, fmt.Errorf("layoutscan: open leveldb read-only: %w", err)
 		}
-		return &Store{st: st, engine: engine}, nil
+		return &Store{st: st, engine: engine, dirty: dirty}, nil
 	default:
 		return nil, fmt.Errorf("layoutscan: unknown engine %q", engine)
 	}
