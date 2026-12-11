@@ -149,6 +149,7 @@ whether upstream has the problem. See
 | [#822](https://github.com/crtahlin/wasp/issues/822) | storer: a node with reserve-capacity doubling lowers its radius below its neighbourhood's depth, then flaps back | open | - | - |
 | [#879](https://github.com/crtahlin/wasp/issues/879) | Reacher: a ping started before a disconnect is applied to the next connection | open | - | - |
 | [#892](https://github.com/crtahlin/wasp/issues/892) | Refuse to open a split store whose chunk drive is missing (record files and start-up check) | open, fix in draft pull request [#897](https://github.com/crtahlin/wasp/pull/897) | `fix/892-split-store-check` | - |
+| [#893](https://github.com/crtahlin/wasp/issues/893) | `bee db nuke` on a split node removes a chunk-store link and orphans the shard files, or stops halfway on a mount point; keep the link or mount point and empty its target | open, fix in draft pull request (stacked on [#897](https://github.com/crtahlin/wasp/pull/897)) | `fix/893-nuke-split-node` | - |
 
 #822 keeps its label on a reproduction, not only on reading the code.
 `TestRadiusDoesNotFlapIntoAFullLowerRadius` (`pkg/storer/radiusflap_repro_test.go`),
