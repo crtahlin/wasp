@@ -152,7 +152,13 @@ same check, before anything is created under the sharky path.
   subvolumes or two LVM volumes on one disk count as two devices and get a
   split record. A bind mount shares its source's number.
 - **Windows.** There are no device numbers, so the device rules and the split
-  record do not exist there; only the record and shard rules apply.
+  record do not exist there; only the record and shard rules apply. For the
+  chunk store on another drive, a directory symbolic link (`mklink /D`) and a
+  directory junction (`mklink /J`) are both supported; `bee db nuke` keeps
+  either and empties its target. A drive mounted at the sharky folder itself
+  is reported by Windows the same way as a junction, so nuke treats it as one;
+  that case is not tested. If nuke cannot resolve where such a folder points,
+  it stops with an error before removing anything.
 
 A node that never split its stores gets no record and is never refused. It
 logs the one extra line at start.
@@ -269,11 +275,23 @@ What it does with `localstore/sharky`:
   device number, so it is treated as a mount point too.
 - **A plain directory** is removed, as before.
 
+Emptying a target also empties any file system mounted inside it, so mount
+nothing under the target.
+
 Nuke removes `indexstore` first, and with it the split record, and empties the
 chunk store last. A nuke that stops halfway therefore leaves no record behind;
 run it again with the drive mounted and it finishes the job.
 
 `--forget-overlay` and `--forget-stamps` mean what they meant before.
+
+**A link whose target holds more than the chunk store.** Nuke refuses, with
+or without a split record, before the countdown and before removing anything,
+when the link resolves to a file instead of a directory, to the root of the
+file system, to the data directory or anything inside it (such as
+`localstore`, `indexstore` or `keys`), or to a directory that holds the data
+directory. Emptying such a target would delete the node's keys and state.
+Point the link at a directory that holds only the chunk store, or remove the
+link, and run nuke again.
 
 **A link that points at nothing, on a node without a split record** (for
 example an old split node whose drive is missing): nuke keeps the link, logs a
@@ -318,11 +336,12 @@ refusal does not apply.
 One case the check does not fully cover: a link to the mount root (not
 recommended). If the node was once started without the drive on a build
 without the start-up check, or on stock Bee after a rollback, that start wrote
-`.DIRTY` and 32 empty shard files into the bare mount point. If that mount point is not on the device of
-`indexstore`, a later nuke with the drive missing passes and empties the bare
-mount point instead of the drive. The drive is not touched, so no data is lost,
-but when it returns it still holds the old shard files with no index: empty it
-completely (`find /mnt/hdd1 -mindepth 1 -delete`) before the next start.
+`.DIRTY` and 32 empty shard files into the bare mount point. If that mount
+point is not on the device of `indexstore`, a later nuke with the drive
+missing passes and empties the bare mount point instead of the drive. The
+drive is not touched, so no data is lost, but when it returns it still holds
+the old shard files with no index: empty it completely
+(`find /mnt/hdd1 -mindepth 1 -delete`) before the next start.
 
 ### On builds before this change
 
@@ -351,5 +370,6 @@ With a direct mount:
 3. Run `bee db nuke` with the flags you want. The empty mount point is then an
    ordinary directory and is removed normally.
 4. Recreate the mount point directory and mount the drive.
-5. Empty it completely: `find /var/lib/bee/localstore/sharky -mindepth 1 -delete`.
+5. Empty it completely:
+   `find /var/lib/bee/localstore/sharky -mindepth 1 -delete`.
 6. Start the node.
