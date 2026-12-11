@@ -112,11 +112,29 @@ preflight() {
 			port_busy "$p" && die "port $p in use"
 		done
 	done
-	if [ -f "$CURRENT" ] && [ -d "$(cat "$CURRENT")" ] && alive "$(cat "$CURRENT")/chain/anvil.pid"; then
-		die "a run is still active: $(cat "$CURRENT"); stop it with 'down' first"
+	if [ -f "$CURRENT" ] && [ -d "$(cat "$CURRENT")" ]; then
+		local f
+		for f in "$(cat "$CURRENT")"/chain/*.pid "$(cat "$CURRENT")"/proxy/*.pid "$(cat "$CURRENT")"/nodes/*/bee.pid; do
+			if [ -e "$f" ] && alive "$f"; then
+				die "a run is still active: $(cat "$CURRENT") ($f); stop it with 'down' first"
+			fi
+		done
 	fi
 	return 0
 }
+
+# On a failure of a command that starts processes, stop what this run
+# started, so a failed deploy, bee init, setup or upload leaves nothing
+# running. STARTED holds the run directory once processes exist.
+STARTED=
+on_exit() {
+	local rc=$?
+	if [ "$rc" != 0 ] && [ -n "$STARTED" ] && [ -d "$STARTED" ]; then
+		echo "localchain: failed (exit $rc); stopping what $STARTED started" >&2
+		LC_RUN=$STARTED cmd_down >&2 || true
+	fi
+}
+trap on_exit EXIT
 
 start_anvil() { # run [load-state-file]
 	local R=$1
@@ -153,6 +171,7 @@ cmd_up() {
 	R=$(cd "$R" && pwd)
 	echo "$R" >"$CURRENT.tmp" && mv "$CURRENT.tmp" "$CURRENT"
 	rm -f "$R/STOP"
+	STARTED=$R
 	"$PY" - "$R/run.json" "$BT" "$L" "$N" "$("$ANVIL" --version | head -1)" "$(basename "$R")" <<'EOF'
 import json, sys
 p, bt, l, n, anvil, run = sys.argv[1:]
@@ -242,6 +261,7 @@ start_node() { # run index
 cmd_nodes() {
 	local R
 	R=$(run_dir)
+	STARTED=$R
 	[ -n "${LC_BIN:-}" ] && [ -x "$LC_BIN" ] || die "set LC_BIN to a wasp binary"
 	local i nd
 	for i in $(span 1 "$N"); do
@@ -259,11 +279,13 @@ cmd_nodes() {
 	done
 	"$PY" "$HERE/chainctl.py" setup "$URL" "$R"
 
-	# No node is configured as another's bootnode: kademlia leaves bootnode
-	# connections out of the peers the health check (pkg/salud) asks
-	# (excludeFromIterator in pkg/topology/kademlia), so with two nodes the
-	# second would never learn the network storage radius and would hold
-	# every pushed chunk. The nodes are connected through POST /connect.
+	# No node is configured as another's bootnode; they are connected
+	# through POST /connect instead. Observed with n1 as n2's bootnode: n2
+	# never learned the network storage radius and held every pushed chunk
+	# (a goroutine dump showed the pushsync handlers waiting for the
+	# radius). The cause is a hypothesis from reading the code: kademlia
+	# leaves bootnode connections out of the peers the health check
+	# (pkg/salud) asks (excludeFromIterator in pkg/topology/kademlia).
 	local nbt under
 	for i in $(span 1 "$N"); do
 		nbt=$(write_config "$R" "$i" "")
@@ -308,10 +330,9 @@ salud_ran() { # node-index: the node has computed the network radius once
 load_data() { # run: batch and upload through n1, wait until every reserve is filled
 	local R=$1 i j batch need
 	# A node takes pushed chunks only once it knows the network storage
-	# radius, which it learns from its peers' status (pkg/salud). Pushing
-	# before that held every pushsync stream on the receiving node, and with
-	# its stream budget to the uploader used up it never learned the radius
-	# (observed with two nodes; the mechanism is a hypothesis). So wait.
+	# radius, which it learns from its peers' status (pkg/salud; read from
+	# the code). So the upload waits until every node has run that check
+	# once (bee_salud_healthy or bee_salud_unhealthy above 0).
 	for j in $(span 1 "$N"); do
 		for i in $(seq 180); do
 			salud_ran "$j" && break
@@ -464,6 +485,7 @@ cmd_selftest() {
 			fails=$((fails + 1))
 		fi
 	}
+	port_busy "$(proxy_port 1)" && die "port $(proxy_port 1) in use (selftest proxy)"
 	local len
 	for len in $lens; do
 		LC_RUN=$T/L$len L=$len

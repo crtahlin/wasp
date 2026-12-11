@@ -24,7 +24,7 @@ import time
 import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from chainctl import phase_of  # noqa: E402
+from chainctl import ERRORS, Watch, phase_of  # noqa: E402
 
 NOT_PLAYED_MESSAGES = (
     "play check failed after retries, skipping the round",
@@ -113,62 +113,145 @@ def empty_row(node, rnd):
     }
 
 
+# Lines about the round the node is in (its own commit, its winner check).
+CURRENT_ROUND_MESSAGES = (
+    "not committing",
+    "winner check failed, asking again after one block",
+    "winner check failed after retries",
+)
+
+# Lines the node writes in its claim phase about the round that follows:
+# the play check, the sample and the reasons for skipping them.
+NEXT_ROUND_MESSAGES = tuple(m for m in NOT_PLAYED_MESSAGES if m not in CURRENT_ROUND_MESSAGES
+                            and not m.startswith("the node's round")) + ("produced sample",)
+
+_PANIC = re.compile(r"panic: [^()]*\((0x[0-9a-fA-F]+)\)")
+_CUSTOM = re.compile(r"custom error (0x[0-9a-fA-F]{8})")
+
+
+def revert_reason(err):
+    """A short name for the revert in an error string: Solidity's Panic with
+    its code, a custom error by name, or the end of the text."""
+    m = _PANIC.search(err)
+    if m:
+        code = m.group(1).lower()
+        return "arithmetic underflow (Panic 0x11)" if code == "0x11" else f"Panic {code}"
+    m = _CUSTOM.search(err)
+    if m:
+        return ERRORS.get(m.group(1).lower(), m.group(1).lower())
+    return err[-60:]
+
+
+class PhaseEvents:
+    """One node's "entered new phase" lines, in log order. Log lines are
+    attributed to rounds through them, not through the chain head at the
+    line's wall time: the node's estimate of the block can run ahead of the
+    chain, and the line then belongs to the phase the node believes it is
+    in."""
+
+    def __init__(self, entries, length):
+        self.length = length
+        self.events = []  # (index in entries, block, node phase)
+        for i, d in enumerate(entries):
+            if d["msg"] == "entered new phase" and d.get("block", "").isdigit():
+                self.events.append((i, int(d["block"]), d.get("phase", "")))
+
+    def _last(self, i, phase=None):
+        found = None
+        for e in self.events:
+            if e[0] > i:
+                break
+            if phase is None or e[2] == phase:
+                found = e
+        return found
+
+    def current_round(self, i):
+        """Contract round of the node's most recent phase change."""
+        e = self._last(i)
+        return e[1] // self.length if e else None
+
+    def next_round(self, i):
+        """Contract round in which the node's next commit phase starts after
+        its most recent claim phase: the round its play check and sample in
+        that claim phase are for. A sample that finishes after the next
+        commit phase began still belongs to that round."""
+        anchor = self._last(i, "claim")
+        if anchor is None:
+            return self.current_round(i)
+        for e in self.events:
+            if e[0] > anchor[0] and e[2] == "commit":
+                return e[1] // self.length
+        return anchor[1] // self.length + 1
+
+
+def add_reason(r, why):
+    if why not in r["not_played_reason"]:
+        r["not_played_reason"] = (r["not_played_reason"] + "; " + why).strip("; ")
+
+
 def build_rows(length, logs, txs, heads, polls, checks):
-    """logs: {node: [parsed log dicts]}; txs: txs.tsv rows; heads: Heads;
-    polls: poll.jsonl records; checks: {round: "ok"|"MISMATCH"}.
-    Returns rows keyed (node, round)."""
+    """logs: {node: [parsed log dicts]}; txs: txs.tsv rows; heads: Heads
+    (only for the head shown next to a noticed phase change); polls:
+    poll.jsonl records; checks: {round: "ok"|"MISMATCH"}.
+    Returns rows keyed (node, contract round)."""
     rows = {}
 
     def row(node, rnd):
         return rows.setdefault((node, rnd), empty_row(node, rnd))
 
+    sample_at = {}  # node: [(time, round)] of "produced sample" lines
     for node, entries in logs.items():
-        for d in entries:
+        ev = PhaseEvents(entries, length)
+        for i, d in enumerate(entries):
             msg = d["msg"]
-            real = heads.at(d["_ts"]) if "_ts" in d and heads else None
             if msg == "entered new phase" and d.get("block", "").isdigit():
                 b = int(d["block"])
+                real = heads.at(d["_ts"]) if "_ts" in d and heads else None
                 r = row(node, b // length)
                 # The node's estimated block, its offset into the contract
-                # round, the contract's phase there and the real head then.
+                # round, the contract's phase there and the recorder's head.
                 cell = f"{b}(+{b % length},{phase_of(b, length)},head={real if real is not None else '?'})"
                 key = "noticed_" + d.get("phase", "")
                 if key in r and not r[key]:
                     r[key] = cell
                 continue
-            if real is None:
-                continue
-            r = row(node, real // length)
             err = d.get("error", "")
-            if msg in ("phase failed", "winner check failed after retries") and WINNER_REVERT in err:
-                r["winner_check_reverts"] += 1
-            elif msg == "winner check failed, asking again after one block":
-                r["winner_check_retries"] += 1
-            elif msg.startswith("the node's round disagrees"):
-                r["round_disagreement"] += 1
-            elif msg == "produced sample":
-                # The sample for round n is taken in the claim phase of n-1.
-                r2 = row(node, real // length + 1)
-                r2["sample_seconds"] = r2["sample_seconds"] or "logged"
+            if msg.startswith("the node's round disagrees"):
+                rnd = int(d["contract_round"]) if d.get("contract_round", "").isdigit() else ev.current_round(i)
+                if rnd is not None:
+                    row(node, rnd)["round_disagreement"] += 1
+                    add_reason(row(node, rnd), msg)
+                continue
             if msg == "phase failed" and "IsPlaying" in err:
-                # The play check for round n runs in the claim phase of n-1;
-                # on a new chain it reverts until block 2L (section 7 of the
-                # chain-profile spec).
-                rr = row(node, real // length + (1 if phase_of(real, length) == "claim" else 0))
-                why = "play check reverted: " + ("arithmetic underflow (Panic 0x11)" if "0x11" in err else err[-60:])
-                if why not in rr["not_played_reason"]:
-                    rr["not_played_reason"] = (rr["not_played_reason"] + "; " + why).strip("; ")
-            if msg in NOT_PLAYED_MESSAGES:
-                # A play check or a skip in the claim phase of n-1 is about
-                # round n; a commit refusal is about the current round.
-                target = real // length
-                if msg not in ("not committing",) and not msg.startswith("the node's round"):
-                    if phase_of(real, length) == "claim":
-                        target += 1
-                rr = row(node, target)
-                reason = msg if msg != "not committing" else "not committing: " + d.get("reason", "")
-                if reason not in rr["not_played_reason"]:
-                    rr["not_played_reason"] = (rr["not_played_reason"] + "; " + reason).strip("; ")
+                rnd = ev.next_round(i)
+                if rnd is not None:
+                    add_reason(row(node, rnd), "play check reverted: " + revert_reason(err))
+                continue
+            if msg in ("phase failed", "winner check failed after retries") and WINNER_REVERT in err:
+                rnd = ev.current_round(i)
+                if rnd is not None:
+                    row(node, rnd)["winner_check_reverts"] += 1
+                continue
+            if msg == "winner check failed, asking again after one block":
+                rnd = ev.current_round(i)
+                if rnd is not None:
+                    row(node, rnd)["winner_check_retries"] += 1
+                continue
+            if msg in CURRENT_ROUND_MESSAGES:
+                rnd = ev.current_round(i)
+                if rnd is not None:
+                    add_reason(row(node, rnd), "not committing: " + d.get("reason", "") if msg == "not committing" else msg)
+                continue
+            if msg in NEXT_ROUND_MESSAGES:
+                rnd = ev.next_round(i)
+                if rnd is None:
+                    continue
+                if msg == "produced sample":
+                    r = row(node, rnd)
+                    r["sample_seconds"] = r["sample_seconds"] or "logged"
+                    sample_at.setdefault(node, []).append((d.get("_ts", 0), rnd))
+                else:
+                    add_reason(row(node, rnd), msg)
 
     for t in txs:
         if t.get("node") in (None, "", "other"):
@@ -181,6 +264,7 @@ def build_rows(length, logs, txs, heads, polls, checks):
             if k == "commit" and t["status"] == "ok":
                 r["played"] = "yes"
 
+    last_sample = {}
     for p in polls:
         node, blk = p.get("node"), p.get("block")
         if node is None or blk is None:
@@ -188,11 +272,17 @@ def build_rows(length, logs, txs, heads, polls, checks):
         r = row(node, int(blk) // length)
         if p.get("batchTTL") is not None:
             r["batch_ttl"] = str(p["batchTTL"])
+        # A new lastSampleDurationSeconds belongs to the latest sample the
+        # node logged before this poll (lastPlayedRound counts the node's
+        # own rounds, which differ from the contract's when L is not 152).
         s = p.get("lastSampleDurationSeconds")
-        if s and p.get("lastPlayedRound") is not None:
-            r2 = rows.get((node, int(p["lastPlayedRound"])))
-            if r2 is not None and r2["sample_seconds"] in ("", "logged"):
-                r2["sample_seconds"] = f"{s:.2f}" if isinstance(s, (int, float)) else str(s)
+        if s and s != last_sample.get(node):
+            last_sample[node] = s
+            before = [rnd for ts, rnd in sample_at.get(node, []) if ts <= p.get("ts", 0)]
+            if before:
+                r2 = row(node, before[-1])
+                if r2["sample_seconds"] in ("", "logged"):
+                    r2["sample_seconds"] = f"{s:.2f}" if isinstance(s, (int, float)) else str(s)
 
     for (node, rnd), r in rows.items():
         r["round_check"] = checks.get(rnd, "")
@@ -313,7 +403,8 @@ def poll(rundir, stopfile):
         meta = json.load(f)
     interval = max(0.5, float(meta["block_time"]) / 2)
     out = open(os.path.join(rundir, "poll.jsonl"), "a", buffering=1)
-    while not os.path.exists(stopfile):
+    w = Watch(stopfile)
+    while not w.stop():
         for n, api in meta.get("node_api", {}).items():
             rec = {"ts": round(time.time(), 3), "node": n}
             try:

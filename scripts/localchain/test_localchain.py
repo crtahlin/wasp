@@ -91,6 +91,13 @@ def heads_every_second(n):
     return collect.Heads([(b, T0 + b) for b in range(n)])
 
 
+def phase(sec, ph, block, rnd=0):
+    return logline(sec, "entered new phase", phase=ph, round=rnd, block=block)
+
+
+PLAY_UNDERFLOW = "IsPlaying: owner 0x6bb2 depth 0: execution reverted: panic: arithmetic underflow or overflow (0x11)"
+
+
 class BuildRowsTest(unittest.TestCase):
     L = 152
 
@@ -99,38 +106,102 @@ class BuildRowsTest(unittest.TestCase):
         return collect.build_rows(length or self.L, logs, list(txs), heads_every_second(nblocks), list(polls), checks or {})
 
     def test_noticed_block_and_offset(self):
-        r = self.rows([logline(456, "entered new phase", phase="commit", round=3, block=456)])
+        r = self.rows([phase(456, "commit", 456, 3)])
         self.assertEqual(r[("n1", 3)]["noticed_commit"], "456(+0,commit,head=456)")
 
     def test_noticed_uses_the_contract_round_length(self):
         # A node with 152 compiled in on a 76-block chain: block 228 is
         # contract round 3, phase block 0.
-        r = self.rows([logline(228, "entered new phase", phase="reveal", round=1, block=228)], length=76)
+        r = self.rows([phase(228, "reveal", 228, 1)], length=76)
         self.assertIn(("n1", 3), r)
         self.assertEqual(r[("n1", 3)]["noticed_reveal"], "228(+0,commit,head=228)")
 
-    def test_play_check_revert_counts_for_the_next_round(self):
-        err = "IsPlaying: owner x depth 0: execution reverted: panic: arithmetic underflow or overflow (0x11)"
-        r = self.rows([logline(230, "phase failed", error=err, phase="sample", round=1)])
-        self.assertIn("play check reverted", r[("n1", 2)]["not_played_reason"])
-        self.assertNotIn(("n1", 1), {k for k, v in r.items() if v["not_played_reason"]})
+    # The node's estimate runs one block ahead of the chain (the #855
+    # condition): it logs a phase change, and the lines that follow, while
+    # the chain is still on the block before. Each line must count for the
+    # round the node was acting in, not for the chain head at that moment.
 
-    def test_skip_in_claim_counts_for_the_next_round(self):
-        r = self.rows([logline(400, "skipping round because node is not fully synced")])
+    def test_play_check_at_the_claim_boundary_with_the_node_one_ahead(self):
+        lines = [phase(227, "claim", 228, 1), logline(227, "phase failed", error=PLAY_UNDERFLOW, phase="sample", round=1),
+                 phase(303, "commit", 304, 2)]
+        r = self.rows(lines)
+        self.assertEqual(r[("n1", 2)]["not_played_reason"], "play check reverted: arithmetic underflow (Panic 0x11)")
+        self.assertEqual(r.get(("n1", 1), collect.empty_row("n1", 1))["not_played_reason"], "")
+
+    def test_skip_at_the_claim_boundary_with_the_node_one_ahead(self):
+        lines = [phase(379, "claim", 380, 2), logline(379, "skipping round because node is not fully synced")]
+        r = self.rows(lines)
         self.assertEqual(r[("n1", 3)]["not_played_reason"], "skipping round because node is not fully synced")
 
-    def test_round_disagreement_counts_in_its_round(self):
-        r = self.rows([logline(240, "the node's round disagrees with the redistribution contract's; not committing in this round")], length=76)
-        self.assertEqual(r[("n1", 3)]["round_disagreement"], 1)
+    def test_round_disagreement_at_the_first_block_with_the_node_one_ahead(self):
+        # 76-block chain, 152 compiled in: the node's round 2 starts at
+        # block 304, which is contract round 4.
+        msg = "the node's round disagrees with the redistribution contract's; not committing in this round"
+        r = self.rows([phase(303, "commit", 304, 2), logline(303, msg, node_round=2, contract_round=4)], length=76)
+        self.assertEqual(r[("n1", 4)]["round_disagreement"], 1)
+        self.assertNotIn(("n1", 3), r)
+
+    def test_round_disagreement_without_contract_round_uses_the_phase_event(self):
+        msg = "the node's round disagrees with the redistribution contract's; not committing in this round"
+        r = self.rows([phase(303, "commit", 304, 2), logline(303, msg)], length=76)
+        self.assertEqual(r[("n1", 4)]["round_disagreement"], 1)
+
+    def test_not_committing_at_the_first_block_with_the_node_one_ahead(self):
+        r = self.rows([phase(455, "commit", 456, 3), logline(455, "not committing", round=3, reason="x")])
+        self.assertEqual(r[("n1", 3)]["not_played_reason"], "not committing: x")
+        self.assertNotIn(("n1", 2), r)
 
     def test_winner_check_revert_and_retry(self):
         lines = [
-            logline(532, "phase failed", error="IsWinner: execution reverted: custom error 0x6f118d82", phase="claim", round=3),
-            logline(684, "winner check failed, asking again after one block", attempt=1, error="execution reverted: custom error 0x6f118d82"),
+            phase(531, "claim", 532, 3),
+            logline(531, "phase failed", error="IsWinner: execution reverted: custom error 0x6f118d82", phase="claim", round=3),
+            phase(683, "claim", 684, 4),
+            logline(683, "winner check failed, asking again after one block", attempt=1, error="execution reverted: custom error 0x6f118d82"),
         ]
         r = self.rows(lines)
         self.assertEqual(r[("n1", 3)]["winner_check_reverts"], 1)
         self.assertEqual(r[("n1", 4)]["winner_check_retries"], 1)
+
+    def test_other_claim_errors_are_not_winner_check_reverts(self):
+        lines = [phase(532, "claim", 532, 3),
+                 logline(533, "phase failed", error="IsWinner: execution reverted: custom error 0x039f2e18", phase="claim", round=3)]
+        r = self.rows(lines)
+        self.assertEqual(r[("n1", 3)]["winner_check_reverts"], 0)
+
+    def test_panic_needs_the_panic_text_not_0x11_anywhere(self):
+        err = "IsPlaying: owner 0x11ab0000000000000000000000000000000000ff depth 0: execution reverted: custom error 0x039f2e18"
+        r = self.rows([phase(228, "claim", 228, 1), logline(229, "phase failed", error=err, phase="sample", round=1)])
+        self.assertEqual(r[("n1", 2)]["not_played_reason"], "play check reverted: NotStaked")
+
+    def test_revert_reason(self):
+        self.assertEqual(collect.revert_reason(PLAY_UNDERFLOW), "arithmetic underflow (Panic 0x11)")
+        self.assertEqual(collect.revert_reason("execution reverted: panic: division or modulo by zero (0x12)"), "Panic 0x12")
+        self.assertEqual(collect.revert_reason("owner 0x11ff execution reverted: custom error 0x0a0744c5"), "MustStake2Rounds")
+
+    def test_sample_finishing_after_the_boundary_counts_for_its_round(self):
+        lines = [phase(228, "claim", 228, 1), phase(304, "commit", 304, 2), logline(306, "produced sample", round=2)]
+        r = self.rows(lines)
+        self.assertEqual(r[("n1", 2)]["sample_seconds"], "logged")
+        self.assertNotIn(("n1", 3), r)
+
+    def test_late_sample_with_a_later_round_in_the_log(self):
+        # 76-block chain, 152 compiled in. The sample of the claim phase at
+        # block 228 finishes after the commit phase at 304 began; it belongs
+        # to contract round 4, not to the round of a later commit phase.
+        lines = [phase(228, "claim", 228, 1), phase(304, "commit", 304, 2), logline(306, "produced sample", round=2),
+                 phase(380, "claim", 380, 2), phase(456, "commit", 456, 3)]
+        r = self.rows(lines, length=76)
+        self.assertEqual(r[("n1", 4)]["sample_seconds"], "logged")
+        self.assertEqual(r[("n1", 6)]["sample_seconds"], "")
+
+    def test_sample_seconds_on_a_chain_whose_length_is_not_152(self):
+        # 76-block chain, node round 1 is contract rounds 2 and 3; its
+        # claim phase starts at block 228 (contract round 3), its next
+        # commit at 304 (contract round 4).
+        lines = [phase(228, "claim", 228, 1), logline(230, "produced sample", round=2), phase(304, "commit", 304, 2)]
+        polls = [{"ts": T0 + 231, "node": "n1", "block": 231, "lastPlayedRound": 1, "lastSampleDurationSeconds": 0.75}]
+        r = self.rows(lines, polls=polls, length=76)
+        self.assertEqual(r[("n1", 4)]["sample_seconds"], "0.75")
 
     def test_transactions(self):
         txs = [
@@ -149,21 +220,123 @@ class BuildRowsTest(unittest.TestCase):
         r = self.rows([], txs=txs, length=76)
         self.assertEqual(r[("n1", 3)]["played"], "no")
 
-    def test_polls(self):
-        polls = [
-            {"node": "n1", "block": 470, "batchTTL": -1, "lastPlayedRound": 0, "lastSampleDurationSeconds": 0},
-            {"node": "n1", "block": 620, "batchTTL": 1234, "lastPlayedRound": 3, "lastSampleDurationSeconds": 0.75},
-        ]
-        txs = [{"block": "460", "round": "3", "phase_block": "4", "phase": "commit", "kind": "commit", "node": "n1", "status": "ok", "error": ""}]
-        r = self.rows([], txs=txs, polls=polls)
+    def test_batch_ttl(self):
+        polls = [{"node": "n1", "block": 470, "batchTTL": -1}, {"node": "n1", "block": 620, "batchTTL": 1234}]
+        r = self.rows([], polls=polls)
         self.assertEqual(r[("n1", 3)]["batch_ttl"], "-1")
         self.assertEqual(r[("n1", 4)]["batch_ttl"], "1234")
-        self.assertEqual(r[("n1", 3)]["sample_seconds"], "0.75")
 
     def test_round_check(self):
-        r = self.rows([logline(456, "entered new phase", phase="commit", round=3, block=456)], checks={3: "ok"})
+        r = self.rows([phase(456, "commit", 456, 3)], checks={3: "ok"})
         self.assertEqual(r[("n1", 3)]["round_check"], "ok")
         self.assertEqual(r[("n1", 3)]["learned_length"], "n/a")
+
+
+REDIS = "0x" + "aa" * 20
+NODE = "0x" + "11" * 20
+
+
+class FakeLotteryChain(BaseHTTPRequestHandler):
+    """Blocks 0 to 160 on a 76-block chain; three node transactions to
+    Redistribution and one from another sender."""
+    protocol_version = "HTTP/1.1"
+    TXS = {
+        80: [("0xc1", NODE, chainctl.SEL_COMMIT, 1)],
+        100: [("0xc2", NODE, chainctl.SEL_REVEAL, 1)],
+        152: [("0xc3", NODE, chainctl.SEL_CLAIM, 0), ("0xc4", "0x" + "22" * 20, chainctl.SEL_COMMIT, 1)],
+    }
+
+    def log_message(self, *a):
+        pass
+
+    def do_POST(self):
+        req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        m, p = req["method"], req["params"]
+        res = None
+        if m == "eth_blockNumber":
+            res = hex(160)
+        elif m == "eth_getBlockByNumber":
+            b = int(p[0], 16)
+            res = {"number": p[0], "transactions": [{"hash": h, "from": f, "to": REDIS, "input": sel + "00" * 4} for h, f, sel, _ in self.TXS.get(b, [])]}
+        elif m == "eth_getTransactionReceipt":
+            for txs in self.TXS.values():
+                for h, _, _, st in txs:
+                    if h == p[0]:
+                        res = {"status": hex(st)}
+        elif m == "debug_traceTransaction":
+            res = {"output": "0x6f118d82"}
+        body = json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": res}).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+def make_run(blocks=None):
+    d = tempfile.mkdtemp()
+    os.makedirs(os.path.join(d, "contracts"))
+    os.makedirs(os.path.join(d, "nodes", "n1"))
+    b = blocks or {"redistribution": 92, "priceOracle": 60}
+    with open(os.path.join(d, "contracts", "deployed.json"), "w") as f:
+        json.dump({"contracts": {"redistribution": {"address": REDIS, "block": b["redistribution"]},
+                                 "priceOracle": {"address": "0x" + "bb" * 20, "block": b["priceOracle"]}}}, f)
+    with open(os.path.join(d, "contracts", "deployer.txt"), "w") as f:
+        f.write("0x" + "cc" * 20 + "\n")
+    with open(os.path.join(d, "nodes", "n1", "address"), "w") as f:
+        f.write(NODE + "\n")
+    return d
+
+
+class TxScanTest(unittest.TestCase):
+    def test_txscan(self):
+        srv = serve(FakeLotteryChain)
+        try:
+            d = make_run()
+            chainctl.txscan(f"http://127.0.0.1:{srv.server_address[1]}", d, 76)
+            rows = collect.read_tsv(os.path.join(d, "txs.tsv"))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        got = [(r["block"], r["round"], r["phase_block"], r["phase"], r["kind"], r["node"], r["status"], r["error"]) for r in rows]
+        self.assertEqual(got, [
+            ("80", "1", "4", "commit", "commit", "n1", "ok", ""),
+            ("100", "1", "24", "reveal", "reveal", "n1", "ok", ""),
+            ("152", "2", "0", "commit", "claim", "n1", "reverted", "NotClaimPhase"),
+            ("152", "2", "0", "commit", "commit", "other", "ok", ""),
+        ])
+
+
+class FirstBoundaryTest(unittest.TestCase):
+    def test_first_boundary_needs_both_contracts_at_kl_minus_1(self):
+        cases = [
+            ({"redistribution": 92, "priceOracle": 60}, 76, 2),  # 75 is before the deploy, 151 is after
+            ({"redistribution": 74, "priceOracle": 60}, 76, 1),  # both exist at block 75
+            ({"redistribution": 75, "priceOracle": 60}, 76, 2),  # block 75 is the deploy block itself
+            ({"redistribution": 5, "priceOracle": 3}, 152, 1),
+            ({"redistribution": 151, "priceOracle": 3}, 152, 2),
+            ({"redistribution": 92, "priceOracle": 60}, 380, 1),
+        ]
+        for blocks, length, want in cases:
+            self.assertEqual(chainctl.first_boundary(make_run(blocks), length), want, f"{blocks} L={length}")
+
+
+class WatchTest(unittest.TestCase):
+    def test_stops_on_stop_file_missing_run_or_dead_anvil(self):
+        d = make_run()
+        os.makedirs(os.path.join(d, "chain"))
+        with open(os.path.join(d, "chain", "anvil.pid"), "w") as f:
+            f.write(str(os.getpid()))
+        w = chainctl.Watch(os.path.join(d, "STOP"), grace=10)
+        self.assertFalse(w.stop(now=0))
+        with open(os.path.join(d, "chain", "anvil.pid"), "w") as f:
+            f.write("999999")  # no such process
+        self.assertFalse(w.stop(now=100))  # within the grace period
+        self.assertTrue(w.stop(now=111))
+        w2 = chainctl.Watch(os.path.join(d, "STOP"))
+        with open(os.path.join(d, "STOP"), "w"):
+            pass
+        self.assertTrue(w2.stop())
+        self.assertTrue(chainctl.Watch("/nonexistent/run/STOP").stop())
 
 
 class StreakTest(unittest.TestCase):
@@ -232,6 +405,22 @@ class LagTest(unittest.TestCase):
 
     def test_newer_receipt_is_not_there(self):
         self.assertIsNone(self.lag("eth_getTransactionReceipt", ["0xabc"])["result"])
+
+    def test_latest_header_with_no_params(self):
+        self.lag("eth_getBlockByNumber", [])
+        self.assertEqual(self.sent[-1]["params"][0], hex(100))
+
+    def test_newer_block_by_hash_is_not_there(self):
+        def forward(req):
+            return {"jsonrpc": "2.0", "id": req["id"], "result": {"number": hex(105)}}
+        self.forward = forward
+        self.assertIsNone(self.lag("eth_getBlockByHash", ["0xabc", False])["result"])
+
+    def test_older_block_by_hash_is_there(self):
+        def forward(req):
+            return {"jsonrpc": "2.0", "id": req["id"], "result": {"number": hex(99)}}
+        self.forward = forward
+        self.assertEqual(self.lag("eth_getBlockByHash", ["0xabc", False])["result"], {"number": hex(99)})
 
     def test_other_methods_pass(self):
         self.assertEqual(self.lag("eth_sendRawTransaction", ["0x01"])["result"], "upstream")

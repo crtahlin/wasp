@@ -10,8 +10,9 @@ CONTROL is a JSON file read again whenever it changes:
   {"mode": "pass"}                    forward everything unchanged
   {"mode": "lag", "lag": N}           act as an endpoint N blocks behind:
                                       the head is the real head minus N,
-                                      newer blocks, receipts and logs are
-                                      not there, and "latest" means that head
+                                      newer blocks (by number or by hash),
+                                      receipts and logs are not there, and
+                                      "latest" means that head
   {"mode": "nocall-error"}            eth_call answers with an error; every
                                       other method is forwarded
   {"mode": "nocall-silent", "hold": S}
@@ -85,6 +86,8 @@ def apply_lag(req, h, forward):
         return result(rid, hex(h))
     if m in ("eth_getBlockByNumber", "eth_getHeaderByNumber"):
         tag = p[0] if p else "latest"
+        if not p:
+            p = ["latest", False]
         if is_latest(tag):
             p[0] = hex(h)
         elif tag_number(tag) is not None and tag_number(tag) > h:
@@ -110,6 +113,12 @@ def apply_lag(req, h, forward):
             if is_latest(tb) or (tag_number(tb) is not None and tag_number(tb) > h):
                 f["toBlock"] = hex(h)
         return forward(dict(req, params=[f]))
+    if m in ("eth_getBlockByHash", "eth_getHeaderByHash"):
+        resp = forward(req)
+        r = resp.get("result")
+        if r and r.get("number") and int(r["number"], 16) > h:
+            return result(rid, None)
+        return resp
     if m in ("eth_getTransactionReceipt", "eth_getTransactionByHash"):
         resp = forward(req)
         r = resp.get("result")
@@ -210,6 +219,18 @@ def main(argv):
     proxy = Proxy(upstream, Control(control), logpath)
     srv = ThreadingHTTPServer(("127.0.0.1", port), make_handler(proxy))
     srv.daemon_threads = True
+    # CONTROL is RUN/proxy/<node>.json; stop with the run (see chainctl.Watch).
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from chainctl import Watch
+
+    w = Watch(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(control))), "STOP"))
+
+    def watch():
+        while not w.stop():
+            time.sleep(2)
+        srv.shutdown()
+
+    threading.Thread(target=watch, daemon=True).start()
     srv.serve_forever()
     return 0
 

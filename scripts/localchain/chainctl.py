@@ -194,10 +194,42 @@ def setup(url, rundir):
         print(f"{os.path.basename(nd)} funded and staked in block {b}")
 
 
+class Watch:
+    """When a background loop of a run must stop: the run's STOP file
+    exists, the run directory is gone, or the run's anvil has not been
+    running for `grace` seconds (a step back restarts it, briefly)."""
+
+    def __init__(self, stopfile, grace=120):
+        self.stopfile = stopfile
+        self.rundir = os.path.dirname(os.path.abspath(stopfile))
+        self.grace = grace
+        self.dead_since = None
+
+    def anvil_alive(self):
+        try:
+            with open(os.path.join(self.rundir, "chain", "anvil.pid")) as f:
+                os.kill(int(f.read().strip()), 0)
+            return True
+        except (OSError, ValueError):
+            return False
+
+    def stop(self, now=None):
+        now = time.time() if now is None else now
+        if os.path.exists(self.stopfile) or not os.path.isdir(self.rundir):
+            return True
+        if self.anvil_alive():
+            self.dead_since = None
+            return False
+        if self.dead_since is None:
+            self.dead_since = now
+        return now - self.dead_since > self.grace
+
+
 def headers(url, out, stopfile):
     last = -1
+    w = Watch(stopfile)
     with open(out, "a", buffering=1) as f:
-        while not os.path.exists(stopfile):
+        while not w.stop():
             try:
                 n = head(url)
                 for b in range(last + 1, n + 1):
@@ -247,8 +279,9 @@ def roundcheck(url, rundir, length, stopfile):
     c = load_run(rundir)
     out = os.path.join(rundir, "roundcheck.tsv")
     k = first_boundary(rundir, length)
+    w = Watch(stopfile)
     with open(out, "a", buffering=1) as f:
-        while not os.path.exists(stopfile):
+        while not w.stop():
             b = k * length
             try:
                 if head(url) < b + length // 2 + 1:
