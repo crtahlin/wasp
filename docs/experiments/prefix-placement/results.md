@@ -21,6 +21,12 @@ the spec's rule the result counts as "Go, uncertain" until the model is
 rebuilt on the traced sequence; see "What steps B and C mean for the Phase 0
 decision". The cloud-volume claim stays in the spec (step C).
 
+**Gain by device class (step C extension, fio, doubling 0).** Reading the
+emulated prefix pattern instead of the sorted patterns was 1.7x to 2.3x faster
+on bench-2's SSD with buffered reads, about 10x under the cloud-volume cap and
+about 123x under the rough mechanical-drive cap (measured); see "Where prefix
+placement helps, by device class". NVMe was not measured.
+
 All times in the step A sections below are estimates from the drive model, not
 measurements on a mechanical drive; steps B and C label each number. The main
 tables use the datasheet values of the drive the spec names (see "Drive
@@ -215,9 +221,11 @@ What this shows:
 - For window 0, the model overstates the time about tenfold, because it
   charges a seek for every chunk that readahead already brought into memory.
 - The capped sort read about 33 GiB, more than the 18.4 GiB of shard files.
-  Hypothesis, not checked: each of the three sorted windows sweeps the shard
-  files once, and readahead pages of one sweep are evicted (15 GiB RAM) before
-  the next sweep needs them.
+  Hypothesis: each of the three sorted windows sweeps the shard files once,
+  and readahead pages of one sweep are evicted (15 GiB RAM) before the next
+  sweep needs them. The fio replay below is consistent with it (buffered, the
+  capped pattern read 34.5 to 35.0 GB from the device, the whole sort 19.9
+  GB), but it was not checked directly.
 - On this SSD the capped sort took 63 s to 67 s and window 0 took 43 s to 46 s
   (measured): sorting read more bytes with about 2.3 reads in flight, against
   16 to 19 for window 0.
@@ -266,10 +274,13 @@ mechanical-drive cap bound on bios, and the cloud cap bound on bandwidth.
 | 150 IOPS, 200 MB/s | 0 | 1,807.2 s | 1,968.1 s | 1,858.7 s | 160.8 s (8.6%) | bios, 148 to 149 per second |
 | 150 IOPS, 200 MB/s | 1,048,576 | 830.8 s | 899.2 s | 909.1 s | 78.3 s (8.9%) | bios, 135 to 142 per second |
 
-All runs returned HTTP 200. The traces under the caps show the same request
-sizes as step B (window 0: median 8 KiB, mean 115 to 140 KiB; capped: p90 4
-MiB). The window-0 runs under the 150 cap took slightly over 30 minutes each;
-all three were run.
+All runs returned HTTP 200. The first window-0 run under the 150 cap overlapped
+with a `/rchash` call that was not part of this work (depth 9, 12:03 to 12:10
+CET, 636,072 chunks), which shared the node's cap; that run was still the
+fastest of the three. The traces under the caps show the same request sizes as
+step B (window 0: median 8 KiB, mean 115 to 140 KiB; capped: p90 4 MiB). The
+window-0 runs under the 150 cap took slightly over 30 minutes each; all three
+were run.
 
 **Cloud-volume case.** The spec drops the cloud-volume claim if the whole sort
 fits the budget under the 3,000-IOPS cap at doublings 0 to 3. The node has no
@@ -286,6 +297,126 @@ store was measured.
 **Mechanical-drive cap (indicative only).** A cap has no seek time. Under it
 the capped sort took 13.8 to 15.2 min and window 0 30.1 to 32.8 min (measured),
 both far over 520 s at doubling 0.
+
+## Step C extension: read patterns replayed with fio
+
+Method: [measurement.md](measurement.md), "Step C extension". The patterns come
+from the same index copy as step B. The sorted patterns read the real offsets;
+**the prefix pattern is an emulation for SSDs only**: the analyzer's 576 run
+reads (7.4 to 16.4 MiB, 9.80 GB in total) placed at their simulated offsets in
+the existing shard files, one read outstanding. It says nothing about a
+mechanical drive, where the position of the runs decides the time.
+
+Direct reads of the sorted patterns are 2,348,652 reads widened to whole 4 KiB
+pages, 18.83 GB; buffered reads are the unaligned chunk reads, 9.21 GB
+(calculated from the I/O logs). The node kept running without a cap; its reads
+during each run were at most 3.7 MB without a cap and at most 0.53 GB under
+the caps (measured, `/proc/<pid>/io`), except in the runs marked below.
+
+**Table: fio replay wall time, bench-2 SSD, no cap (measured)**
+
+| Pattern | I/O | Run 1 | Run 2 | Run 3 | Mean | Spread |
+|---|---|---|---|---|---|---|
+| Whole sort, depth 8 | direct | 213.6 s | 213.6 s | 223.8 s | 217.0 s | 10.2 s (4.7%) |
+| Capped sort, depth 8 | direct | 150.1 s | 150.8 s | 167.2 s | 156.0 s | 17.1 s (11.0%) |
+| Prefix emulation, depth 1 | direct | 9.9 s | 8.6 s | 19.7 s | 12.8 s | 11.1 s (87%) |
+| Whole sort, depth 8 | buffered | 16.2 s | 35.7 s | 15.3 s | 22.4 s | 20.4 s (91%) |
+| Capped sort, depth 8 | buffered | 29.8 s | 28.8 s | 28.4 s | 29.0 s | 1.5 s (5.1%) |
+| Prefix emulation, depth 1 | buffered | 12.7 s | 12.6 s | 13.2 s | 12.8 s | 0.7 s (5.1%) |
+
+The two large spreads come from one slow run each, with the node reading less
+than 1 MB during them, so the shared volume, not the node, is the likely cause
+(hypothesis). Buffered, the device read 19.9 GB for the whole sort and 34.5 to
+35.0 GB for the capped sort (measured, `/proc/diskstats`), the same pattern
+as the sampler's traces in step B: readahead reads the shard files once for
+the whole sort and about three times for the three capped windows.
+
+**Table: fio replay wall time under the cloud-volume cap, 3,000 IOPS and 125
+MB/s, direct reads (measured)**
+
+| Pattern | Run 1 | Run 2 | Run 3 | Mean | Spread | Bound by |
+|---|---|---|---|---|---|---|
+| Whole sort, depth 8 | 802.9 s | 802.2 s | 821.0 s | 808.7 s | 18.8 s (2.3%) | 3,000 reads per second |
+| Capped sort, depth 8 | 784.8 s | 801.2 s | 838.3 s | 808.1 s | 53.5 s (6.6%) | 3,000 reads per second |
+| Prefix emulation, depth 1 | 78.9 s | 78.9 s | 78.9 s | 78.9 s | 0.0 s (0.0%) | 125 MB/s |
+
+The whole-sort runs in the table are the second to fourth. The first, 1,022.2
+s, is left out: during it a `/rchash` call that was not part of this work ran
+on the node (at depth 9, 15:10 to 15:11 CET) and read 28.4 GB.
+
+**Table: fio replay wall time under the mechanical-drive cap, 150 IOPS and 200
+MB/s, direct reads (measured)**
+
+| Pattern | Run 1 | Run 2 | Run 3 | Mean | Spread | Bound by |
+|---|---|---|---|---|---|---|
+| Whole sort, depth 8 | 15,669.3 s (4.35 h) | not run | not run | | | 150 reads per second |
+| Capped sort, depth 8 | stopped at 1,800 s | not run | not run | | | 150 reads per second |
+| Prefix emulation, depth 1 | 127.4 s | 127.4 s | 127.4 s | 127.4 s | 0.0 s (0.0%) | 150 bios per second |
+
+One run took more than 30 minutes, so the whole sort was run once. The capped
+sort was stopped by fio's `--runtime` after 1,800 s, having read 269,895 of its
+2,348,652 reads at 149.9 per second (measured); at that rate the whole pattern
+takes about 15,664 s, 4.35 h (calculated). Under this cap the order of the
+reads does not matter, so both sorts take the read count divided by 150. A 16
+MiB direct read reaches the block layer as about 32 bios (18,500 to 20,000
+device requests per prefix run, measured), so the prefix pattern is bound by
+the same 150 per second. During the whole-sort run two `/rchash` calls that
+were not part of this work ran on the node (depth 9, at 18:12 and 21:14 CET)
+and read 47.0 GB in total, uncapped; the run took 0.1% longer than 2,348,652 /
+150 (calculated).
+
+**Table: speedup of the prefix emulation, ratio of mean wall times
+(calculated)**
+
+| Condition | I/O | Against the whole sort | Against the capped sort (today's default at the window cap) |
+|---|---|---|---|
+| No cap | direct | 17.0x | 12.2x |
+| No cap | buffered | 1.7x | 2.3x |
+| Cloud-volume cap | direct | 10.3x | 10.2x |
+| Mechanical-drive cap | direct | 123x | 123x (capped sort extrapolated) |
+
+With the slow outlier runs left out, the uncapped ratios are 21.5x and 15.2x
+(direct) and 1.3x and 2.3x (buffered), from the medians (calculated).
+
+**Table: does the whole sort's read time fit the sample budgets? (measured
+read time only; the sampler adds the index walk and hashing)**
+
+| Condition | I/O | Whole sort | Fits 210 s | Fits 520 s |
+|---|---|---|---|---|
+| No cap | direct | 213.6 s to 223.8 s | no | yes |
+| No cap | buffered | 15.3 s to 35.7 s | yes | yes |
+| Cloud-volume cap | direct | 802.2 s to 821.0 s | no | no |
+| Mechanical-drive cap | direct | 15,669.3 s, one run | no | no |
+
+## Where prefix placement helps, by device class
+
+All of this is for one neighbourhood at doubling 0 on bench-2 (2.35 million
+chunks, 9.8 GB wanted).
+
+- **SSD, no cap (bench-2's volume, measured).** With buffered reads, as the
+  sampler does them, the prefix pattern is 1.7x faster than the whole sort and
+  2.3x faster than the capped sort (fio). Every pattern fits both budgets; the
+  measured `/rchash` took 43 s to 67 s. Prefix placement brings little here.
+  With direct reads, where readahead cannot help, it is 17x and 12x faster.
+- **Cloud volume, 3,000 IOPS and 125 MB/s (measured with a cap).** One read
+  per chunk is bound by the IOPS: about 800 s for either sort, missing both
+  budgets, against 79 s for the prefix pattern, about 10x. The sampler's own
+  buffered reads did better than direct reads because readahead merges them
+  (`/rchash` 252 s to 305 s, step C), but still missed 210 s. Of the SSD-class
+  conditions, this is where prefix placement helps most.
+- **Mechanical-drive cap, 150 IOPS and 200 MB/s (measured with a cap,
+  indicative only).** One read per chunk at 150 per second takes 4.35 h for
+  either sort, against 127 s for the prefix pattern, about 123x. A cap has no
+  seek, so this shows the cost of the request count alone; the step A drive
+  model and the mechanical-drive bullet below cover position.
+- **NVMe.** Not measured here.
+- **Mechanical drive, from the step A model (estimate, HUH721008ALE600
+  datasheet).** At doubling 0 the whole sort takes 103 s to 120 s and the
+  prefix layout 50 s to 55 s (about 2x); at doubling 3 the whole sort takes
+  11.5 to 11.8 min and the prefix layout 51 s to 56 s (12x to 14x), and only
+  the prefix layout fits the budgets. Step B shows that the model's request
+  counts are not what the kernel issues (see "Step B"); the sweep times agree
+  within about 10%.
 
 ## What steps B and C mean for the Phase 0 decision
 
