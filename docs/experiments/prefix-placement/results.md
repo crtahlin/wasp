@@ -14,8 +14,9 @@ both at every parameter. The spec's full Go also needs step B
 request counts and sizes within about 20%; step B has not run yet.
 
 All times below are estimates from the drive model, not measurements on a
-mechanical drive. Three of the model's drive parameters are assumptions (see
-"Limits").
+mechanical drive. The main tables use the datasheet values of the drive the
+spec names (see "Drive parameters"); the run with the analyzer's default
+parameter range gave the same decision and is kept at the end.
 
 ## Input
 
@@ -36,6 +37,25 @@ The analysis read 2,348,458 chunkBin entries in the neighbourhood, for
 2,332,442 distinct chunks in 247 batches (calculated from the copy). The
 batch-balance filter is not applied, so the counts are an upper bound.
 
+## Drive parameters
+
+From the OEM specification of the Ultrastar DC HC510 (formerly He10),
+model HUH721008ALE600, 8 TB. The specification gives no full-stroke seek and no
+inner-edge rate; those two stay assumptions.
+
+**Table: drive model parameters used for the main tables**
+
+| Parameter | Fast end | Slow end | Basis |
+|---|---|---|---|
+| Spindle speed | 7,200 rpm | 7,200 rpm | datasheet |
+| Track-to-track seek, read | 0.22 ms | 0.25 ms | datasheet, typical and max |
+| Average seek, read | 8.0 ms | 10.0 ms | datasheet, typical and max |
+| Full-stroke seek | 16 ms | 20 ms | assumption, twice the average |
+| Outer-edge transfer rate | 225 MB/s | 225 MB/s | datasheet, typical sustained rate of the 8 TB model |
+| Inner-edge transfer rate | 112 MB/s | 112 MB/s | assumption, half the outer rate |
+
+The datasheet's command overhead (0.2 ms per read) is not modelled.
+
 ## Modelled sample time
 
 Each range runs from the fast parameter set to the slow one, with the index
@@ -44,7 +64,17 @@ FIEMAP mapping; doublings 1 to 3 scale the measured offsets (extrapolated, as
 the spec describes).
 
 **Table: modelled sample time per read strategy and doubling, bench-2
-neighbourhood, 7,200 rpm drive model (estimate)**
+neighbourhood, HUH721008ALE600 datasheet parameters (estimate)**
+
+| Doubling | Unsorted | Capped sort | Whole sort | Prefix layout |
+|---|---|---|---|---|
+| 0, measured, FIEMAP mapping | 2.6 h to 2.7 h | 256 s to 275 s | 103 s to 120 s | 50 s to 55 s |
+| 1, extrapolated | 3.0 h to 3.3 h | 454 s to 473 s | 179 s to 195 s | 51 s to 56 s |
+| 2, extrapolated | 3.0 h to 3.5 h | 13.8 min to 14.1 min | 352 s to 368 s | 51 s to 56 s |
+| 3, extrapolated | 3.1 h to 3.7 h | 24.1 min to 24.5 min | 11.5 min to 11.8 min | 51 s to 56 s |
+
+**Table: the same, with the analyzer's default parameter range (average seek 4
+to 8 ms, outer rate 250 to 150 MB/s, other values assumed) (estimate)**
 
 | Doubling | Unsorted | Capped sort | Whole sort | Prefix layout |
 |---|---|---|---|---|
@@ -63,16 +93,17 @@ neighbourhood, 7,200 rpm drive model (estimate)**
 What the numbers say:
 
 - On this single node at doubling 0, the whole-neighbourhood sort already fits
-  both budgets (95 s to 165 s). Prefix placement roughly halves that, but it is
-  not needed at doubling 0.
+  both budgets (103 s to 120 s). Prefix placement roughly halves that, but it
+  is not needed at doubling 0.
 - The whole sort's cost grows with the store, because the wanted chunks spread
-  over more of the drive: it straddles 210 s at doubling 1, straddles 520 s at
-  doubling 2, and misses both at doubling 3.
-- The prefix layout stays at about 47 s to 79 s at every doubling, because it
+  over more of the drive: it still fits both budgets at doubling 1, misses
+  210 s at doubling 2, and misses both at doubling 3.
+- The prefix layout stays at about 51 s to 56 s at every doubling, because it
   reads 576 runs of about 16 MiB whatever the size of the store
   (calculated).
 - The capped sort (today's `sampler-sort-window` at its cap) misses 210 s from
-  doubling 0 and 520 s from doubling 1 or 2.
+  doubling 0 and 520 s from doubling 2.
+- The datasheet values narrow the ranges but do not change the decision.
 
 ## Read sequences
 
@@ -95,10 +126,10 @@ through 168.2 KiB of gaps in total (calculated).
 
 ## Limits
 
-- **Model, not measurement.** No mechanical drive was used. The track-to-track
-  seek, the full-stroke seek and the inner-edge transfer rate are assumptions
-  (see measurement.md); the drive named in the spec, HUH721008ALE600, has not
-  been checked against them.
+- **Model, not measurement.** No mechanical drive was used. The full-stroke
+  seek and the inner-edge transfer rate are assumptions; the other drive
+  values come from the HUH721008ALE600 specification. Command overhead is not
+  modelled.
 - **One node, one neighbourhood.** The doublings above 0 are extrapolated from
   this one store by scaling offsets; no doubling 1, 2 or 3 store was measured.
 - **Prefix column is optimistic.** Reserve chunks first stored as cache keep
