@@ -225,6 +225,11 @@ type command struct {
 	cfgFile          string
 	homeDir          string
 	isWindowsService bool
+
+	// nukeCountdown and nukeDeviceOf replace the 10-second wait and the
+	// device reader of bee db nuke in tests. Nil uses the real ones.
+	nukeCountdown func()
+	nukeDeviceOf  func(path string) (uint64, error)
 }
 
 type option func(*command)

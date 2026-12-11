@@ -43,7 +43,7 @@ func (c *command) initDBCmd() {
 
 	dbExportCmd(cmd)
 	dbImportCmd(cmd)
-	dbNukeCmd(cmd)
+	c.dbNukeCmd(cmd)
 	dbInfoCmd(cmd)
 	dbCompactCmd(cmd)
 	dbValidateCmd(cmd)
@@ -769,7 +769,7 @@ func dbImportPinningCmd(cmd *cobra.Command) {
 	cmd.AddCommand(c)
 }
 
-func dbNukeCmd(cmd *cobra.Command) {
+func (c *command) dbNukeCmd(cmd *cobra.Command) {
 	const (
 		optionNameForgetOverlay = "forget-overlay"
 		optionNameForgetStamps  = "forget-stamps"
@@ -780,7 +780,7 @@ func dbNukeCmd(cmd *cobra.Command) {
 		stamperstore = "stamperstore"
 	)
 
-	c := &cobra.Command{
+	nc := &cobra.Command{
 		Use:   "nuke",
 		Short: "Nuke the DB so that bee resyncs all data next time it boots up.",
 		RunE: func(cmd *cobra.Command, args []string) (err error) {
@@ -812,19 +812,38 @@ func dbNukeCmd(cmd *cobra.Command) {
 				return errors.New("no data-dir provided")
 			}
 
+			// The decision whether a split store may be nuked is made before
+			// the countdown, so a refusal does not wait, and before anything
+			// is removed (wasp #893).
+			localstoreNuke, err := storer.NewLocalstoreNuke(filepath.Join(dataDir, localstore), storer.NukeOptions{
+				Logger:   logger,
+				DeviceOf: c.nukeDeviceOf,
+			})
+			if err != nil {
+				return err
+			}
+
 			logger.Warning("starting to nuke the DB with data-dir", "path", dataDir)
 			logger.Warning("this process will erase all persisted chunks in your local storage")
 			logger.Warning("it will NOT discriminate any pinned content, in case you were wondering")
 			logger.Warning("you have another 10 seconds to change your mind and kill this process with CTRL-C...")
-			time.Sleep(10 * time.Second)
+			if c.nukeCountdown != nil {
+				c.nukeCountdown()
+			} else {
+				time.Sleep(10 * time.Second)
+			}
 			logger.Warning("proceeding with database nuke...")
 
-			dirsToNuke := []string{localstore, kademlia}
-			for _, dir := range dirsToNuke {
-				err = removeContent(filepath.Join(dataDir, dir))
-				if err != nil {
-					return fmt.Errorf("delete %s: %w", dir, err)
-				}
+			// The drive can be unmounted during the countdown: check again
+			// before the first removal.
+			if err := localstoreNuke.Check(); err != nil {
+				return err
+			}
+			if err := localstoreNuke.Remove(); err != nil {
+				return fmt.Errorf("delete %s: %w", localstore, err)
+			}
+			if err := removeContent(filepath.Join(dataDir, kademlia)); err != nil {
+				return fmt.Errorf("delete %s: %w", kademlia, err)
 			}
 
 			forgetOverlay, err := cmd.Flags().GetBool(optionNameForgetOverlay)
@@ -875,12 +894,12 @@ func dbNukeCmd(cmd *cobra.Command) {
 			return nil
 		},
 	}
-	c.Flags().String(optionNameDataDir, "", "data directory")
-	c.Flags().String(optionNameVerbosity, "trace", "verbosity level")
-	c.Flags().Duration(optionNameSleepAfter, time.Duration(0), "time to sleep after the operation finished")
-	c.Flags().Bool(optionNameForgetOverlay, false, "forget the overlay and deploy a new chequebook on next boot-up")
-	c.Flags().Bool(optionNameForgetStamps, false, "forget the existing stamps belonging to the node. even when forgotten, they will show up again after a chain resync")
-	cmd.AddCommand(c)
+	nc.Flags().String(optionNameDataDir, "", "data directory")
+	nc.Flags().String(optionNameVerbosity, "trace", "verbosity level")
+	nc.Flags().Duration(optionNameSleepAfter, time.Duration(0), "time to sleep after the operation finished")
+	nc.Flags().Bool(optionNameForgetOverlay, false, "forget the overlay and deploy a new chequebook on next boot-up")
+	nc.Flags().Bool(optionNameForgetStamps, false, "forget the existing stamps belonging to the node. even when forgotten, they will show up again after a chain resync")
+	cmd.AddCommand(nc)
 }
 
 func removeContent(path string) error {

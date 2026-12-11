@@ -152,7 +152,13 @@ same check, before anything is created under the sharky path.
   subvolumes or two LVM volumes on one disk count as two devices and get a
   split record. A bind mount shares its source's number.
 - **Windows.** There are no device numbers, so the device rules and the split
-  record do not exist there; only the record and shard rules apply.
+  record do not exist there; only the record and shard rules apply. For the
+  chunk store on another drive, a directory symbolic link (`mklink /D`) and a
+  directory junction (`mklink /J`) are both supported; `bee db nuke` keeps
+  either and empties its target. A drive mounted at the sharky folder itself
+  is reported by Windows the same way as a junction, so nuke treats it as one;
+  that case is not tested. If nuke cannot resolve where such a folder points,
+  it stops with an error before removing anything.
 
 A node that never split its stores gets no record and is never refused. It
 logs the one extra line at start.
@@ -256,10 +262,164 @@ delete `indexstore/.storage-split`, run `bee db nuke` and let the node resync.
 
 ## `bee db nuke` on a split node
 
-`bee db nuke` does not know about split stores yet (planned in
-[#893](https://github.com/crtahlin/wasp/issues/893)). With a link it removes the
-link and leaves the shard files on the drive; with a direct mount it can stop
-halfway. Until that is built, follow "`bee db nuke` on a split node" in the
-[spec](../experiments/prefix-placement/spec.md): empty the link's target (or
-the drive, after unmounting it) completely, run nuke, then recreate the link
-or mount point.
+From the build with [#893](https://github.com/crtahlin/wasp/issues/893),
+`bee db nuke` knows about split stores. Stop the node first, as always.
+
+What it does with `localstore/sharky`:
+
+- **A symbolic link** is kept, and the directory it points at is emptied,
+  hidden entries such as `.DIRTY` included. The drive's directory stays, with
+  its owner and permissions.
+- **A mount point**, that is, a directory on another device than `localstore`,
+  is kept and emptied the same way. A Btrfs subvolume at that path has its own
+  device number, so it is treated as a mount point too.
+- **A plain directory** is removed, as before.
+
+**Nuke never empties a directory that holds anything except chunk-store
+files.** Before the countdown, and again after it, nuke reads the top level of
+the directory it would empty. It empties it only when every entry there is one
+of these:
+
+- the chunk store's own files: `shard_NNN`, `free_NNN`, `.DIRTY`, and
+  `layout` and `layout.tmp` (written by the planned prefix placement mode);
+- operating-system metadata files: `.DS_Store`, `Thumbs.db`, `desktop.ini`;
+  these are removed with the chunk store;
+- the file system's own directories at a mount root: `lost+found`,
+  `System Volume Information`, `$RECYCLE.BIN`; these are left in place.
+
+An empty directory passes. Anything else, for example a `keys` or
+`localstore` directory, an `.ssh` directory or any unknown file, makes nuke
+refuse, with or without a split record, before it removes anything. The
+message lists up to five of the unexpected entries. Check the directory; if it
+really is the chunk store and nothing else, empty it by hand with
+`find <target> -mindepth 1 -delete`, using the directory the message names,
+then run nuke again.
+
+This is stricter than the design in the spec, which says nuke empties the
+target. A link pointing at the wrong directory, such as another node's data
+directory or a home directory, would otherwise have that directory emptied.
+Stock Bee only ever removed the link.
+
+For a mount point at the sharky path, this content rule is the only guard:
+the directory nuke empties is the sharky path itself, so there is no location
+to compare. Do not weaken the rule.
+
+Mount nothing under the target: a mounted directory there is an entry nuke
+does not expect, so nuke refuses.
+
+**Use a subdirectory of the drive, not the root of a volume.** A Windows drive
+root such as `D:\` is refused as the root of a file system. A macOS volume
+root under `/Volumes` holds `.fseventsd`, `.Spotlight-V100` and `.Trashes`,
+which are not on the list, so it is refused too. The recommended layout is a
+subdirectory such as `bee-sharky`.
+
+Right before it empties the directory, nuke checks that it is still the same
+directory it examined (same file identity) and has not been replaced by a
+symbolic link. If it has, nuke stops with an error and removes nothing from
+it. It then checks every entry again, all of them first and then each one
+right before removing it: a removable entry must still be a regular file and
+is removed on its own, never with its contents. On anything else nuke stops at
+once, removes nothing more and names the entry.
+
+Nuke removes `indexstore` first, and with it the split record, and empties the
+chunk store last. A nuke that stops halfway therefore leaves no record behind;
+run it again with the drive mounted and it finishes the job.
+
+`--forget-overlay` and `--forget-stamps` mean what they meant before.
+
+**A link to the wrong place.** Independently of the contents, nuke refuses,
+with or without a split record, before the countdown and before removing
+anything, when the link resolves to a file instead of a directory, to the
+root of the file system, to the data directory or anything inside it (such as
+`localstore`, `indexstore` or `keys`), or to a directory that holds the data
+directory. It compares file identity, not path spelling, so a second name for
+the same directory (other letter case on a case-insensitive file system, a
+macOS firmlink, a bind mount, a junction) is caught too. Point the link at a
+directory that holds only the chunk store, or remove the link, and run nuke
+again.
+
+This refusal applies even without a split record, so it also changes what
+nuke does on a node that was never split: a link into the data directory used
+to be removed (stock Bee only ever removed the link), and now nuke refuses
+and removes nothing.
+
+**A link that points at nothing, on a node without a split record** (for
+example an old split node whose drive is missing): nuke keeps the link, logs a
+warning naming the directory it could not empty, carries on with the rest and
+exits with status 0. When the drive returns, empty that directory before the
+next start:
+
+```
+find <target> -mindepth 1 -delete
+```
+
+Use the directory the warning names, not the link: `find` does not follow a
+link given as its starting point, so on the link it deletes nothing.
+
+### When nuke refuses
+
+When `indexstore/.storage-split` exists, nuke checks the chunk store before the
+10-second countdown and refuses, removing nothing, unless all three hold:
+
+- the sharky path resolves (it is not a link that points at nothing);
+- what it resolves to is not on the device of `indexstore`;
+- it holds all 32 `shard_NNN` files.
+
+It repeats the check after the countdown, before it removes anything, because
+the drive can be unmounted while it waits. A refusal exits with status 1. The
+message names the record file, the sharky path, what it resolves to and the
+test that failed, for example:
+
+```
+refusing to nuke: indexstore/.storage-split records that the chunk store is on
+a separate device, but /var/lib/bee/localstore/sharky (resolved to
+/mnt/hdd1/bee-sharky) is a dangling link; mount the chunk-store drive and run
+nuke again, or if the drive is gone for good, follow 'If the drive is gone for
+good' in the operator documentation (tidy the link or fstab line, delete
+indexstore/.storage-split, then nuke)
+```
+
+The remedy: mount the drive and run nuke again. If the drive is gone for good,
+follow "If the drive is gone for good" above; without the split record the
+refusal does not apply.
+
+One case the check does not fully cover: a link to the mount root (not
+recommended). If the node was once started without the drive on a build
+without the start-up check, or on stock Bee after a rollback, that start wrote
+`.DIRTY` and 32 empty shard files into the bare mount point. If that mount
+point is not on the device of `indexstore`, a later nuke with the drive
+missing passes and empties the bare mount point instead of the drive. The
+drive is not touched, so no data is lost, but when it returns it still holds
+the old shard files with no index: empty it completely
+(`find /mnt/hdd1 -mindepth 1 -delete`) before the next start.
+
+### On builds before this change
+
+Older builds, and stock Bee, remove the link and leave the shard files on the
+drive, and on a direct mount can stop halfway. Deleting the files by hand is
+not enough: nuke also clears the state store's record of which intervals were
+already synced, and without that the node would not pull the history again
+(inferred from the code, not tested).
+On such a build, nuke a split node as follows. These steps are not tested here.
+
+With the recommended link:
+
+1. Stop the node.
+2. Empty the link's target completely:
+   `find "$(readlink -f /var/lib/bee/localstore/sharky)" -mindepth 1 -delete`.
+3. Run `bee db nuke` with the flags you would use anyway (`--forget-overlay`
+   or `--forget-stamps`). It removes the link, `indexstore`, the peer list and
+   the state store keys.
+4. Recreate the link to the (now empty) target.
+5. Start the node.
+
+With a direct mount:
+
+1. Stop the node.
+2. Unmount the drive.
+3. Run `bee db nuke` with the flags you want. The empty mount point is then an
+   ordinary directory and is removed normally.
+4. Recreate the mount point directory and mount the drive.
+5. Empty it completely:
+   `find /var/lib/bee/localstore/sharky -mindepth 1 -delete`.
+6. Start the node.
