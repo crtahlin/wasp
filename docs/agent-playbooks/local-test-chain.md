@@ -185,8 +185,11 @@ In the run directory:
 
 - `noticed_commit`, `noticed_reveal`, `noticed_claim`: the block the node
   logged on "entered new phase" (its own estimate), the phase block and the
-  contract's phase at that block, and the real head when the line was
-  written. A node one block ahead of the real head shows here.
+  contract's phase at that block, and `head=`: the highest block the header
+  recorder had seen when the line was written. The recorder polls every
+  50 ms and then fetches the header, so it can trail the chain by a
+  fraction of a block: `head=` one below the logged block does not by itself
+  show that the node was ahead of the chain.
 - `commit`, `reveal`, `claim`: block, phase block, contract phase, status
   and revert error of each transaction.
 - `played`: a commit mined successfully in that round.

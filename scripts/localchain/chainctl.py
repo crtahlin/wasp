@@ -48,7 +48,7 @@ SEL_APPROVE = "0x095ea7b3"  # approve(address,uint256)
 SEL_TRANSFER = "0xa9059cbb"  # transfer(address,uint256)
 SEL_BALANCE_OF = "0x70a08231"  # balanceOf(address)
 
-TX_KIND = {SEL_COMMIT: "commit", SEL_REVEAL: "reveal", SEL_CLAIM: "claim"}
+TX_KIND = {SEL_COMMIT: "commit", SEL_REVEAL: "reveal", SEL_CLAIM: "claim", SEL_SET_SAMPLE_MAX: "setSampleMaxValue"}
 
 # Custom errors of Redistribution and StakeRegistry v0.9.4, and Solidity's
 # Panic, which a checked subtraction below zero raises.
