@@ -121,6 +121,7 @@ type strategyResult struct {
 	name      string
 	stats     seqStats
 	devReqs   int
+	devSizes  dist  // sizes of the device requests, after page alignment and the page cache
 	unmapped  int64 // bytes served without device I/O: holes and unwritten extents
 	cached    int   // reads served wholly from pages read earlier in the sequence
 	trimmed   int   // reads of which some pages were already read
@@ -307,6 +308,7 @@ func writeScenario(w io.Writer, sc scenario, budgets []float64) {
 	for _, r := range sc.results {
 		fmt.Fprintf(w, "%s:\n", r.name)
 		fmt.Fprintf(w, "- request sizes: %s\n", fmtDist(r.stats.sizes))
+		fmt.Fprintf(w, "- device request sizes: %s; device bytes %s\n", fmtDist(r.devSizes), fmtBytes(int64(r.devSizes.mean*float64(r.devSizes.n))))
 		fmt.Fprintf(w, "- forward gaps in one shard: %s\n", fmtDist(r.stats.gaps))
 		hist := make([]string, 0, len(gapBuckets))
 		for i, b := range gapBuckets {

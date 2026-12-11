@@ -222,6 +222,10 @@ func TestAnalyze(t *testing.T) {
 		if p.stats.requests >= len(ds.items)/10 {
 			t.Fatalf("%s: prefix layout issued %d requests for %d chunks", sc.title, p.stats.requests, len(ds.items))
 		}
+		// The device request sizes describe the requests that were modelled.
+		if p.devSizes.n != p.devReqs || u.devSizes.n != u.devReqs || u.devSizes.min <= 0 {
+			t.Fatalf("%s: device request sizes do not match the device requests", sc.title)
+		}
 		// The prefix queued variant equals the one-outstanding variant.
 		if p.preds[0].seconds != p.preds[1].seconds {
 			t.Fatalf("%s: prefix layout queued %v != one outstanding %v", sc.title, p.preds[1].seconds, p.preds[0].seconds)
@@ -240,7 +244,7 @@ func TestAnalyze(t *testing.T) {
 		writeScenario(&buf, sc, cfg.budgets)
 	}
 	out := buf.String()
-	for _, want := range []string{"EXTRAPOLATED", "calculated from the index copy", "| whole sort |", "Fits 520 s", "gap histogram", "Cached reads"} {
+	for _, want := range []string{"EXTRAPOLATED", "calculated from the index copy", "| whole sort |", "Fits 520 s", "gap histogram", "Cached reads", "device request sizes"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("report lacks %q:\n%s", want, out)
 		}

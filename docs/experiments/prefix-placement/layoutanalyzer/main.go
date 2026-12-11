@@ -110,11 +110,12 @@ func run(args []string, out io.Writer) error {
 		fioDir     = fs.String("fio-dir", "", "if set, write fio iolog files of the measured sequences here")
 		fioShards  = fs.String("fio-shard-dir", "sharky", "shard file directory named in the fio iolog files")
 		hidePrefix = fs.Bool("hide-prefix", false, "do not print the neighbourhood prefix, so the report can go into the repository (rule 10)")
+		tracePath  = fs.String("trace", "", "replay a block trace instead: a file of device requests, one \"<position> <bytes>\" per line in issue order (step B); -index and the neighbourhood flags are then not used")
 	)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if *indexDir == "" || *prefixHex == "" || *depth == 0 {
+	if *tracePath == "" && (*indexDir == "" || *prefixHex == "" || *depth == 0) {
 		fs.Usage()
 		return errors.New("-index, -prefix and -depth are required")
 	}
@@ -127,14 +128,18 @@ func run(args []string, out io.Writer) error {
 	if *extentSlot <= 0 || *shards <= 0 || *window < 0 || *maxRunGap < 0 || *page < 0 || *queueDepth < 1 {
 		return errors.New("-extent-slots, -shards and -queue-depth must be positive; -window, -max-run-gap and -page not negative")
 	}
-	prefix, err := parseAddr(*prefixHex)
-	if err != nil {
-		return fmt.Errorf("-prefix: %w", err)
-	}
-	var overlay []byte
-	if *overlayHex != "" {
-		if overlay, err = parseAddr(*overlayHex); err != nil {
-			return fmt.Errorf("-overlay: %w", err)
+	var (
+		prefix, overlay []byte
+		err             error
+	)
+	if *tracePath == "" {
+		if prefix, err = parseAddr(*prefixHex); err != nil {
+			return fmt.Errorf("-prefix: %w", err)
+		}
+		if *overlayHex != "" {
+			if overlay, err = parseAddr(*overlayHex); err != nil {
+				return fmt.Errorf("-overlay: %w", err)
+			}
 		}
 	}
 
@@ -184,6 +189,19 @@ func run(args []string, out io.Writer) error {
 			f.set(&cfg.drives[i], v[i]*f.scale)
 			cfg.drives[i].rpm = *rpm
 		}
+	}
+	if *tracePath != "" {
+		f, err := os.Open(*tracePath)
+		if err != nil {
+			return err
+		}
+		reqs, err := parseTrace(f, cfg.fiemapBase)
+		_ = f.Close()
+		if err != nil {
+			return fmt.Errorf("-trace: %w", err)
+		}
+		writeTraceReport(out, filepath.Base(*tracePath), reqs, cfg.drives, cfg.queueDepth)
+		return nil
 	}
 	if *fiemapPath != "" {
 		f, err := os.Open(*fiemapPath)
@@ -384,6 +402,11 @@ func evaluate(name string, reqs []fileReq, m mapper, cfg config, oneOutstanding 
 	res := deviceReqs(reqs, m, cfg.page)
 	dev := res.reqs
 	r.devReqs, r.unmapped, r.cached, r.trimmed = len(dev), res.noIO, res.cached, res.trimmed
+	devSizes := make([]int64, len(dev))
+	for i, d := range dev {
+		devSizes[i] = d.n
+	}
+	r.devSizes = newDist(devSizes)
 	for _, d := range cfg.drives {
 		qd1 := serviceQD1(d, dev)
 		r.preds = append(r.preds, prediction{drive: d.name, queue: "1 outstanding", seconds: qd1})
