@@ -1,0 +1,257 @@
+# Local test chain
+
+A private chain on one machine, with a chosen block time and a chosen round
+length, the real storage-incentive contracts and N staked wasp nodes. It is
+test tooling for the chain-profile work (issue
+[#913](https://github.com/crtahlin/wasp/issues/913), specified in
+`docs/experiments/chain-profile/spec.md`, section 14). The scripts are in
+`scripts/localchain/`.
+
+Terms used below:
+
+- **Round length** (`L`): the number of blocks in one lottery round. The
+  contracts call it `ROUND_LENGTH`. Gnosis uses 152.
+- **Phase block**: the position of a block inside its round, `block % L`.
+- **Contract round**: `block / L` with the deployed `L`. A node with a
+  different length compiled in counts rounds differently; the scripts always
+  report the contract's round.
+
+## What it builds
+
+| Part | What | Default |
+|---|---|---|
+| Chain | anvil (from Foundry) on `127.0.0.1`, chain ID 12345, gas limit 17,000,000, transactions ordered by fee, started at block 0 | 1 s blocks |
+| Contracts | Built inside the `ethersphere/bee-localchain:0.9.4` image from its sources (storage-incentives commit `169795d6ac31034d439efde58b4d169b5f8ea089`, which matches `go-storage-incentives-abi` v0.9.4), then deployed with the image's own deploy scripts | `L` = 152 |
+| Nodes | wasp nodes with fresh keys, funded and staked by the scripts, network ID 4242 | 2 nodes |
+| Endpoint per node | a small proxy (`rpcproxy.py`) between each node and anvil, so endpoint faults can be switched on without a restart | passes everything |
+
+The default run (1 s blocks, 152-block rounds, v0.9.4 contracts) follows the
+same steps as the private chain on `bench-1` that earlier specs used, so
+results stay comparable. The differences are listed under "Deviations from
+production".
+
+## Before you start
+
+- Docker, Foundry (`anvil`, `cast`), Go, Python 3 and `nc`.
+- The image: `docker pull ethersphere/bee-localchain:0.9.4`.
+- The first build downloads the Solidity compiler 0.8.19 (a few MB) into
+  `~/.cache/wasp-localchain/hardhat`; later builds are offline.
+- A wasp binary built for loopback clusters:
+
+  ```bash
+  make binary REACHABILITY_OVERRIDE_PUBLIC=true
+  ```
+
+  Without it, pushsync never stores on a peer, because on loopback the node
+  never considers itself publicly reachable.
+- **Check the host first.** The scripts refuse to start with less than 4 GB
+  of memory available (`LC_MIN_FREE_MB`). One anvil and two nodes are light,
+  but do not start a run while a measurement runs elsewhere on the same host,
+  and never run two of these chains at once. On a bench host, follow
+  `docs/agent-playbooks/test-bench.md` as well.
+
+## Commands
+
+Everything is `scripts/localchain/localchain.sh COMMAND`, configured by
+environment variables:
+
+| Variable | Meaning | Default |
+|---|---|---|
+| `LC_BLOCK_TIME` | seconds per block, fractions allowed (0.25, 1, 2, 5, 12) | 1 |
+| `LC_ROUND_LENGTH` | `L` compiled into the contracts, 32 to 65535 | 152 |
+| `LC_NODES` | number of nodes | 2 |
+| `LC_BIN` | the wasp binary | required for nodes |
+| `LC_RUN` | run directory | `~/.cache/wasp-localchain/runs/<UTC time>` |
+| `LC_PORT` | anvil port; node `i` uses `LC_PORT+10i+88` (API), `+89` (p2p), `+90` (its proxy) | 19545 |
+| `LC_RESERVE`, `LC_UPLOAD_KB` | reserve capacity of each node, data uploaded to fill it | 4096 chunks, 10240 KB |
+
+| Command | What it does |
+|---|---|
+| `start` | `up`, then `nodes` |
+| `up` | checks memory and ports, starts anvil, builds and deploys the contracts, starts the header recorder and the round check |
+| `nodes` | creates the nodes, funds and stakes them, starts them, connects them, buys a batch on `n1`, uploads data and waits until every node holds half its reserve |
+| `wait-round R` | returns once the contract round is at least `R` |
+| `fault ...` | see "Faults" |
+| `report` | scans the chain and writes `rounds.tsv` and `summary.md` |
+| `status` | processes, head, round |
+| `down` | stops every process the run started; anvil saves its state |
+| `selftest` | chain-only checks, no wasp node; see "Checking the harness" |
+
+A typical run:
+
+```bash
+export LC_BIN=/path/to/wasp LC_BLOCK_TIME=2 LC_ROUND_LENGTH=152
+scripts/localchain/localchain.sh start
+scripts/localchain/localchain.sh wait-round 6
+scripts/localchain/localchain.sh report
+scripts/localchain/localchain.sh down
+```
+
+**Do not edit the scripts while a run uses them.** bash reads a script as it
+runs, so an edit during a long `wait-round` can make the running copy fail
+with a syntax error and stop the run. For a series of runs, copy
+`scripts/localchain/` somewhere else and run the copy.
+
+Nothing is written into the repository. The last run started is remembered
+in `~/.cache/wasp-localchain/current`, so the other commands find it.
+
+## How the contracts are built
+
+`deploy.sh` runs one container of the image with the run's `contracts/`
+folder mounted. Inside it (`deploy-inner.sh`, `deploy-helpers.js`):
+
+1. `ROUND_LENGTH = 152` becomes `L` in `src/Redistribution.sol` and
+   `src/PriceOracle.sol`. For `L` above 255, `PriceOracle`'s constant also
+   changes type from `uint8` to `uint16`, since `uint8` holds at most 255.
+   Each edit must match exactly one line, or the build stops.
+2. The deploy configuration changes in three places: the StakeRegistry's
+   Swarm network ID (0 to 4242, so the overlay the contract derives matches
+   the node's), the RPC URL of the `localhost` network, and the accounts it
+   signs with (the test accounts the image lists for its `hardhat`
+   network; their keys stay in the container).
+3. All of it is written to `contracts/diff.patch`, with the keys replaced.
+4. `npx hardhat compile --force`. The bytecode of Redistribution and
+   PriceOracle is compared with the image's prebuilt artifacts and written to
+   `contracts/build.txt`. **For `L` = 152 they must be identical, or the build
+   stops**: that shows the build reproduces the image.
+5. **anvil runs with `--accounts 0`, so the image's test accounts have no
+   balance.** The script gives each of them 10,000 ETH with
+   `anvil_setBalance` before the deploy.
+6. `npx hardhat deploy --network localhost` with the image's scripts
+   unchanged. Addresses and deploy blocks go to `contracts/deployed.json`.
+
+The deploy takes 50 to 60 seconds of wall time, so its blocks are part of
+round 0: about 220 blocks at 0.25 s, about 55 at 1 s.
+
+## How the nodes are set up
+
+- `bee init` creates each node's keys in its own data directory, with a
+  random password in a mode-600 file. The scripts read only the node's
+  address, from `keys/swarm.key`.
+- Funding and staking use anvil impersonation, so no private key is
+  extracted. Each node gets 10 ETH and 10,000 BZZ and stakes 100 BZZ with
+  overlay nonce 0 and height 0. A fresh node uses nonce 0
+  (`overlayNonceExists` in `pkg/node/statestore.go`), so the staked overlay
+  is its own and it does not change its stake at start.
+- The configuration: network ID 4242, `swap-enable: false`,
+  `skip-postage-snapshot: true`, `warmup-time: 20s`, `reserve-capacity: 4096`
+  (the smallest accepted), `bootnode: []`. `block-time` is whole seconds on
+  `main`, so a sub-second chain is configured with 1 s; `run.json` records
+  the value used (`node_block_time`).
+- **The nodes are connected with `POST /connect`, not as bootnodes.**
+  kademlia leaves bootnode connections out of the peers the health check
+  (`pkg/salud`) asks (`excludeFromIterator`, `pkg/topology/kademlia`). With
+  two nodes and `n1` as `n2`'s bootnode, `n2` never learned the network
+  storage radius. Its pushsync handlers then waited for the radius
+  indefinitely, so every chunk `n1` pushed was held and `n2`'s reserve stayed
+  empty. That was observed on 2026-12-11, and the exclusion was found in the
+  code. The bench-1 chain had three nodes, so the second and third nodes
+  each had a peer that was not their bootnode.
+- After every node has run the health check once, `n1` buys a batch and
+  uploads random data until every node holds at least half its reserve
+  capacity. That is one of the conditions the lottery agent checks before it
+  samples.
+- `node/storageincentives` logs at debug level (set through `/loggers`), so
+  that the winner-check retries are visible.
+
+## Deviations from production, and why
+
+| Deviation | Why |
+|---|---|
+| `REACHABILITY_OVERRIDE_PUBLIC=true` build | on loopback a node never counts as publicly reachable, and pushsync then never stores |
+| `reserve-capacity: 4096` | a node counts as synced only with half its reserve filled; the default reserve would need millions of chunks |
+| `setSampleMaxValue(2^256-1)` on Redistribution, sent by the admin through impersonation | the deployed value lets a claim pass the reserve estimate only with about 1.4 M chunks at depth 0 |
+| network ID 4242 in the StakeRegistry deploy | so the nodes never connect to Swarm mainnet or testnet, and the overlay the contract derives matches the node's |
+| no swap contracts | swap is off; bandwidth is settled by pseudosettle only |
+| whole-second `block-time` on `main` | `main` cannot express 250 ms; a build with #902 can |
+
+## What a run records
+
+In the run directory:
+
+| File | Content |
+|---|---|
+| `run.json` | block time, `L`, the node block time, anvil version, image digest, source commit, bytecode check, wasp version and commit, first 16 hex digits of the binary's SHA-256, stake blocks |
+| `contracts/diff.patch` | every change to the sources and the deploy configuration |
+| `headers.tsv` | each block: number, header timestamp, local time it was seen |
+| `roundcheck.tsv` | at each boundary `kL`: `currentRound()` on Redistribution and PriceOracle at `kL-1` and `kL`, and the phase split read at `kL+L/4` and `kL+L/2` |
+| `txs.tsv` | every transaction to Redistribution: block, contract round, phase block, phase, commit/reveal/claim, node, status, revert error name |
+| `poll.jsonl` | each node's `/redistributionstate` and first batch's TTL, every half block |
+| `rounds.tsv` | per node and contract round, see below |
+| `summary.md` | first commit round, round-2 reason, winner-check reverts and retries, round disagreements, consecutive full rounds, every reverted lottery transaction |
+| `nodes/nX/bee.log`, `chain/anvil.log`, `proxy/` | raw logs |
+
+`rounds.tsv` columns:
+
+- `noticed_commit`, `noticed_reveal`, `noticed_claim`: the block the node
+  logged on "entered new phase" (its own estimate), the phase block and the
+  contract's phase at that block, and the real head when the line was
+  written. A node one block ahead of the real head shows here.
+- `commit`, `reveal`, `claim`: block, phase block, contract phase, status
+  and revert error of each transaction.
+- `played`: a commit mined successfully in that round.
+- `not_played_reason`: the agent's reason, attributed to the round it is
+  about. The play check for round `n` runs in the claim phase of round
+  `n-1`.
+- `winner_check_reverts`: winner checks that failed with `NotClaimPhase()`
+  (`0x6f118d82`). `winner_check_retries`: retries by a build with #855.
+- `round_disagreement`: "the node's round disagrees with the redistribution
+  contract's".
+- `learned_length`, `length_source`, `budget_warning`: `n/a` until #903 and
+  #907 add them.
+- `round_check`: the contract-side boundary check for that round.
+- `batch_ttl`: the batch TTL the node's API reported in that round (`-1`
+  while the price is 0, before the first claim).
+- `sample_seconds`: `lastSampleDurationSeconds` for the round played.
+
+## Faults
+
+| Command | Effect | How to see it worked |
+|---|---|---|
+| `fault reorg D` | `anvil_reorg`: the last `D` blocks are replaced at the same height; a marker transaction goes into the first new block so the new blocks always differ. Transactions in the replaced blocks are dropped; their hashes are printed | block hashes before and after, printed |
+| `fault snapshot`, `fault revert ID` | `evm_snapshot` and `evm_revert`: back to an earlier state; the chain then grows from there | head before and after |
+| `fault save NAME`, `fault stepback NAME` | save the state now; later, stop anvil and start it again from that state, so block numbers step back to the saved block | `step back: X -> Y` in `faults.log` |
+| `fault lag NODE N` | that node's proxy acts as an endpoint `N` blocks behind: head, "latest", headers, receipts and logs above it are not there | `eth_blockNumber` through the proxy |
+| `fault nocall NODE` | that node's proxy answers every `eth_call` with an error; everything else passes | |
+| `fault nocall NODE silent` | `eth_call` gets no answer for 60 s | |
+| `fault pass NODE` | back to normal | |
+
+Faults are logged in `faults.log` of the run.
+
+## Checking the harness
+
+```bash
+python3 -m unittest scripts/localchain/test_localchain.py
+LC_BLOCK_TIME=0.25 scripts/localchain/localchain.sh selftest
+```
+
+The unit tests need no chain. They cover the phase arithmetic (including a
+length that is not a multiple of 4), log parsing, the assignment of log lines
+and transactions to contract rounds, the consecutive-round count, and every
+proxy mode against a fake upstream. Each test was checked by breaking the
+code it covers and confirming that it fails.
+
+`selftest` runs anvil at the chosen block time for `L` = 76, 152 and 380
+(`LC_SELFTEST_LENGTHS` to change), without nodes. It checks: the measured
+seconds per block are within 10% of the setting; the 152 build reproduces
+the image's bytecode; `currentRound()` on both contracts changes at exactly
+`kL` and the phase split is where `L` puts it; on the first chain, each fault
+has the effect in the table above.
+
+At 0.25 s, anvil produces four blocks per second, and header timestamps
+advance in whole seconds, so four blocks in a row share a timestamp. That is
+the condition a block-time measurement on a sub-second chain has to handle.
+
+## Known limits
+
+- The file profile from #902 does not exist yet. When it does, `nodes` should
+  write one per node; for 76-block rounds it must set
+  `storage-incentives.reveal-guard.cancel-at-remaining-blocks: 10`, because
+  the default 20 does not fit a 19-block reveal phase.
+- At 1 s blocks the setup finishes around block 290, after the play check for
+  round 2 (block 228). That does not change when the first commit happens:
+  the play check reverts in rounds 0 and 1 regardless (section 7 of the
+  spec), and it runs before the sync check.
+- A reorganisation drops the node transactions in the replaced blocks; the
+  node has to send them again. That is the behaviour under test, not a
+  harness defect, but it means a reorg in the commit phase can cost a round.

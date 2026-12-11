@@ -1,0 +1,518 @@
+#!/usr/bin/env bash
+# Local test chain: anvil with a chosen block time, the storage-incentive
+# contracts built with a chosen round length, and N wasp nodes staked on it.
+# Test tooling only; see docs/agent-playbooks/local-test-chain.md.
+#
+# Usage: localchain.sh COMMAND [ARGS]
+#
+#   start            up + nodes
+#   up               check resources, start anvil from block 0, deploy
+#   nodes            create, fund, stake and start the nodes, upload data
+#   status           processes, head, node state
+#   fault KIND ...   reorg DEPTH | snapshot | revert ID | save NAME |
+#                    stepback NAME | lag NODE N | nocall NODE [silent] |
+#                    pass NODE
+#   wait-round R     return once the contract round is at least R
+#   report           scan the chain and write rounds.tsv and summary.md
+#   down             stop everything this run started
+#   selftest         chain-only checks: block rate, contract round length,
+#                    faults; no wasp node
+#
+# Settings (environment):
+#   LC_BLOCK_TIME    seconds per block, may be fractional (default 1)
+#   LC_ROUND_LENGTH  blocks per round in the deployed contracts (default 152)
+#   LC_NODES         number of nodes (default 2)
+#   LC_BIN           wasp binary built with REACHABILITY_OVERRIDE_PUBLIC=true
+#   LC_ROOT          where runs are kept (default ~/.cache/wasp-localchain)
+#   LC_RUN           run directory (default LC_ROOT/runs/<UTC time>)
+#   LC_PORT          anvil port (default 19545); node i uses
+#                    LC_PORT+10*i+88 (API), +89 (p2p) and +90 (RPC proxy)
+#   LC_UPLOAD_KB     data uploaded so the nodes have a reserve (default 10240)
+#   LC_RESERVE       reserve-capacity in chunks (default 4096, the minimum)
+#   LC_MIN_FREE_MB   refuse to start below this much free memory (default 4096)
+#
+# Nothing is written into the repository. Keys are created by `bee init` in
+# each node's data directory under the run directory and never printed.
+set -euo pipefail
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+ROOT=${LC_ROOT:-$HOME/.cache/wasp-localchain}
+CURRENT=$ROOT/current
+BT=${LC_BLOCK_TIME:-1}
+L=${LC_ROUND_LENGTH:-152}
+N=${LC_NODES:-2}
+PORT=${LC_PORT:-19545}
+URL=http://127.0.0.1:$PORT
+UPLOAD_KB=${LC_UPLOAD_KB:-10240}
+RESERVE=${LC_RESERVE:-4096}
+MIN_FREE_MB=${LC_MIN_FREE_MB:-4096}
+NETWORK_ID=4242
+ANVIL=${ANVIL:-$(command -v anvil || echo "$HOME/.foundry/bin/anvil")}
+PY=${PYTHON:-python3}
+# Keep __pycache__ out of the source tree.
+export PYTHONDONTWRITEBYTECODE=1
+
+die() {
+	echo "localchain: $*" >&2
+	exit 1
+}
+
+run_dir() {
+	if [ -n "${LC_RUN:-}" ]; then
+		echo "$LC_RUN"
+	elif [ -f "$CURRENT" ]; then
+		cat "$CURRENT"
+	else
+		die "no current run; start one first"
+	fi
+}
+
+# span A B: the integers A..B, none when B < A (BSD seq counts down instead).
+span() {
+	local i=$1
+	while [ "$i" -le "$2" ]; do
+		echo "$i"
+		i=$((i + 1))
+	done
+}
+
+alive() { [ -f "$1" ] && kill -0 "$(cat "$1")" 2>/dev/null; }
+
+port_busy() { nc -z 127.0.0.1 "$1" >/dev/null 2>&1; }
+
+api_port() { echo $((PORT + 10 * $1 + 88)); }
+p2p_port() { echo $((PORT + 10 * $1 + 89)); }
+proxy_port() { echo $((PORT + 10 * $1 + 90)); }
+
+free_mb() {
+	if [ "$(uname -s)" = Darwin ]; then
+		# free + inactive + speculative pages are available to a new process
+		vm_stat | awk '/page size of/ {ps=$8} /Pages free|Pages inactive|Pages speculative/ {gsub("\\.","",$NF); n+=$NF} END {printf "%d\n", n*ps/1048576}'
+	else
+		awk '/MemAvailable/ {printf "%d\n", $2/1024}' /proc/meminfo
+	fi
+}
+
+json_get() { # file key
+	"$PY" -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$1" "$2"
+}
+
+preflight() {
+	command -v docker >/dev/null || die "docker not found"
+	[ -x "$ANVIL" ] || die "anvil not found (install foundry)"
+	command -v nc >/dev/null || die "nc not found"
+	local free
+	free=$(free_mb)
+	[ "$free" -ge "$MIN_FREE_MB" ] || die "only $free MB of memory available, need $MIN_FREE_MB"
+	echo "memory available: $free MB"
+	port_busy "$PORT" && die "port $PORT in use"
+	local i
+	for i in $(span 1 "$N"); do
+		for p in $(api_port "$i") $(p2p_port "$i") $(proxy_port "$i"); do
+			port_busy "$p" && die "port $p in use"
+		done
+	done
+	if [ -f "$CURRENT" ] && [ -d "$(cat "$CURRENT")" ] && alive "$(cat "$CURRENT")/chain/anvil.pid"; then
+		die "a run is still active: $(cat "$CURRENT"); stop it with 'down' first"
+	fi
+	return 0
+}
+
+start_anvil() { # run [load-state-file]
+	local R=$1
+	local extra=()
+	if [ -n "${2:-}" ]; then
+		extra=(--load-state "$2")
+	fi
+	# ${extra[@]+...} keeps bash 3.2 from failing on an empty array with set -u
+	nohup "$ANVIL" --host 127.0.0.1 --port "$PORT" --chain-id 12345 \
+		--block-time "$BT" --gas-limit 17000000 --order fees --accounts 0 \
+		${extra[@]+"${extra[@]}"} >>"$R/chain/anvil.log" 2>&1 </dev/null &
+	echo $! >"$R/chain/anvil.pid"
+	disown $! 2>/dev/null || true
+	local i
+	for i in $(seq 100); do
+		"$PY" "$HERE/chainctl.py" head "$URL" >/dev/null 2>&1 && return 0
+		sleep 0.1
+	done
+	die "anvil did not answer"
+}
+
+bg() { # pidfile logfile command...
+	local pidf=$1 logf=$2
+	shift 2
+	nohup "$@" >>"$logf" 2>&1 </dev/null &
+	echo $! >"$pidf"
+	disown $! 2>/dev/null || true
+}
+
+cmd_up() {
+	preflight
+	local R=${LC_RUN:-$ROOT/runs/$(date -u +%Y%m%dT%H%M%SZ)}
+	mkdir -p "$R/chain" "$R/contracts" "$R/nodes" "$R/proxy"
+	R=$(cd "$R" && pwd)
+	echo "$R" >"$CURRENT.tmp" && mv "$CURRENT.tmp" "$CURRENT"
+	rm -f "$R/STOP"
+	"$PY" - "$R/run.json" "$BT" "$L" "$N" "$("$ANVIL" --version | head -1)" "$(basename "$R")" <<'EOF'
+import json, sys
+p, bt, l, n, anvil, run = sys.argv[1:]
+json.dump({"run": run, "block_time": float(bt), "round_length": int(l), "nodes": int(n),
+           "network_id": 4242, "chain_id": 12345, "anvil": anvil, "host": "workstation"},
+          open(p, "w"), indent=2)
+EOF
+	start_anvil "$R"
+	bg "$R/chain/headers.pid" "$R/chain/headers.log" "$PY" "$HERE/chainctl.py" headers "$URL" "$R/headers.tsv" "$R/STOP"
+	echo "anvil up at $BT s per block, round length $L; deploying"
+	bash "$HERE/deploy.sh" "$L" "$PORT" "$R/contracts"
+	"$PY" - "$R" <<'EOF'
+import json, sys
+r = sys.argv[1]
+m = json.load(open(r + "/run.json"))
+b = dict(l.split(" ", 1) for l in open(r + "/contracts/build.txt").read().splitlines())
+m["source_commit"] = b.get("source_commit")
+m["bytecode_matches_image"] = {k: v for k, v in b.items() if k.startswith("same_bytecode")}
+m["image"] = open(r + "/contracts/image.txt").read().strip()
+m["contract_diff"] = "contracts/diff.patch"
+json.dump(m, open(r + "/run.json", "w"), indent=2)
+EOF
+	bg "$R/chain/roundcheck.pid" "$R/chain/roundcheck.log" "$PY" "$HERE/chainctl.py" roundcheck "$URL" "$R" "$L" "$R/STOP"
+	"$PY" "$HERE/chainctl.py" head "$URL" "$L"
+}
+
+write_config() { # run node-index bootnode
+	local R=$1 i=$2 boot=$3 nd
+	nd=$R/nodes/n$i
+	local nbt
+	# main takes block-time in whole seconds (cmd/bee/cmd/cmd.go); a
+	# sub-second chain is configured with 1 s and the run records it.
+	nbt=$("$PY" -c 'import math,sys; print(max(1, math.ceil(float(sys.argv[1]))))' "$BT")
+	local c=$R/contracts/deployed.json
+	addr() { "$PY" -c 'import json,sys; print(json.load(open(sys.argv[1]))["contracts"][sys.argv[2]][sys.argv[3]])' "$c" "$1" "$2"; }
+	cat >"$nd/bee.yaml" <<EOF
+api-addr: 127.0.0.1:$(api_port "$i")
+p2p-addr: 127.0.0.1:$(p2p_port "$i")
+data-dir: $nd/data
+password-file: $nd/password
+mainnet: false
+network-id: $NETWORK_ID
+full-node: true
+swap-enable: false
+storage-incentives-enable: true
+allow-private-cidrs: true
+blockchain-rpc-endpoint: http://127.0.0.1:$(proxy_port "$i")
+block-time: $nbt
+bzz-token-address: "$(addr bzzToken address)"
+postage-stamp-address: "$(addr postageStamp address)"
+postage-stamp-start-block: $(addr postageStamp block)
+redistribution-address: "$(addr redistribution address)"
+staking-address: "$(addr staking address)"
+skip-postage-snapshot: true
+warmup-time: 20s
+reserve-capacity: $RESERVE
+resolver-options: []
+bootnode: [$boot]
+verbosity: info
+EOF
+	echo "$nbt"
+}
+
+api() { # node-index path [curl args]
+	local i=$1 p=$2
+	shift 2
+	curl -sf -m 10 "$@" "http://127.0.0.1:$(api_port "$i")$p"
+}
+
+wait_api() { # node-index seconds
+	local i R
+	R=$(run_dir)
+	for i in $(seq "$2"); do
+		api "$1" /health >/dev/null 2>&1 && return 0
+		alive "$R/nodes/n$1/bee.pid" || die "node n$1 exited: $(tail -1 "$R/nodes/n$1/bee.log")"
+		sleep 1
+	done
+	die "node n$1 API did not answer in $2 s"
+}
+
+start_node() { # run index
+	local R=$1 i=$2 nd
+	nd=$R/nodes/n$i
+	bg "$nd/bee.pid" "$nd/bee.log" "$LC_BIN" start --config "$nd/bee.yaml"
+}
+
+cmd_nodes() {
+	local R
+	R=$(run_dir)
+	[ -n "${LC_BIN:-}" ] && [ -x "$LC_BIN" ] || die "set LC_BIN to a wasp binary"
+	local i nd
+	for i in $(span 1 "$N"); do
+		nd=$R/nodes/n$i
+		mkdir -p "$nd/data"
+		(
+			umask 077
+			head -c 24 /dev/urandom | base64 >"$nd/password"
+		)
+		write_config "$R" "$i" "" >/dev/null
+		"$LC_BIN" init --config "$nd/bee.yaml" >"$nd/init.log" 2>&1 || die "bee init failed for n$i"
+		"$PY" -c 'import json,sys; print("0x" + json.load(open(sys.argv[1]))["address"])' "$nd/data/keys/swarm.key" >"$nd/address"
+		echo '{"mode": "pass"}' >"$R/proxy/n$i.json"
+		bg "$R/proxy/n$i.pid" "$R/proxy/n$i.out" "$PY" "$HERE/rpcproxy.py" "$(proxy_port "$i")" "$URL" "$R/proxy/n$i.json" "$R/proxy/n$i.log"
+	done
+	"$PY" "$HERE/chainctl.py" setup "$URL" "$R"
+
+	# No node is configured as another's bootnode: kademlia leaves bootnode
+	# connections out of the peers the health check (pkg/salud) asks
+	# (excludeFromIterator in pkg/topology/kademlia), so with two nodes the
+	# second would never learn the network storage radius and would hold
+	# every pushed chunk. The nodes are connected through POST /connect.
+	local nbt under
+	for i in $(span 1 "$N"); do
+		nbt=$(write_config "$R" "$i" "")
+		start_node "$R" "$i"
+	done
+	wait_api 1 120
+	under=$(api 1 /addresses | "$PY" -c 'import json,sys; print([a for a in json.load(sys.stdin)["underlay"] if a.startswith("/ip4/127.0.0.1/")][0])')
+	for i in $(span 2 "$N"); do
+		wait_api "$i" 120
+		for j in $(seq 30); do
+			api "$i" "/connect$under" -X POST >/dev/null 2>&1 && break
+			sleep 1
+		done
+	done
+	for i in $(span 1 "$N"); do
+		wait_api "$i" 120
+		# Debug lines of the lottery agent (winner-check retries, round
+		# waits); everything else stays at info.
+		api "$i" "/loggers/$(printf node/storageincentives | base64 | tr '+/' '-_')/debug" -X PUT >/dev/null || echo "n$i: could not raise the storageincentives log level"
+	done
+
+	"$PY" - "$R" "$N" "$PORT" "$nbt" "$LC_BIN" <<'EOF'
+import hashlib, json, subprocess, sys
+r, n, port, nbt, binp = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4], sys.argv[5]
+m = json.load(open(r + "/run.json"))
+m["node_block_time"] = int(nbt)
+m["node_api"] = {f"n{i}": f"http://127.0.0.1:{port + 10 * i + 88}" for i in range(1, n + 1)}
+m["wasp_version"] = subprocess.run([binp, "version"], capture_output=True, text=True).stdout.strip()
+m["wasp_commit"] = m["wasp_version"].split("-")[-1].split(" ")[0]
+m["wasp_sha256"] = hashlib.sha256(open(binp, "rb").read()).hexdigest()[:16]
+m["stake_blocks"] = {f"n{i}": int(open(f"{r}/nodes/n{i}/stake-block").read()) for i in range(1, n + 1)}
+json.dump(m, open(r + "/run.json", "w"), indent=2)
+EOF
+	bg "$R/chain/poll.pid" "$R/chain/poll.log" "$PY" "$HERE/collect.py" poll "$R" "$R/STOP"
+	load_data "$R"
+}
+
+salud_ran() { # node-index: the node has computed the network radius once
+	api "$1" /metrics 2>/dev/null | awk '/^bee_salud_(un)?healthy / {n+=$2} END {exit !(n>0)}'
+}
+
+load_data() { # run: batch and upload through n1, wait until every reserve is filled
+	local R=$1 i j batch need
+	# A node takes pushed chunks only once it knows the network storage
+	# radius, which it learns from its peers' status (pkg/salud). Pushing
+	# before that held every pushsync stream on the receiving node, and with
+	# its stream budget to the uploader used up it never learned the radius
+	# (observed with two nodes; the mechanism is a hypothesis). So wait.
+	for j in $(span 1 "$N"); do
+		for i in $(seq 180); do
+			salud_ran "$j" && break
+			sleep 1
+		done
+		salud_ran "$j" || die "n$j did not learn the network radius in 180 s"
+	done
+	echo "buying a batch on n1"
+	for i in $(seq 60); do
+		batch=$(api 1 /stamps/100000000000/20 -X POST 2>/dev/null | "$PY" -c 'import json,sys; print(json.load(sys.stdin)["batchID"])' 2>/dev/null) && break
+		sleep 2
+	done
+	[ -n "${batch:-}" ] || die "could not buy a batch"
+	for i in $(seq 120); do
+		case $(api 1 "/stamps/$batch" 2>/dev/null || true) in *'"usable":true'*) break ;; esac
+		sleep 1
+	done
+	echo "uploading $UPLOAD_KB KB"
+	head -c $((UPLOAD_KB * 1024)) /dev/urandom >"$R/upload.bin"
+	api 1 /bytes -m 600 -X POST -H "swarm-postage-batch-id: $batch" -H "swarm-deferred-upload: false" \
+		-H "Content-Type: application/octet-stream" --data-binary "@$R/upload.bin" >"$R/upload.json" || die "upload failed"
+	rm -f "$R/upload.bin"
+	need=$((RESERVE / 2))
+	for i in $(seq 600); do
+		local done_n=0 j size
+		for j in $(span 1 "$N"); do
+			size=$(api "$j" /status 2>/dev/null | "$PY" -c 'import json,sys; print(json.load(sys.stdin).get("reserveSize",0))' 2>/dev/null || echo 0)
+			[ "$size" -ge "$need" ] && done_n=$((done_n + 1))
+		done
+		if [ "$done_n" = "$N" ]; then
+			echo "every node holds at least $need chunks (head $("$PY" "$HERE/chainctl.py" head "$URL" "$L"))"
+			return 0
+		fi
+		sleep 1
+	done
+	echo "warning: not every node reached $need chunks in 600 s" >&2
+}
+
+stop_pid() { # pidfile signal seconds
+	local f=$1 sig=$2 t=$3 p i
+	alive "$f" || {
+		rm -f "$f"
+		return 0
+	}
+	p=$(cat "$f")
+	kill "-$sig" "$p" 2>/dev/null || true
+	for i in $(seq "$t"); do
+		kill -0 "$p" 2>/dev/null || break
+		sleep 1
+	done
+	kill -0 "$p" 2>/dev/null && kill -KILL "$p" 2>/dev/null
+	rm -f "$f"
+}
+
+cmd_down() {
+	local R f
+	R=$(run_dir)
+	touch "$R/STOP"
+	for f in "$R"/nodes/*/bee.pid; do [ -e "$f" ] && stop_pid "$f" TERM 60; done
+	for f in "$R"/proxy/*.pid "$R"/chain/poll.pid "$R"/chain/roundcheck.pid "$R"/chain/headers.pid; do
+		[ -e "$f" ] && stop_pid "$f" TERM 10
+	done
+	stop_pid "$R/chain/anvil.pid" INT 30
+	echo "stopped $R"
+}
+
+cmd_status() {
+	local R f
+	R=$(run_dir)
+	echo "run $R"
+	for f in "$R"/chain/*.pid "$R"/proxy/*.pid "$R"/nodes/*/bee.pid; do
+		[ -e "$f" ] || continue
+		if alive "$f"; then echo "running $(basename "$(dirname "$f")")/$(basename "$f" .pid)"; else echo "stopped $(basename "$(dirname "$f")")/$(basename "$f" .pid)"; fi
+	done
+	"$PY" "$HERE/chainctl.py" head "$URL" "$(json_get "$R/run.json" round_length)" || true
+}
+
+set_proxy() { # run node json
+	echo "$3" >"$1/proxy/$2.json.tmp" && mv "$1/proxy/$2.json.tmp" "$1/proxy/$2.json"
+	echo "$(date -u +%FT%TZ) $2 $3" >>"$1/faults.log"
+}
+
+cmd_fault() {
+	local R kind
+	R=$(run_dir)
+	kind=${1:?fault kind}
+	shift
+	case $kind in
+	reorg) "$PY" "$HERE/chainctl.py" reorg "$URL" "${1:?depth}" | tee -a "$R/faults.log" ;;
+	snapshot) "$PY" "$HERE/chainctl.py" snapshot "$URL" | tee -a "$R/faults.log" ;;
+	revert) "$PY" "$HERE/chainctl.py" revert "$URL" "${1:?snapshot id}" | tee -a "$R/faults.log" ;;
+	save)
+		mkdir -p "$R/chain/saved"
+		"$PY" "$HERE/chainctl.py" save "$URL" "$R/chain/saved/${1:?name}.json" | tee -a "$R/faults.log"
+		;;
+	stepback)
+		local f=$R/chain/saved/${1:?name}.json before
+		[ -f "$f" ] || die "no saved state $f"
+		before=$("$PY" "$HERE/chainctl.py" head "$URL")
+		stop_pid "$R/chain/anvil.pid" INT 30
+		BT=$(json_get "$R/run.json" block_time)
+		start_anvil "$R" "$f"
+		echo "step back: $before -> $("$PY" "$HERE/chainctl.py" head "$URL")" | tee -a "$R/faults.log"
+		;;
+	lag) set_proxy "$R" "${1:?node}" "{\"mode\": \"lag\", \"lag\": ${2:?blocks}}" ;;
+	nocall)
+		if [ "${2:-}" = silent ]; then
+			set_proxy "$R" "${1:?node}" '{"mode": "nocall-silent", "hold": 60}'
+		else
+			set_proxy "$R" "${1:?node}" '{"mode": "nocall-error"}'
+		fi
+		;;
+	pass) set_proxy "$R" "${1:?node}" '{"mode": "pass"}' ;;
+	*) die "unknown fault $kind" ;;
+	esac
+}
+
+cmd_wait_round() {
+	local R len
+	R=$(run_dir)
+	len=$(json_get "$R/run.json" round_length)
+	"$PY" "$HERE/chainctl.py" wait-block "$URL" $((${1:?round} * len))
+}
+
+cmd_report() {
+	local R len
+	R=$(run_dir)
+	len=$(json_get "$R/run.json" round_length)
+	if "$PY" "$HERE/chainctl.py" head "$URL" >/dev/null 2>&1; then
+		"$PY" "$HERE/chainctl.py" txscan "$URL" "$R" "$len"
+	fi
+	"$PY" "$HERE/collect.py" report "$R"
+}
+
+cmd_selftest() {
+	LC_NODES=0 N=0
+	local T
+	T=$ROOT/selftest/$(date -u +%Y%m%dT%H%M%SZ)
+	local fails=0 lens=${LC_SELFTEST_LENGTHS:-76 152 380}
+	mismatch() { # passes only when the command reports a mismatch (exit 1)
+		local rc=0
+		"$@" || rc=$?
+		[ "$rc" = 1 ]
+	}
+	check() { # description command...
+		local d=$1
+		shift
+		if "$@"; then echo "PASS $d"; else
+			echo "FAIL $d"
+			fails=$((fails + 1))
+		fi
+	}
+	local len
+	for len in $lens; do
+		LC_RUN=$T/L$len L=$len
+		export LC_RUN
+		cmd_up
+		# Two boundaries after the deploy; waits up to 4 rounds.
+		check "L=$len: currentRound and phase split at two boundaries on both contracts" \
+			"$PY" "$HERE/selftest.py" roundcheck "$LC_RUN/roundcheck.tsv" 2 "$("$PY" -c 'import sys; print(int(4 * int(sys.argv[1]) * float(sys.argv[2])) + 60)' "$len" "$BT")"
+		# Sensitivity: the same check with a length the contracts were not
+		# built with must fail.
+		local other=$((len == 152 ? 76 : 152))
+		check "L=$len: the boundary check fails when asked for L=$other" \
+			mismatch "$PY" "$HERE/chainctl.py" boundary "$URL" "$LC_RUN" "$other" auto
+		check "L=$len: block rate at $BT s" "$PY" "$HERE/selftest.py" rate "$LC_RUN/headers.tsv" "$BT"
+		if [ "$len" = "${lens%% *}" ]; then
+			# Faults, once, on the first chain.
+			echo '{"mode": "pass"}' >"$LC_RUN/proxy/n1.json"
+			bg "$LC_RUN/proxy/n1.pid" "$LC_RUN/proxy/n1.out" "$PY" "$HERE/rpcproxy.py" "$(proxy_port 1)" "$URL" "$LC_RUN/proxy/n1.json" "$LC_RUN/proxy/n1.log"
+			sleep 1
+			check "reorg of depth 3 replaces blocks at the same height" cmd_fault reorg 3
+			check "save, then step back restarts anvil at the saved block" "$PY" "$HERE/selftest.py" stepback "$HERE/localchain.sh" "$URL"
+			check "lagging endpoint answers head minus 10" "$PY" "$HERE/selftest.py" lag "$HERE/localchain.sh" "$URL" "http://127.0.0.1:$(proxy_port 1)"
+			check "endpoint without eth_call refuses eth_call and answers heads" "$PY" "$HERE/selftest.py" nocall "$HERE/localchain.sh" "$URL" "http://127.0.0.1:$(proxy_port 1)"
+		fi
+		cmd_down
+	done
+	echo "selftest output in $T"
+	[ "$fails" = 0 ] || die "$fails selftest checks failed"
+	echo "selftest: all checks passed"
+}
+
+case ${1:-} in
+start)
+	cmd_up
+	cmd_nodes
+	;;
+up) cmd_up ;;
+nodes) cmd_nodes ;;
+status) cmd_status ;;
+fault)
+	shift
+	cmd_fault "$@"
+	;;
+wait-round) cmd_wait_round "${2:-}" ;;
+report) cmd_report ;;
+down) cmd_down ;;
+selftest) cmd_selftest ;;
+*)
+	sed -n '2,33p' "$0"
+	exit 2
+	;;
+esac
