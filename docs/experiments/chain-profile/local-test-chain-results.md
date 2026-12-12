@@ -172,8 +172,9 @@ that learns or is told 76 should commit, reveal and claim in every round.
 
 ## What these runs do not cover
 
-- Block times of 0.25 s, 5 s and 12 s with nodes; only the chain itself was
-  checked at 0.25 s.
+- **5 s and 12 s blocks were never run, not even chain-only.** Nothing in
+  this document shows that the harness works at those block times.
+- 0.25 s blocks with nodes; only the chain itself was checked at 0.25 s.
 - The 380-block length with nodes; only the contract boundaries were
   checked.
 - Faults while nodes run; each fault was checked against the chain only.

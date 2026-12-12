@@ -283,6 +283,16 @@ the condition a block-time measurement on a sub-second chain has to handle.
   round 2 (block 228). That does not change when the first commit happens:
   the play check reverts in rounds 0 and 1 regardless (section 7 of the
   spec), and it runs before the sync check.
+- **At 0.25 s blocks, "first commit in round 3" does not hold for short
+  rounds.** The deploy takes 50 to 60 s of wall time whatever the block
+  time, so at 0.25 s the head is at about block 215 to 235 when it ends
+  (measured in the selftest runs), and the nodes are staked only after that.
+  With `L` = 76 that is round 2 or 3, and the contract accepts a commit only
+  two rounds after the stake (`MustStake2Rounds`), so the first commit is
+  in round 5 or later. Measuring rounds 0 to 3 at sub-second block times
+  needs the deploy and the stakes to happen before timed mining starts (for
+  example, anvil without mining during setup). That is a design change and
+  is not implemented.
 - A reorganisation drops the node transactions in the replaced blocks; the
   node has to send them again. That is the behaviour under test, not a
   harness defect, but it means a reorg in the commit phase can cost a round.
