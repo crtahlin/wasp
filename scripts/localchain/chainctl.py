@@ -5,7 +5,8 @@ Test tooling, see docs/agent-playbooks/local-test-chain.md. Every account it
 sends from is a local test account: the image's deployer or a node address,
 both through anvil impersonation, so no private key is read or written.
 
-  chainctl.py head URL [L]               latest block, round and phase
+  chainctl.py head URL [L]               latest block; with L also its
+                                         round and phase
   chainctl.py headers URL OUT STOPFILE   append "block, timestamp, seen" for
                                          every new block until STOPFILE exists
   chainctl.py setup URL RUNDIR           sample limit, then fund and stake
@@ -380,8 +381,12 @@ def main(argv):
     a = argv[3:]
     if cmd == "head":
         n = head(url)
-        length = int(a[0]) if a else 152
-        print(f"block {n} round {n // length} phase_block {n % length} phase {phase_of(n, length)}")
+        if not a:
+            # Without the run's round length there is no round to name.
+            print(f"block {n}")
+        else:
+            length = int(a[0])
+            print(f"block {n} round {n // length} phase_block {n % length} phase {phase_of(n, length)}")
     elif cmd == "headers":
         headers(url, a[0], a[1])
     elif cmd == "setup":

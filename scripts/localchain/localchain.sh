@@ -278,6 +278,10 @@ cmd_nodes() {
 	local R
 	R=$(run_dir)
 	STARTED=$R
+	# The chain's settings come from the run, not from this shell's
+	# environment, so `nodes` run on its own matches the chain `up` made.
+	BT=$(json_get "$R/run.json" block_time)
+	L=$(json_get "$R/run.json" round_length)
 	[ -n "${LC_BIN:-}" ] && [ -x "$LC_BIN" ] || die "set LC_BIN to a wasp binary"
 	local i nd
 	for i in $(span 1 "$N"); do
@@ -339,6 +343,10 @@ EOF
 	load_data "$R"
 }
 
+first_batch() { # the first batch n1 owns, or nothing
+	api 1 /stamps 2>/dev/null | "$PY" -c 'import json,sys; s=json.load(sys.stdin).get("stamps") or []; print(s[0]["batchID"] if s else "")' 2>/dev/null || true
+}
+
 salud_ran() { # node-index: the node has computed the network radius once
 	api "$1" /metrics 2>/dev/null | awk '/^bee_salud_(un)?healthy / {n+=$2} END {exit !(n>0)}'
 }
@@ -356,16 +364,35 @@ load_data() { # run: batch and upload through n1, wait until every reserve is fi
 		done
 		salud_ran "$j" || die "n$j did not learn the network radius in 180 s"
 	done
-	echo "buying a batch on n1"
-	for i in $(seq 60); do
-		batch=$(api 1 /stamps/100000000000/20 -X POST 2>/dev/null | "$PY" -c 'import json,sys; print(json.load(sys.stdin)["batchID"])' 2>/dev/null) && break
-		sleep 2
+	# Waits sized in blocks: bee answers POST /stamps only once the purchase
+	# is mined, and a batch becomes usable about 14 blocks after it
+	# (blockThreshold 10 in pkg/postage/service.go, plus the confirmation
+	# depth). 30 blocks plus a minute covers both at every block time.
+	local secs
+	secs=$("$PY" -c 'import sys; print(int(float(sys.argv[1]) * 30) + 60)' "$BT")
+	echo "buying a batch on n1 (waits up to $secs s)"
+	batch=$(first_batch)
+	for i in $(seq 3); do
+		[ -n "$batch" ] && break
+		batch=$(api 1 /stamps/100000000000/20 -X POST -m "$secs" 2>/dev/null | "$PY" -c 'import json,sys; print(json.load(sys.stdin)["batchID"])' 2>/dev/null || true)
+		# No answer does not mean no purchase: the transaction can still be
+		# mined. Look for a batch for the same time before buying again, so
+		# a slow answer never buys a second one.
+		for j in $(seq "$secs"); do
+			[ -n "$batch" ] && break
+			sleep 1
+			batch=$(first_batch)
+		done
 	done
-	[ -n "${batch:-}" ] || die "could not buy a batch"
-	for i in $(seq 120); do
+	[ -n "$batch" ] || die "could not buy a batch"
+	for i in $(seq "$secs"); do
 		case $(api 1 "/stamps/$batch" 2>/dev/null || true) in *'"usable":true'*) break ;; esac
 		sleep 1
 	done
+	case $(api 1 "/stamps/$batch" 2>/dev/null || true) in
+	*'"usable":true'*) ;;
+	*) die "batch not usable after $secs s" ;;
+	esac
 	echo "uploading $UPLOAD_KB KB"
 	head -c $((UPLOAD_KB * 1024)) /dev/urandom >"$R/upload.bin"
 	api 1 /bytes -m 600 -X POST -H "swarm-postage-batch-id: $batch" -H "swarm-deferred-upload: false" \
@@ -432,7 +459,7 @@ set_proxy() { # run node json
 }
 
 cmd_fault() {
-	local R kind
+	local R kind len
 	R=$(run_dir)
 	kind=${1:?fault kind}
 	shift
@@ -447,11 +474,12 @@ cmd_fault() {
 	stepback)
 		local f=$R/chain/saved/${1:?name}.json before
 		[ -f "$f" ] || die "no saved state $f"
-		before=$("$PY" "$HERE/chainctl.py" head "$URL")
+		len=$(json_get "$R/run.json" round_length)
+		before=$("$PY" "$HERE/chainctl.py" head "$URL" "$len")
 		stop_pid "$R/chain/anvil.pid" INT 30
 		BT=$(json_get "$R/run.json" block_time)
 		start_anvil "$R" "$f"
-		echo "step back: $before -> $("$PY" "$HERE/chainctl.py" head "$URL")" | tee -a "$R/faults.log"
+		echo "step back: $before -> $("$PY" "$HERE/chainctl.py" head "$URL" "$len")" | tee -a "$R/faults.log"
 		;;
 	lag) set_proxy "$R" "${1:?node}" "{\"mode\": \"lag\", \"lag\": ${2:?blocks}}" ;;
 	nocall)

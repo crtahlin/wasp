@@ -227,6 +227,20 @@ class BuildRowsTest(unittest.TestCase):
         r = self.rows(lines, polls=polls, length=76)
         self.assertEqual(r[("n1", 4)]["sample_seconds"], "0.75")
 
+    def test_an_unchanged_sample_duration_is_not_given_to_a_new_sample(self):
+        # Two samples; the poll after the second still shows the first
+        # duration until the node records the new one.
+        lines = [phase(228, "claim", 228, 1), logline(230, "produced sample", round=2), phase(304, "commit", 304, 2),
+                 phase(380, "claim", 380, 2), logline(382, "produced sample", round=3), phase(456, "commit", 456, 3)]
+        polls = [
+            {"ts": T0 + 231, "node": "n1", "block": 231, "lastSampleDurationSeconds": 0.75},
+            {"ts": T0 + 390, "node": "n1", "block": 390, "lastSampleDurationSeconds": 0.75},
+            {"ts": T0 + 400, "node": "n1", "block": 400, "lastSampleDurationSeconds": 0.5},
+        ]
+        r = self.rows(lines, polls=polls, length=76)
+        self.assertEqual(r[("n1", 4)]["sample_seconds"], "0.75")
+        self.assertEqual(r[("n1", 6)]["sample_seconds"], "0.50")
+
     def test_transactions(self):
         txs = [
             {"block": "460", "round": "3", "phase_block": "4", "phase": "commit", "kind": "commit", "node": "n1", "status": "ok", "error": ""},
@@ -382,9 +396,10 @@ class SummaryTest(unittest.TestCase):
         self.assertEqual(cells[2], "1")  # one commit sent in rounds 0 to 2
 
 
-def round_chain(length, early=False):
+def round_chain(length, early=False, false_phase=None):
     """A fake endpoint whose contracts change round at kL, or one block
-    early when early is set; every phase function answers true."""
+    early when early is set; every phase function answers true, except
+    the selector false_phase."""
     class Chain(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -397,7 +412,7 @@ def round_chain(length, early=False):
             if data == chainctl.SEL_CURRENT_ROUND:
                 res = "0x" + chainctl.word((block + (1 if early else 0)) // length)
             else:
-                res = "0x" + chainctl.word(1)
+                res = "0x" + chainctl.word(0 if data == false_phase else 1)
             body = json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": res}).encode()
             self.send_response(200)
             self.send_header("Content-Length", str(len(body)))
@@ -407,8 +422,8 @@ def round_chain(length, early=False):
 
 
 class BoundaryTest(unittest.TestCase):
-    def check(self, early):
-        srv = serve(round_chain(76, early))
+    def check(self, early, false_phase=None):
+        srv = serve(round_chain(76, early, false_phase))
         try:
             c = {"redistribution": "0x" + "aa" * 20, "priceOracle": "0x" + "bb" * 20}
             return chainctl.check_boundary(f"http://127.0.0.1:{srv.server_address[1]}", c, 76, 3)
@@ -423,6 +438,59 @@ class BoundaryTest(unittest.TestCase):
     def test_a_round_that_changes_one_block_early_fails(self):
         ok, desc = self.check(True)
         self.assertFalse(ok, desc)
+
+    def test_a_phase_split_that_disagrees_fails(self):
+        # Rounds change at kL, but the contract does not report the claim
+        # phase at kL + L/2.
+        ok, desc = self.check(False, chainctl.SEL_PHASE_CLAIM)
+        self.assertFalse(ok, desc)
+        self.assertIn("split:1110", desc)
+
+
+class HeadersTest(unittest.TestCase):
+    def test_a_head_below_the_last_one_is_marked_as_a_step_back(self):
+        heads = [3, 3, 1, 1]
+        calls = {"n": 0}
+
+        class Chain(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                if req["method"] == "eth_blockNumber":
+                    res = hex(heads[min(calls["n"], len(heads) - 1)])
+                    calls["n"] += 1
+                else:
+                    res = {"timestamp": hex(1000 + int(req["params"][0], 16))}
+                body = json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": res}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = serve(Chain)
+        d = make_run()
+        os.makedirs(os.path.join(d, "chain"))
+        with open(os.path.join(d, "chain", "anvil.pid"), "w") as f:
+            f.write(str(os.getpid()))
+        out, stop = os.path.join(d, "headers.tsv"), os.path.join(d, "STOP")
+        t = threading.Thread(target=chainctl.headers, args=(f"http://127.0.0.1:{srv.server_address[1]}", out, stop))
+        t.start()
+        try:
+            end = time.time() + 10
+            while calls["n"] < len(heads) + 1 and time.time() < end:
+                time.sleep(0.05)
+        finally:
+            open(stop, "w").close()
+            t.join(5)
+            srv.shutdown()
+            srv.server_close()
+        rows = [line.rstrip("\n").split("\t")[:2] for line in open(out)]
+        self.assertEqual(rows[:4], [["0", "1000"], ["1", "1001"], ["2", "1002"], ["3", "1003"]])
+        self.assertIn(["1", "step-back-from-3"], rows)
 
 
 class StreakTest(unittest.TestCase):
@@ -507,6 +575,14 @@ class LagTest(unittest.TestCase):
             return {"jsonrpc": "2.0", "id": req["id"], "result": {"number": hex(99)}}
         self.forward = forward
         self.assertEqual(self.lag("eth_getBlockByHash", ["0xabc", False])["result"], {"number": hex(99)})
+
+    def test_fee_history_ends_at_the_lagged_head(self):
+        self.lag("eth_feeHistory", [20, "latest", [10, 50]])
+        self.assertEqual(self.sent[-1]["params"][1], hex(100))
+        self.lag("eth_feeHistory", [20, hex(150), []])
+        self.assertEqual(self.sent[-1]["params"][1], hex(100))
+        self.lag("eth_feeHistory", [20, hex(90), []])
+        self.assertEqual(self.sent[-1]["params"][1], hex(90))
 
     def test_other_methods_pass(self):
         self.assertEqual(self.lag("eth_sendRawTransaction", ["0x01"])["result"], "upstream")
