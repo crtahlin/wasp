@@ -40,3 +40,6 @@ _testmain.go
 # Agent worktrees and local session state. A sync script committed a
 # gitlink from here once; keep the whole directory out.
 .claude/
+
+# Python bytecode from scripts/localchain
+__pycache__/
