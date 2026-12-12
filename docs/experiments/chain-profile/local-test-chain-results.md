@@ -23,12 +23,18 @@ host; the operator chose the workstation for these runs.
 
 ## Checking the harness itself
 
-`python3 -m unittest scripts/localchain/test_localchain.py`: 46 tests
-pass. Each of 34 deliberate breakages of the code they cover (phase
-arithmetic, error names, log parsing, round attribution with the node one
-block ahead of the chain, the chain scan, the first boundary, when the
-background loops stop, consecutive-round count, every proxy mode) made at
-least one test fail.
+`python3 -m unittest scripts/localchain/test_localchain.py`: 56 tests
+pass (counted at the last commit of the branch). 46 deliberate breakages
+of the code they cover were run (phase arithmetic, error names, log
+parsing, round attribution with the node one block ahead of the chain,
+counting a winner check once, the chain scan, the first boundary, the
+boundary and phase-split check, the step-back marker of the header
+recorder, when the background loops stop, sample durations,
+consecutive-round count, every proxy mode including the fee-history
+limit). 45 made at least one test fail. The one that did not stops
+counting the "winner check failed after retries" line and counts the
+"phase failed" line that always follows it instead (`agent.go`), which
+gives the same count, so no test can tell the two apart.
 
 **Reports regenerated.** After review, the report was changed to attribute
 log lines through the node's own phase changes instead of the chain head at
