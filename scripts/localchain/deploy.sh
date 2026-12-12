@@ -58,7 +58,11 @@ fi
 
 docker image inspect --format '{{index .RepoDigests 0}} {{.Id}}' "$IMG" >"$OUT/image.txt"
 
-docker run --rm --network "$NET" \
+# A fixed name, so a caller that is stopped can remove the container
+# (docker rm -f); stopping the docker client alone does not stop it.
+NAME=${LOCALCHAIN_CONTAINER:-localchain-deploy-$PORT}
+docker rm -f "$NAME" >/dev/null 2>&1 || true
+docker run --rm --name "$NAME" --network "$NET" \
 	-v "$CACHE:/root/.cache/hardhat-nodejs" \
 	-v "$OUT:/out" \
 	-v "$HERE/deploy-inner.sh:/lc/deploy-inner.sh:ro" \

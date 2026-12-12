@@ -165,6 +165,10 @@ class PhaseEvents:
                 found = e
         return found
 
+    def last_event(self, i):
+        """The node's most recent phase change at or before line i."""
+        return self._last(i)
+
     def current_round(self, i):
         """Contract round of the node's most recent phase change."""
         e = self._last(i)
@@ -202,6 +206,7 @@ def build_rows(length, logs, txs, heads, polls, checks):
     sample_at = {}  # node: [(time, round)] of "produced sample" lines
     for node, entries in logs.items():
         ev = PhaseEvents(entries, length)
+        gave_up = None  # phase event of the node's last "after retries" line
         for i, d in enumerate(entries):
             msg = d["msg"]
             if msg == "entered new phase" and d.get("block", "").isdigit():
@@ -228,6 +233,14 @@ def build_rows(length, logs, txs, heads, polls, checks):
                     add_reason(row(node, rnd), "play check reverted: " + revert_reason(err))
                 continue
             if msg in ("phase failed", "winner check failed after retries") and WINNER_REVERT in err:
+                # A build with #855 that gives up logs "winner check failed
+                # after retries" and then "phase failed" with the same error
+                # (agent.go); that is one lost check, counted once.
+                phase_event = ev.last_event(i)
+                if msg == "winner check failed after retries":
+                    gave_up = phase_event
+                elif gave_up is not None and gave_up == phase_event:
+                    continue
                 rnd = ev.current_round(i)
                 if rnd is not None:
                     row(node, rnd)["winner_check_reverts"] += 1

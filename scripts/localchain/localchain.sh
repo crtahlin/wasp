@@ -126,15 +126,26 @@ preflight() {
 # On a failure of a command that starts processes, stop what this run
 # started, so a failed deploy, bee init, setup or upload leaves nothing
 # running. STARTED holds the run directory once processes exist.
+# A signal ends the script with 128 + its number, so a stopped `up` or
+# `start` counts as a failure and cleans up too.
 STARTED=
+DEPLOY_PID=
+DEPLOY_CONTAINER=localchain-deploy-$PORT
 on_exit() {
 	local rc=$?
 	if [ "$rc" != 0 ] && [ -n "$STARTED" ] && [ -d "$STARTED" ]; then
 		echo "localchain: failed (exit $rc); stopping what $STARTED started" >&2
+		if [ -n "$DEPLOY_PID" ]; then
+			kill "$DEPLOY_PID" 2>/dev/null || true
+			docker rm -f "$DEPLOY_CONTAINER" >/dev/null 2>&1 || true
+		fi
 		LC_RUN=$STARTED cmd_down >&2 || true
 	fi
 }
 trap on_exit EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 start_anvil() { # run [load-state-file]
 	local R=$1
@@ -182,7 +193,12 @@ EOF
 	start_anvil "$R"
 	bg "$R/chain/headers.pid" "$R/chain/headers.log" "$PY" "$HERE/chainctl.py" headers "$URL" "$R/headers.tsv" "$R/STOP"
 	echo "anvil up at $BT s per block, round length $L; deploying"
-	bash "$HERE/deploy.sh" "$L" "$PORT" "$R/contracts"
+	# In the background, so a signal is handled at once instead of after
+	# the deploy (bash runs traps only between foreground commands).
+	LOCALCHAIN_CONTAINER=$DEPLOY_CONTAINER bash "$HERE/deploy.sh" "$L" "$PORT" "$R/contracts" &
+	DEPLOY_PID=$!
+	wait "$DEPLOY_PID" || die "deploy failed"
+	DEPLOY_PID=
 	"$PY" - "$R" <<'EOF'
 import json, sys
 r = sys.argv[1]

@@ -162,6 +162,21 @@ class BuildRowsTest(unittest.TestCase):
         self.assertEqual(r[("n1", 3)]["winner_check_reverts"], 1)
         self.assertEqual(r[("n1", 4)]["winner_check_retries"], 1)
 
+    def test_a_check_that_gives_up_after_retries_counts_once(self):
+        err = "IsWinner: execution reverted: custom error 0x6f118d82"
+        lines = [phase(531, "claim", 532, 3),
+                 logline(531, "winner check failed, asking again after one block", attempt=1, error=err),
+                 logline(536, "winner check failed after retries", attempts=6, error=err),
+                 logline(536, "phase failed", error=err, phase="claim", round=3),
+                 phase(683, "claim", 684, 4),
+                 logline(683, "phase failed", error=err, phase="claim", round=4)]
+        r = self.rows(lines)
+        self.assertEqual(r[("n1", 3)]["winner_check_reverts"], 1)
+        self.assertEqual(r[("n1", 3)]["winner_check_retries"], 1)
+        # A later failure without the give-up line (a build without #855)
+        # still counts.
+        self.assertEqual(r[("n1", 4)]["winner_check_reverts"], 1)
+
     def test_other_claim_errors_are_not_winner_check_reverts(self):
         lines = [phase(532, "claim", 532, 3),
                  logline(533, "phase failed", error="IsWinner: execution reverted: custom error 0x039f2e18", phase="claim", round=3)]
@@ -172,6 +187,15 @@ class BuildRowsTest(unittest.TestCase):
         err = "IsPlaying: owner 0x11ab0000000000000000000000000000000000ff depth 0: execution reverted: custom error 0x039f2e18"
         r = self.rows([phase(228, "claim", 228, 1), logline(229, "phase failed", error=err, phase="sample", round=1)])
         self.assertEqual(r[("n1", 2)]["not_played_reason"], "play check reverted: NotStaked")
+
+    def test_panic_needs_the_panic_text_not_any_code_in_parentheses(self):
+        err = "IsPlaying: owner (0x11) depth 0: execution reverted: custom error 0x039f2e18"
+        self.assertEqual(collect.revert_reason(err), "NotStaked")
+
+    def test_only_the_first_noticed_phase_change_is_kept(self):
+        # A node restarted inside a round logs the phase change again.
+        r = self.rows([phase(457, "commit", 457, 3), phase(470, "commit", 470, 3)])
+        self.assertEqual(r[("n1", 3)]["noticed_commit"], "457(+1,commit,head=457)")
 
     def test_revert_reason(self):
         self.assertEqual(collect.revert_reason(PLAY_UNDERFLOW), "arithmetic underflow (Panic 0x11)")
@@ -337,6 +361,68 @@ class WatchTest(unittest.TestCase):
             pass
         self.assertTrue(w2.stop())
         self.assertTrue(chainctl.Watch("/nonexistent/run/STOP").stop())
+
+
+class SummaryTest(unittest.TestCase):
+    def test_first_commit_round_and_commits_in_rounds_0_to_2(self):
+        def row(rnd, commit):
+            d = collect.empty_row("n1", rnd)
+            d["commit"] = commit
+            return d
+        rows = {
+            ("n1", 1): row(1, ""),
+            ("n1", 2): row(2, "310(+6,commit,reverted,MustStake2Rounds)"),
+            ("n1", 3): row(3, "457(+1,commit,ok)"),
+            ("n1", 4): row(4, "609(+1,commit,ok)"),
+        }
+        text = collect.summarise({"run": "t"}, rows, ["n1"], [], [])
+        line = [x for x in text.splitlines() if x.startswith("| n1 |")][0]
+        cells = [c.strip() for c in line.strip("|").split("|")]
+        self.assertEqual(cells[1], "3")  # first successful commit
+        self.assertEqual(cells[2], "1")  # one commit sent in rounds 0 to 2
+
+
+def round_chain(length, early=False):
+    """A fake endpoint whose contracts change round at kL, or one block
+    early when early is set; every phase function answers true."""
+    class Chain(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            data, block = req["params"][0]["data"], int(req["params"][1], 16)
+            if data == chainctl.SEL_CURRENT_ROUND:
+                res = "0x" + chainctl.word((block + (1 if early else 0)) // length)
+            else:
+                res = "0x" + chainctl.word(1)
+            body = json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": res}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+    return Chain
+
+
+class BoundaryTest(unittest.TestCase):
+    def check(self, early):
+        srv = serve(round_chain(76, early))
+        try:
+            c = {"redistribution": "0x" + "aa" * 20, "priceOracle": "0x" + "bb" * 20}
+            return chainctl.check_boundary(f"http://127.0.0.1:{srv.server_address[1]}", c, 76, 3)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_a_boundary_at_kl_passes(self):
+        ok, desc = self.check(False)
+        self.assertTrue(ok, desc)
+
+    def test_a_round_that_changes_one_block_early_fails(self):
+        ok, desc = self.check(True)
+        self.assertFalse(ok, desc)
 
 
 class StreakTest(unittest.TestCase):
