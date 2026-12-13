@@ -237,8 +237,9 @@
 ## postage.log-page-min, postage.snapshot, rpc.endpoints, rpc.block-sync-
 ## interval, block-time.drift-warning, fees.minimum-tip and fees.gas.fallback;
 ## it logs a warning listing any other value that differs from today's, and
-## refuses a round length other than 152 or auto while the storage incentives
-## run.
+## refuses auto or a round length other than 152 while the storage incentives
+## run (both until #903). The fees.* keys other than fees.minimum-tip and
+## fees.gas.fallback are refused as unknown keys until #905.
 # chain-profile: ""
 
 ## enable chequebook
