@@ -7,6 +7,7 @@ package chainprofile_test
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -677,5 +678,55 @@ func TestMalformedRedistributionAddressOnlyForTheLottery(t *testing.T) {
 	res, _ = load(t, "", 1, chainprofile.Flags{StakingAddress: "0x12"})
 	if res.Pending == nil || res.LotteryPending != nil {
 		t.Errorf("staking: pending %v lottery %v", res.Pending, res.LotteryPending)
+	}
+}
+
+// TestPercentagesNeedTheirSign checks that the percentage keys take only a
+// number with a % sign from 0% to 100%: a plain 20 read as a fraction
+// would be 2000% and switch the drift warning off without a word.
+func TestPercentagesNeedTheirSign(t *testing.T) {
+	t.Parallel()
+
+	for _, key := range []struct{ yaml, name string }{
+		{"block-time:\n  drift-warning: %s\n", "block-time.drift-warning"},
+		{"storage-incentives:\n  sample-budget-warning: %s\n", "storage-incentives.sample-budget-warning"},
+	} {
+		for _, tc := range []struct {
+			value string
+			want  float64 // -1: refused
+		}{
+			{"20%", 0.2},
+			{"12.5%", 0.125},
+			{"100%", 1},
+			{"20", -1},
+			{"0.2", -1},
+			{"150%", -1},
+			{"-5%", -1},
+			{"NaN%", -1},
+			{"x%", -1},
+		} {
+			res, _ := load(t, writeFile(t, "base: gnosis\n"+fmt.Sprintf(key.yaml, tc.value)), 1, chainprofile.Flags{})
+			if tc.want < 0 {
+				if res.Pending == nil || !strings.Contains(res.Pending.Error(), key.name) {
+					t.Errorf("%s %q: pending %v, want a refusal naming the key", key.name, tc.value, res.Pending)
+				}
+				continue
+			}
+			if res.Pending != nil {
+				t.Errorf("%s %q: pending %v", key.name, tc.value, res.Pending)
+				continue
+			}
+			got := res.Profile.BlockTime.DriftWarning
+			if key.name != "block-time.drift-warning" {
+				got = res.Profile.StorageIncentives.SampleBudgetWarning
+			}
+			if got != tc.want {
+				t.Errorf("%s %q: got %v, want %v", key.name, tc.value, got, tc.want)
+			}
+		}
+	}
+	res, _ := load(t, writeFile(t, "base: gnosis\nblock-time:\n  drift-warning: 20\n"), 1, chainprofile.Flags{})
+	if res.Pending == nil || !strings.Contains(res.Pending.Error(), "with a % sign") {
+		t.Errorf("plain number: pending %v, want it to say to write it with %%", res.Pending)
 	}
 }

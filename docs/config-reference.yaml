@@ -239,7 +239,10 @@
 ## it logs a warning listing any other value that differs from today's, and
 ## refuses auto or a round length other than 152 while the storage incentives
 ## run (both until #903). The fees.* keys other than fees.minimum-tip and
-## fees.gas.fallback are refused as unknown keys until #905.
+## fees.gas.fallback are refused as unknown keys until #905. Percentages
+## (block-time.drift-warning, storage-incentives.sample-budget-warning) are
+## written with a % sign, such as 20%, from 0% to 100%; a plain number is
+## refused.
 # chain-profile: ""
 
 ## enable chequebook

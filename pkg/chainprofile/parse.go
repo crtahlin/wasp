@@ -77,27 +77,22 @@ func CheckBlockTimeRange(d time.Duration) error {
 	return fmt.Errorf("block time %s is outside the accepted range of %s to %s", d, MinBlockTime, MaxBlockTime)
 }
 
-// parsePercent parses "12.5%" (or a plain fraction "0.125") into a fraction.
+// parsePercent parses a percentage written with its % sign, "12.5%", into
+// a fraction, from 0% to 100%. A plain number is refused: "20" could mean
+// 20% or 2000%, and read as a fraction it would silently set 2000%.
 func parsePercent(s string) (float64, error) {
 	s = strings.TrimSpace(s)
-	if strings.HasSuffix(s, "%") {
-		f, err := strconv.ParseFloat(strings.TrimSpace(strings.TrimSuffix(s, "%")), 64)
-		if err != nil {
-			return 0, fmt.Errorf("percentage %q: %w", s, err)
-		}
-		if f < 0 {
-			return 0, fmt.Errorf("negative percentage %q", s)
-		}
-		return f / 100, nil
+	if !strings.HasSuffix(s, "%") {
+		return 0, fmt.Errorf("%q is not a percentage: write it with a %% sign, such as 20%%", s)
 	}
-	f, err := strconv.ParseFloat(s, 64)
-	if err != nil {
-		return 0, fmt.Errorf("percentage %q: write it as a percentage, such as 20%%", s)
+	f, err := strconv.ParseFloat(strings.TrimSpace(strings.TrimSuffix(s, "%")), 64)
+	switch {
+	case err != nil || math.IsNaN(f) || math.IsInf(f, 0):
+		return 0, fmt.Errorf("%q is not a percentage: write it as a number with a %% sign, such as 20%%", s)
+	case f < 0 || f > 100:
+		return 0, fmt.Errorf("percentage %q is outside 0%% to 100%%", s)
 	}
-	if f < 0 {
-		return 0, fmt.Errorf("negative percentage %q", s)
-	}
-	return f, nil
+	return f / 100, nil
 }
 
 // parseWei parses a native amount in wei, with an optional unit: "0",
