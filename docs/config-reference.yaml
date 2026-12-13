@@ -235,10 +235,11 @@
 ## to 4 and 8.4. This build applies chain-id, block-time, the contracts and
 ## token addresses, postage.confirmation-depth, postage.log-page-max,
 ## postage.log-page-min, postage.snapshot, rpc.endpoints, rpc.block-sync-
-## interval, block-time.drift-warning, fees.minimum-tip and fees.gas.fallback;
-## it logs a warning listing any other value that differs from today's, and
-## refuses auto or a round length other than 152 while the storage incentives
-## run (both until #903). The fees.* keys other than fees.minimum-tip and
+## interval, block-time.drift-warning, fees.minimum-tip, fees.gas.fallback,
+## storage-incentives.blocks-per-round, storage-incentives.phase-check-blocks,
+## storage-incentives.reveal-guard.cancel-at-remaining-blocks and
+## contracts.storage-price-oracle (#903); it logs a warning listing any other
+## value that differs from today's. The fees.* keys other than fees.minimum-tip and
 ## fees.gas.fallback are refused as unknown keys until #905. Percentages
 ## (block-time.drift-warning, storage-incentives.sample-budget-warning) are
 ## written with a % sign, such as 20%, from 0% to 100%; a plain number is
@@ -279,6 +280,36 @@
 
 ## enable storage incentives feature
 # storage-incentives-enable: true
+
+## storage lottery round length in blocks, or auto (#903). Empty takes the
+## chain profile's storage-incentives.blocks-per-round: 152, stated, in the
+## gnosis, gnosis-eez and sepolia presets, auto in ethereum. Not a tuning
+## value: the contracts fix the round length, and the node checks this value
+## against them, at start with currentRound() at a real head and every round
+## at the round's first block and at the reveal and claim phase starts. A
+## number other than the contracts' refuses the start (after a second read
+## agrees, and after any owed reveal is sent) or, found while running, stops
+## the node playing; a failed read changes nothing. auto learns the length
+## from the contracts and plays only after two round changes agree, up to two
+## rounds after start; a reveal owed at a restart uses the length the commit
+## was made with. Costs per round about 3 header reads and 9 eth_call reads at
+## explicit blocks, about 21 eth_call reads while auto learns, on the node's
+## own RPC provider.
+# redistribution-blocks-per-round: ""
+
+## how many blocks apart the storage lottery checks for a phase change when a
+## phase (L/4 for L-block rounds) is longer than 10 blocks; otherwise every
+## block (#903). Not set: the chain profile's
+## storage-incentives.phase-check-blocks, 5 in gnosis and sepolia, 1 in
+## gnosis-eez and ethereum. Raising it notices a new phase later, losing up to
+## that many blocks of each phase and of the sampling window; above L/4 - 7
+## (31 at 152, 12 at 76) the reveal phase could be missed and the stake
+## frozen, so such a value is refused. Lowering it checks more often; with
+## block-sync-interval below it, each check can fetch a header, which costs
+## the RPC provider. The profile key
+## storage-incentives.reveal-guard.cancel-at-remaining-blocks (20) must be
+## above 4 and below L/4; 76-block rounds need a smaller value, such as 10.
+# storage-incentives-phase-check-blocks: 5
 
 ## wait, on a stop, for a pending storage-lottery reveal (default true).
 ##
