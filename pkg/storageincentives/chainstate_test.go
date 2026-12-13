@@ -286,7 +286,9 @@ func TestStopWaitChecksRealHead(t *testing.T) {
 }
 
 // TestOwedRound checks that the round a reveal is owed for is the newest
-// with a commit key and no reveal.
+// with a commit key and no reveal, whatever order the stored rounds are
+// visited in. Many owed rounds, read many times, make an answer that
+// depends on the map's iteration order fail the test on every run.
 func TestOwedRound(t *testing.T) {
 	t.Parallel()
 
@@ -294,13 +296,22 @@ func TestOwedRound(t *testing.T) {
 	if _, ok := f.state().OwedRound(); ok {
 		t.Fatal("owed with no commit key")
 	}
-	for _, round := range []uint64{3, 5, 4} {
+	// owed: rounds 10 to 29; newer rounds are revealed or have no key
+	for round := uint64(10); round < 30; round++ {
 		if err := f.state().SetCommitKey(round, []byte("key")); err != nil {
 			t.Fatal(err)
 		}
 	}
-	f.state().SetHasRevealed(5)
-	if round, ok := f.state().OwedRound(); !ok || round != 4 {
-		t.Fatalf("owed round %d %v, want 4: round 5 is revealed", round, ok)
+	for round := uint64(30); round < 40; round++ {
+		if err := f.state().SetCommitKey(round, []byte("key")); err != nil {
+			t.Fatal(err)
+		}
+		f.state().SetHasRevealed(round)
+	}
+	f.state().SetSampleData(50, SampleData{}, 0) // a round with data but no commit key
+	for i := 0; i < 200; i++ {
+		if round, ok := f.state().OwedRound(); !ok || round != 29 {
+			t.Fatalf("read %d: owed round %d %v, want 29", i, round, ok)
+		}
 	}
 }
