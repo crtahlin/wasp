@@ -527,6 +527,7 @@ func createServiceWithTracker(
 	if err != nil {
 		return nil, err
 	}
+	revealer.UseRoundTracker(rounds)
 
 	return storageincentives.New(
 		addr,

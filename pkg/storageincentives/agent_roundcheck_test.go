@@ -14,10 +14,16 @@ import (
 	"time"
 
 	"github.com/ethersphere/bee/v2/pkg/log"
+	"github.com/ethersphere/bee/v2/pkg/postage"
+	contractMock "github.com/ethersphere/bee/v2/pkg/postage/postagecontract/mock"
+	statestore "github.com/ethersphere/bee/v2/pkg/statestore/mock"
 	"github.com/ethersphere/bee/v2/pkg/storageincentives"
 	"github.com/ethersphere/bee/v2/pkg/storageincentives/redistribution"
+	"github.com/ethersphere/bee/v2/pkg/storageincentives/staking/mock"
 	"github.com/ethersphere/bee/v2/pkg/storer"
+	resMock "github.com/ethersphere/bee/v2/pkg/storer/mock"
 	"github.com/ethersphere/bee/v2/pkg/swarm"
+	transactionmock "github.com/ethersphere/bee/v2/pkg/transaction/mock"
 )
 
 // deployment answers the contracts' round reads for rounds of length
@@ -231,5 +237,53 @@ func TestAgentRunsTheRoundChecks(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+// TestAgentConstructionLeavesTheRevealerAlone: the node sets the round
+// tracker on the revealer before the early reveal starts; building the
+// agent while the early reveal reads the revealer's round length must not
+// write it again (a data race, seen with -race in review of #929).
+func TestAgentConstructionLeavesTheRevealerAlone(t *testing.T) {
+	t.Parallel()
+
+	backend := &mockchainBackend{incrementBy: 0, block: 12, balance: big.NewInt(0)}
+	blockTime := func() time.Duration { return time.Hour }
+	rounds := storageincentives.StatedRoundTracker(12, blockTime)
+	contract := &mockContract{t: t, expectedRadius: 8}
+	revealer, err := newRevealer(statestore.NewStateStore(), contract, transactionmock.New(), revealBackend{backend}, blockTime, 12)
+	if err != nil {
+		t.Fatal(err)
+	}
+	revealer.UseRoundTracker(rounds) // as the node does, before the early reveal
+
+	done := make(chan struct{})
+	reads := make(chan struct{})
+	go func() {
+		defer close(reads)
+		for {
+			select {
+			case <-done:
+				return
+			default:
+			}
+			// the round length reads of the early reveal and the stop wait
+			revealer.Pending()
+			revealer.WaitBudget()
+		}
+	}()
+
+	agent, err := storageincentives.New(swarm.RandAddress(t), backend, contract,
+		contractMock.New(contractMock.WithExpiresBatchesFunc(func(context.Context) error { return nil })),
+		mock.New(mock.WithIsFrozen(func(context.Context, uint64) (bool, error) { return false, nil })),
+		resMock.NewReserve(resMock.WithSample(storer.RandSample(t, nil))),
+		func() bool { return true }, blockTime, rounds, revealer, &postage.NoOpBatchStore{}, &mockHealth{}, log.Noop, storer.ReserveProofModeClassic)
+	if err != nil {
+		t.Fatal(err)
+	}
+	close(done)
+	<-reads
+	if err := agent.Close(); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -101,7 +101,10 @@ type Agent struct {
 	blockedSkipLogged map[PhaseType]uint64
 }
 
-// New starts the agent on the node's shared Revealer and its state.
+// New starts the agent on the node's shared Revealer and its state. The
+// caller sets rounds on the revealer (Revealer.UseRoundTracker) before the
+// revealer starts, so both play with the same round length; New does not
+// touch it, because the early reveal may already be reading it.
 func New(overlay swarm.Address,
 	backend ChainBackend,
 	contract redistribution.Contract,
@@ -138,8 +141,6 @@ func New(overlay swarm.Address,
 	}
 	a.setStopCounts()
 	a.metrics.Enabled.Set(1)
-	// the revealer and the agent play with the same round length
-	revealer.UseRoundTracker(rounds)
 
 	a.wg.Add(1)
 	go a.start(blockTime)
