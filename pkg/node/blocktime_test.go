@@ -5,9 +5,14 @@
 package node
 
 import (
+	"bytes"
+	"context"
+	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/ethersphere/bee/v2/pkg/log"
 	"github.com/ethersphere/bee/v2/pkg/transaction"
 	"github.com/ethersphere/bee/v2/pkg/transaction/backendmock"
 )
@@ -86,4 +91,53 @@ func TestBlockTimeDrift(t *testing.T) {
 			}
 		}
 	})
+
+	// The chain profile's block-time.drift-warning sets the tolerance
+	// (#902): a 25% difference warns at 20% and not at 30%.
+	t.Run("profile tolerance", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			tolerance float64
+			warns     bool
+		}{{0.2, true}, {0.3, false}, {0, true}} {
+			d := &blockTimeDrift{configured: 4 * time.Second, tolerance: tc.tolerance}
+			warned := false
+			for m := 0; m <= 10; m++ {
+				warned = warned || d.check(at(m), 5*time.Second)
+			}
+			if warned != tc.warns {
+				t.Errorf("tolerance %v: warned %v, want %v", tc.tolerance, warned, tc.warns)
+			}
+		}
+	})
+}
+
+// TestWatchBlockTimeUsesProfileTolerance checks that watchBlockTime warns
+// with the chain profile's block-time.drift-warning, not the compiled-in
+// 20% (#902).
+func TestWatchBlockTimeUsesProfileTolerance(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		tolerance float64
+		warns     bool
+	}{{0.2, true}, {0.3, false}} {
+		synctest.Test(t, func(t *testing.T) {
+			var buf bytes.Buffer
+			logger := log.NewLogger("test", log.WithSink(&buf), log.WithVerbosity(log.VerbosityWarning))
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				watchBlockTime(ctx, logger, timedBackend{backendmock.New(), 5 * time.Second}, 4*time.Second, true, tc.tolerance)
+			}()
+			time.Sleep(15 * time.Minute)
+			synctest.Wait()
+			cancel()
+			<-done
+			if warned := strings.Contains(buf.String(), "observed block time differs"); warned != tc.warns {
+				t.Errorf("tolerance %v: warned %v, want %v", tc.tolerance, warned, tc.warns)
+			}
+		})
+	}
 }

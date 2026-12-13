@@ -17,9 +17,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"syscall"
-	"time"
 
-	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethersphere/bee/v2"
 	"github.com/ethersphere/bee/v2/pkg/accesscontrol"
 	"github.com/ethersphere/bee/v2/pkg/bmt"
@@ -244,18 +242,15 @@ func buildBeeNode(ctx context.Context, c *command, cmd *cobra.Command, logger lo
 		networkID = chaincfg.Mainnet.NetworkID
 	}
 
-	bootnodes := c.config.GetStringSlice(optionNameBootnodes)
-	blockTime := c.config.GetUint64(optionNameBlockTime)
-
-	networkConfig := getConfigByNetworkID(networkID, blockTime)
-
+	bootNodes := bootNodesByNetworkID(networkID)
 	if c.config.IsSet(optionNameBootnodes) {
-		networkConfig.bootNodes = bootnodes
+		bootNodes = c.config.GetStringSlice(optionNameBootnodes)
 	}
 
-	if c.config.IsSet(optionNameBlockTime) && blockTime != 0 {
-		networkConfig.blockTime = time.Duration(blockTime) * time.Second
-	}
+	// The chain profile (#902). Refusals found while loading it are not
+	// returned here: the node raises them after its early reveal has
+	// started, so that a reveal owed at a refused restart is still sent.
+	chainProfile := resolveChainProfile(c.config, logger, networkID)
 
 	staticNodesOpt := c.config.GetStringSlice(optionNameStaticNodes)
 	staticNodes := make([]swarm.Address, 0, len(staticNodesOpt))
@@ -331,40 +326,24 @@ func buildBeeNode(ctx context.Context, c *command, cmd *cobra.Command, logger lo
 			"os", runtime.GOOS, "arch", runtime.GOARCH, "avx2_or_avx512", keccak.HasSIMD())
 	}
 
-	var bzzTokenAddress common.Address
-	if a := c.config.GetString(optionNameBzzTokenAddress); a != "" {
-		if !common.IsHexAddress(a) {
-			return nil, errors.New("malformed bzz token address")
-		}
-		bzzTokenAddress = common.HexToAddress(a)
-	}
-
-	b, err := node.NewBee(ctx, c.config.GetString(optionNameP2PAddr), signerConfig.publicKey, signerConfig.signer, networkID, logger, signerConfig.libp2pPrivateKey, signerConfig.pssPrivateKey, signerConfig.session, &node.Options{
+	nodeOptions := &node.Options{
 		Addr:                            c.config.GetString(optionNameP2PAddr),
 		AllowPrivateCIDRs:               c.config.GetBool(optionNameAllowPrivateCIDRs),
 		APIAddr:                         c.config.GetString(optionNameAPIAddr),
 		EnableWSS:                       c.config.GetBool(optionNameP2PWSSEnable),
 		WSSAddr:                         c.config.GetString(optionP2PWSSAddr),
 		AutoTLSStorageDir:               filepath.Join(c.config.GetString(optionNameDataDir), "autotls"),
-		BlockchainRpcEndpoints:          rpcEndpoints(c.config),
 		BlockchainRpcDialTimeout:        c.config.GetDuration(configKeyBlockchainRpcDialTimeout),
 		BlockchainRpcTLSTimeout:         c.config.GetDuration(configKeyBlockchainRpcTLSTimeout),
 		BlockchainRpcIdleTimeout:        c.config.GetDuration(configKeyBlockchainRpcIdleTimeout),
 		BlockchainRpcKeepalive:          c.config.GetDuration(configKeyBlockchainRpcKeepalive),
-		BzzTokenAddress:                 bzzTokenAddress,
 		BlockProfile:                    c.config.GetBool(optionNamePProfBlock),
-		BlockTime:                       networkConfig.blockTime,
-		BlockTimeSet:                    c.config.IsSet(optionNameBlockTime) && blockTime != 0,
-		PostageConfirmationDepth:        c.config.GetUint64(optionNamePostageConfirmationDepth),
 		PostageStallShutdown:            c.config.GetDuration(optionNamePostageStallShutdown),
-		PostageSyncBlockRange:           c.config.GetUint64(optionNamePostageSyncBlockRange),
 		StopWaitForReveal:               c.config.GetBool(optionNameStopWaitForReveal),
-		BlockSyncInterval:               c.config.GetUint64(optionNameBlockSyncInterval),
 		BootnodeMode:                    bootNode,
-		Bootnodes:                       networkConfig.bootNodes,
+		Bootnodes:                       bootNodes,
 		CacheCapacity:                   c.config.GetUint64(optionNameCacheCapacity),
 		AutoTLSCAEndpoint:               c.config.GetString(optionAutoTLSCAEndpoint),
-		ChainID:                         networkConfig.chainID,
 		ChequebookEnable:                c.config.GetBool(optionNameChequebookEnable),
 		ChequebookVerification:          c.config.GetBool(optionNameChequebookVerification),
 		ChequebookMinBalance:            c.config.GetString(optionNameChequebookMinBalance),
@@ -395,8 +374,6 @@ func buildBeeNode(ctx context.Context, c *command, cmd *cobra.Command, logger lo
 		P2PInboundConnectionLimitSet:    c.config.IsSet(optionNameP2PInboundConnectionRate) || c.config.IsSet(optionNameP2PInboundConnectionBurst),
 		P2PStreamLimits:                 inboundStreamLimits(c.config),
 		Logger:                          logger,
-		MinimumGasTipCap:                c.config.GetUint64(optionNameMinimumGasTipCap),
-		GasLimitFallback:                c.config.GetUint64(optionNameGasLimitFallback),
 		MinimumStorageRadius:            c.config.GetUint(optionMinimumStorageRadius),
 		MutexProfile:                    c.config.GetBool(optionNamePProfMutex),
 		NATAddr:                         c.config.GetString(optionNameNATAddr),
@@ -406,10 +383,7 @@ func buildBeeNode(ctx context.Context, c *command, cmd *cobra.Command, logger lo
 		PaymentThreshold:                c.config.GetString(optionNamePaymentThreshold),
 		PaymentTolerance:                c.config.GetInt64(optionNamePaymentTolerance),
 		RefreshAllowanceAccrual:         c.config.GetString(optionNameRefreshAllowanceAccrual),
-		PostageContractAddress:          c.config.GetString(optionNamePostageContractAddress),
-		PostageContractStartBlock:       c.config.GetUint64(optionNamePostageContractStartBlock),
 		PriceOracleAddress:              c.config.GetString(optionNamePriceOracleAddress),
-		RedistributionContractAddress:   c.config.GetString(optionNameRedistributionAddress),
 		ReserveCapacityDoubling:         c.config.GetInt(optionReserveCapacityDoubling),
 		MaxReserveCapacityDoubling:      c.config.GetInt(optionMaxReserveCapacityDoubling),
 		RedistributionSyncRateThreshold: c.config.GetInt(optionRedistributionSyncRateThreshold),
@@ -421,8 +395,6 @@ func buildBeeNode(ctx context.Context, c *command, cmd *cobra.Command, logger lo
 		ProvidersEnable:                 c.config.GetBool(optionNameProvidersEnable),
 		ProvidersPaymentThreshold:       c.config.GetString(optionNameProvidersPaymentThreshold),
 		ProvidersCreditBudget:           c.config.GetString(optionNameProvidersCreditBudget),
-		SkipPostageSnapshot:             c.config.GetBool(optionSkipPostageSnapshot),
-		StakingContractAddress:          c.config.GetString(optionNameStakingAddress),
 		StakeRecoveryOnStartup:          c.config.GetString(optionNameStakeRecoveryOnStartup),
 		StatestoreCacheCapacity:         c.config.GetUint64(optionNameStateStoreCacheCapacity),
 		StaticNodes:                     staticNodes,
@@ -452,7 +424,10 @@ func buildBeeNode(ctx context.Context, c *command, cmd *cobra.Command, logger lo
 		ReserveWakeUpDuration:           c.config.GetDuration(optionNameReserveWakeUpDuration),
 		ReserveBatchSweepInterval:       c.config.GetDuration(optionNameReserveBatchSweepInterval),
 		WhitelistedWithdrawalAddress:    c.config.GetStringSlice(optionNameWhitelistedWithdrawalAddress),
-	})
+	}
+	applyChainProfile(nodeOptions, chainProfile)
+
+	b, err := node.NewBee(ctx, c.config.GetString(optionNameP2PAddr), signerConfig.publicKey, signerConfig.signer, networkID, logger, signerConfig.libp2pPrivateKey, signerConfig.pssPrivateKey, signerConfig.session, nodeOptions)
 
 	return b, err
 }
@@ -571,30 +546,16 @@ func (c *command) configureSigner(cmd *cobra.Command, logger log.Logger) (config
 	}, nil
 }
 
-type networkConfig struct {
-	bootNodes []string
-	blockTime time.Duration
-	chainID   int64
-}
-
-func getConfigByNetworkID(networkID uint64, defaultBlockTimeInSeconds uint64) *networkConfig {
-	config := networkConfig{
-		blockTime: time.Duration(defaultBlockTimeInSeconds) * time.Second,
-	}
+// bootNodesByNetworkID returns the boot nodes of a Swarm network. They
+// belong to the network, not to the chain, so they stay keyed by network ID
+// whatever the chain profile says.
+func bootNodesByNetworkID(networkID uint64) []string {
 	switch networkID {
 	case chaincfg.Mainnet.NetworkID:
-		config.bootNodes = []string{"/dnsaddr/mainnet.ethswarm.org"}
-		config.blockTime = 5 * time.Second
-		config.chainID = chaincfg.Mainnet.ChainID
-	case 5: // Staging.
-		config.chainID = chaincfg.Testnet.ChainID
+		return []string{"/dnsaddr/mainnet.ethswarm.org"}
 	case chaincfg.Testnet.NetworkID:
-		config.bootNodes = []string{"/dnsaddr/testnet.ethswarm.org"}
-		config.blockTime = 12 * time.Second
-		config.chainID = chaincfg.Testnet.ChainID
-	default: // Will use the value provided by the chain.
-		config.chainID = -1
+		return []string{"/dnsaddr/testnet.ethswarm.org"}
+	default:
+		return nil
 	}
-
-	return &config
 }

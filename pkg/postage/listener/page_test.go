@@ -133,6 +133,29 @@ func TestPageNotBelowMinimum(t *testing.T) {
 	}
 }
 
+// TestPageNotBelowConfiguredMinimum checks that WithMinBlockPage, the chain
+// profile's postage.log-page-min, sets the page the pager settles at.
+func TestPageNotBelowConfiguredMinimum(t *testing.T) {
+	defer listener.SetStaleMaxBackoff(20 * time.Millisecond)()
+
+	f := &rangeLimitFilterer{limit: 10}
+	startStale(t, f, log.Noop, listener.WithMinBlockPage(300))
+
+	waitFor(t, "the page to reach the minimum", func() bool {
+		s, _ := f.log()
+		return len(s) >= 12
+	})
+	sizes, _ := f.log()
+	for i, s := range sizes {
+		if s < 300 {
+			t.Fatalf("query %d covered %d blocks, below the configured minimum 300", i, s)
+		}
+	}
+	if last := sizes[len(sizes)-1]; last != 300 {
+		t.Fatalf("page settled at %d, want the configured minimum 300; sizes %v", last, sizes)
+	}
+}
+
 // TestBlockNumberFailureKeepsPage checks that a failed block number query
 // does not change the page: only a refused log query does.
 func TestBlockNumberFailureKeepsPage(t *testing.T) {

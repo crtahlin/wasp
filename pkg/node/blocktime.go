@@ -20,7 +20,8 @@ import (
 
 const (
 	// blockTimeDriftTolerance is how far, as a fraction, the observed block
-	// time may differ from the configured one before the operator is warned.
+	// time may differ from the configured one before the operator is warned,
+	// when the chain profile does not say (block-time.drift-warning).
 	blockTimeDriftTolerance = 0.2
 	// blockTimeDriftPeriod is how long the difference must last before the
 	// warning, so one noisy measurement does not produce it.
@@ -44,8 +45,11 @@ func blockTimeFunc(backend transaction.Backend, configured time.Duration, explic
 // blockTimeDriftPeriod.
 type blockTimeDrift struct {
 	configured time.Duration
-	since      time.Time // when the current difference began, zero if none
-	warned     bool
+	// tolerance is the chain profile's block-time.drift-warning; 0 means
+	// blockTimeDriftTolerance.
+	tolerance float64
+	since     time.Time // when the current difference began, zero if none
+	warned    bool
 }
 
 // check records one observation and reports whether to warn now. An
@@ -59,7 +63,11 @@ func (d *blockTimeDrift) check(now time.Time, observed time.Duration) bool {
 	if diff < 0 {
 		diff = -diff
 	}
-	if diff <= blockTimeDriftTolerance {
+	tolerance := d.tolerance
+	if tolerance <= 0 {
+		tolerance = blockTimeDriftTolerance
+	}
+	if diff <= tolerance {
 		d.since = time.Time{}
 		return false
 	}
@@ -78,13 +86,13 @@ func (d *blockTimeDrift) check(now time.Time, observed time.Duration) bool {
 
 // watchBlockTime warns once when the chain's observed block time has differed
 // from the configured one for blockTimeDriftPeriod. It returns when ctx ends.
-func watchBlockTime(ctx context.Context, logger log.Logger, backend transaction.Backend, configured time.Duration, explicit bool) {
+func watchBlockTime(ctx context.Context, logger log.Logger, backend transaction.Backend, configured time.Duration, explicit bool, tolerance float64) {
 	timer, ok := backend.(transaction.BlockTimer)
 	if !ok {
 		return
 	}
 
-	drift := &blockTimeDrift{configured: configured}
+	drift := &blockTimeDrift{configured: configured, tolerance: tolerance}
 	ticker := time.NewTicker(blockTimeCheckInterval)
 	defer ticker.Stop()
 

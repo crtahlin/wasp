@@ -192,6 +192,9 @@ func validate(p Profile) []error {
 	} else {
 		add(CheckBlockTimeRange(p.BlockTime.Fallback))
 	}
+	if p.BlockTime.DriftWarning <= 0 {
+		add(errors.New("block-time.drift-warning: must be above 0%"))
+	}
 	if p.ChainID <= 0 {
 		add(fmt.Errorf("chain-id %d: must be a positive chain ID", p.ChainID))
 	}

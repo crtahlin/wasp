@@ -345,6 +345,7 @@ func TestFileRefusals(t *testing.T) {
 		{"confirmation depth", "base: gnosis\npostage:\n  confirmation-depth: 65\n", "confirmation-depth 65"},
 		{"block time", "base: gnosis\nblock-time:\n  fallback: 50ms\n", "outside the accepted range"},
 		{"not yaml", "base: [gnosis\n", "parse"},
+		{"drift warning zero", "base: gnosis\nblock-time:\n  drift-warning: 0%\n", "drift-warning"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

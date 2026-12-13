@@ -31,6 +31,7 @@ import (
 	"github.com/ethersphere/bee/v2/pkg/accounting"
 	"github.com/ethersphere/bee/v2/pkg/addressbook"
 	"github.com/ethersphere/bee/v2/pkg/api"
+	"github.com/ethersphere/bee/v2/pkg/chainprofile"
 	"github.com/ethersphere/bee/v2/pkg/config"
 	"github.com/ethersphere/bee/v2/pkg/crypto"
 	"github.com/ethersphere/bee/v2/pkg/feeds/factory"
@@ -159,13 +160,23 @@ type Options struct {
 	BlockchainRpcTLSTimeout  time.Duration
 	BlockchainRpcIdleTimeout time.Duration
 	BlockchainRpcKeepalive   time.Duration
-	BzzTokenAddress          common.Address
 	BlockProfile             bool
 	BlockTime                time.Duration
 	// BlockTimeSet reports that the operator set block-time explicitly. Then
 	// BlockTime is used as is; otherwise it is only the starting value until
 	// the chain's block time has been observed (#540).
 	BlockTimeSet bool
+	// ChainProfile is the resolved chain profile (#902): the contracts,
+	// tokens and chain settings the node uses. Nil selects the profile the
+	// network ID selects, with no flags applied.
+	ChainProfile *chainprofile.Profile
+	// ChainProfileFallback is the profile the network ID selects, with the
+	// flags applied. A start refused by the chain-ID check is built from it
+	// until the refusal is raised.
+	ChainProfileFallback *chainprofile.Profile
+	// ChainProfileRefusal is a refusal found while loading the chain
+	// profile, or nil.
+	ChainProfileRefusal error
 	// PostageConfirmationDepth is how many blocks behind the chain head postage
 	// events must be before they are applied (#545). At least 1.
 	PostageConfirmationDepth uint64
@@ -225,10 +236,7 @@ type Options struct {
 	PaymentThreshold                string
 	PaymentTolerance                int64
 	RefreshAllowanceAccrual         string
-	PostageContractAddress          string
-	PostageContractStartBlock       uint64
 	PriceOracleAddress              string
-	RedistributionContractAddress   string
 	ReserveCapacityDoubling         int
 	MaxReserveCapacityDoubling      int
 	ReserveCapacity                 uint64
@@ -243,7 +251,6 @@ type Options struct {
 	ProvidersPaymentThreshold       string
 	ProvidersCreditBudget           string
 	SkipPostageSnapshot             bool
-	StakingContractAddress          string
 	StatestoreCacheCapacity         uint64
 	StaticNodes                     []swarm.Address
 	SwapEnable                      bool
@@ -524,6 +531,16 @@ func NewBee(
 		return nil, fmt.Errorf("invalid NAT address %s: %w", o.NATAddr, err)
 	}
 
+	if o.ChainProfileRefusal != nil {
+		return nil, o.ChainProfileRefusal
+	}
+
+	profile := o.ChainProfile
+	if profile == nil {
+		p := chainprofile.ForNetworkID(networkID, o.BlockTime)
+		profile = &p
+	}
+
 	if err := validatePostageConfirmationDepth(o.PostageConfirmationDepth); err != nil {
 		return nil, err
 	}
@@ -768,10 +785,16 @@ func NewBee(
 
 	logger.Info("using chain with network", "chain_id", chainID, "network_id", networkID)
 
+	chainCfg, knownChain := profile.ChainConfig(chainID)
+	if chainEnabled && profile.ChainID == chainprofile.FromEndpoint && !knownChain {
+		logger.Warning("no chain profile preset describes this chain; using the built-in contract ABI set",
+			"chain_id", chainID, "abi", chainprofile.ABIV094)
+	}
+
 	b.ethClientCloser = chainBackend.Close
 
 	blockTime := blockTimeFunc(chainBackend, o.BlockTime, o.BlockTimeSet)
-	go watchBlockTime(ctx, logger, chainBackend, o.BlockTime, o.BlockTimeSet)
+	go watchBlockTime(ctx, logger, chainBackend, o.BlockTime, o.BlockTimeSet, profile.BlockTime.DriftWarning)
 	b.transactionCloser = transactionService
 	b.transactionMonitorCloser = transactionMonitor
 
@@ -792,14 +815,10 @@ func NewBee(
 		revealer               *storageincentives.Revealer
 	)
 	if o.FullNodeMode && !o.BootnodeMode && o.EnableStorageIncentives {
-		chainCfg, _ := config.GetByChainID(chainID)
-		redistributionContractAddress := chainCfg.RedistributionAddress
-		if o.RedistributionContractAddress != "" {
-			if !common.IsHexAddress(o.RedistributionContractAddress) {
-				return nil, errors.New("malformed redistribution contract address")
-			}
-			redistributionContractAddress = common.HexToAddress(o.RedistributionContractAddress)
+		if err := profile.RoundLengthSupported(); err != nil {
+			return nil, err
 		}
+		redistributionContractAddress := chainCfg.RedistributionAddress
 
 		redistributionContract = redistribution.New(swarmAddress, overlayEthAddress, logger, transactionService, redistributionContractAddress, abiutil.MustParseABI(chainCfg.RedistributionABI), contractGasLimit)
 		// a transaction to this contract is a lottery transaction, never
@@ -912,12 +931,7 @@ func NewBee(
 		}
 	}
 
-	chainCfg, knownChain := config.GetByChainID(chainID)
-
 	bzzTokenAddress := chainCfg.TokenContractAddress
-	if o.BzzTokenAddress != (common.Address{}) {
-		bzzTokenAddress = o.BzzTokenAddress
-	}
 
 	if chainEnabled {
 		if bzzTokenAddress == (common.Address{}) {
@@ -928,7 +942,7 @@ func NewBee(
 	}
 
 	if o.SwapEnable {
-		chequebookFactory, err := InitChequebookFactory(logger, chainBackend, chainID, transactionService, o.SwapFactoryAddress)
+		chequebookFactory, err := InitChequebookFactory(logger, chainBackend, chainID, transactionService, swapAddressSetting(o.SwapFactoryAddress, chainCfg.CurrentFactoryAddress, chainID, func(c config.ChainConfig) common.Address { return c.CurrentFactoryAddress }))
 		if err != nil {
 			return nil, fmt.Errorf("init chequebook factory: %w", err)
 		}
@@ -1118,16 +1132,7 @@ func NewBee(
 	)
 
 	postageStampContractAddress, postageSyncStart := chainCfg.PostageStampAddress, chainCfg.PostageStampStartBlock
-	if o.PostageContractAddress != "" {
-		if !common.IsHexAddress(o.PostageContractAddress) {
-			return nil, errors.New("malformed postage stamp address")
-		}
-		postageStampContractAddress = common.HexToAddress(o.PostageContractAddress)
-		if o.PostageContractStartBlock == 0 {
-			return nil, errors.New("postage contract start block option not provided")
-		}
-		postageSyncStart = o.PostageContractStartBlock
-	} else if !knownChain {
+	if postageStampContractAddress == (common.Address{}) {
 		return nil, errors.New("no known postage stamp addresses for this network")
 	}
 
@@ -1145,7 +1150,7 @@ func NewBee(
 		contractGasLimit,
 	)
 
-	eventListener = listener.New(b.syncingStopped, logger, chainBackend, postageStampContractAddress, postageStampContractABI, blockTime, o.PostageConfirmationDepth, postageSyncingStallingTimeout, postageSyncingBackoffTimeout, listener.WithStallShutdown(o.PostageStallShutdown), listener.WithBlockPage(o.PostageSyncBlockRange))
+	eventListener = listener.New(b.syncingStopped, logger, chainBackend, postageStampContractAddress, postageStampContractABI, blockTime, o.PostageConfirmationDepth, postageSyncingStallingTimeout, postageSyncingBackoffTimeout, listener.WithStallShutdown(o.PostageStallShutdown), listener.WithBlockPage(o.PostageSyncBlockRange), listener.WithMinBlockPage(profile.Postage.LogPageMin))
 	b.listenerCloser = eventListener
 
 	// Construct protocols.
@@ -1476,7 +1481,7 @@ func NewBee(
 			chequeStore,
 			cashoutService,
 			acc,
-			o.PriceOracleAddress,
+			swapAddressSetting(o.PriceOracleAddress, chainCfg.SwapPriceOracleAddress, chainID, func(c config.ChainConfig) common.Address { return c.SwapPriceOracleAddress }),
 			chainID,
 			transactionService,
 		)
@@ -1629,12 +1634,6 @@ func NewBee(
 	}()
 
 	stakingContractAddress := chainCfg.StakingAddress
-	if o.StakingContractAddress != "" {
-		if !common.IsHexAddress(o.StakingContractAddress) {
-			return nil, errors.New("malformed staking contract address")
-		}
-		stakingContractAddress = common.HexToAddress(o.StakingContractAddress)
-	}
 
 	stakingContract := staking.New(overlayEthAddress, stakingContractAddress, abiutil.MustParseABI(chainCfg.StakingABI), bzzTokenAddress, transactionService, common.BytesToHash(nonce), contractGasLimit, uint8(o.ReserveCapacityDoubling))
 
@@ -2258,4 +2257,19 @@ func optionalInt(v int) *int {
 		return nil
 	}
 	return &v
+}
+
+// swapAddressSetting returns the address setting the swap set-up reads: the
+// flag as before profiles when it is set, otherwise the chain profile's
+// address when it differs from the one pkg/config knows for the chain, and
+// otherwise empty, which keeps the set-up's own default and its log line.
+func swapAddressSetting(flag string, profileAddr common.Address, chainID int64, known func(config.ChainConfig) common.Address) string {
+	if flag != "" {
+		return flag
+	}
+	cfg, found := config.GetByChainID(chainID)
+	if profileAddr == (common.Address{}) || (found && profileAddr == known(cfg)) {
+		return ""
+	}
+	return profileAddr.Hex()
 }
