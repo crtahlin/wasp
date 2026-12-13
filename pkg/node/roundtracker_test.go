@@ -94,8 +94,14 @@ func TestNewRoundTrackerWiring(t *testing.T) {
 		if tr.Length() != 76 || r.CommittingWith().RoundLength != 76 {
 			t.Fatalf("learned %d, commits with %d; want 76", tr.Length(), r.CommittingWith().RoundLength)
 		}
-		if src, at := tr.Source(); src != storageincentives.RoundSourceLearned || at == 0 {
+		src, at := tr.Source()
+		if src != storageincentives.RoundSourceLearned || at == 0 {
 			t.Fatalf("source %s at %d", src, at)
+		}
+		// the confirming check's block reaches the revealer, which adds it
+		// to the persisted chain state once a commit has written it
+		if got := r.CommittingWith().ConfirmedAtBlock; got != at {
+			t.Fatalf("revealer has the confirmation block %d, want %d", got, at)
 		}
 	})
 
