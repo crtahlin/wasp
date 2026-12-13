@@ -222,7 +222,21 @@ func TestParseBlockTime(t *testing.T) {
 		{"2m", 2 * time.Minute, true, false},
 		{"-1", 0, false, false},
 		{"abc", 0, false, false},
-		{"", 0, false, false},
+		{"", 0, true, true}, // not set, as an empty number setting was
+		{"  ", 0, true, true},
+		{"0s", 0, true, true},
+		{"0.0ms", 0, true, true},
+		{"0.0", 0, true, true},
+		{"NaN", 0, false, false},
+		{"nan", 0, false, false},
+		{"Inf", 0, false, false},
+		{"+Inf", 0, false, false},
+		{"-Inf", 0, false, false},
+		{"1e-12", 0, false, false},
+		{"0.0000000001s", 0, false, false},
+		{"1e30", 0, false, false},
+		{"1e-3", time.Millisecond, true, false},
+		{"99ms", 99 * time.Millisecond, true, false},
 	} {
 		d, err := chainprofile.ParseBlockTime(tc.in)
 		if (err == nil) != tc.parseOK {
@@ -507,6 +521,41 @@ func TestFlagRefusals(t *testing.T) {
 
 // TestBlockTimeZero checks that 0 keeps its meaning: not set on network
 // IDs 1 and 10, and a configured 0 s that is not explicit on others.
+// TestBlockTimeNotFinite checks that NaN and infinities are refused as
+// such: converted to a duration they give 0 or a negative value, depending
+// on the CPU.
+func TestBlockTimeNotFinite(t *testing.T) {
+	t.Parallel()
+	for _, v := range []string{"NaN", "nan", "Inf", "+Inf", "-Inf"} {
+		if _, err := chainprofile.ParseBlockTime(v); err == nil || !strings.Contains(err.Error(), "not a finite number") {
+			t.Errorf("%q: %v, want it refused as not a finite number", v, err)
+		}
+	}
+}
+
+// TestBlockTimeNotSetOrRefused checks that only 0 and an empty value mean
+// not set, and that a value that only looks like a number is refused
+// instead of passing as not set.
+func TestBlockTimeNotSetOrRefused(t *testing.T) {
+	t.Parallel()
+
+	for _, v := range []string{"", "0"} {
+		res, _ := load(t, "gnosis-eez", 1, chainprofile.Flags{BlockTime: str(v)})
+		if res.Pending != nil || res.Profile.BlockTime.Fallback != 2*time.Second || res.Profile.BlockTime.Explicit {
+			t.Errorf("%q: %v %+v, want not set", v, res.Pending, res.Profile.BlockTime)
+		}
+	}
+	for _, v := range []string{"NaN", "Inf", "1e-12", "0.0000000001s", "1ns", "50ms"} {
+		res, _ := load(t, "gnosis-eez", 1, chainprofile.Flags{BlockTime: str(v)})
+		if res.Pending == nil || !strings.Contains(res.Pending.Error(), "block-time") {
+			t.Errorf("%q: pending %v, want a block-time refusal", v, res.Pending)
+		}
+		if bt := res.Profile.BlockTime; bt.Fallback != 5*time.Second || bt.Explicit {
+			t.Errorf("%q: block time %+v, want the network default, not explicit", v, bt)
+		}
+	}
+}
+
 func TestBlockTimeZero(t *testing.T) {
 	t.Parallel()
 

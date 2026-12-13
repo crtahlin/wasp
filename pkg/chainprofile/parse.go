@@ -6,9 +6,10 @@ package chainprofile
 
 import (
 	"encoding/hex"
-	"errors"
 	"fmt"
+	"math"
 	"math/big"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -24,21 +25,35 @@ const (
 	MaxBlockTime = 30 * time.Second
 )
 
-var errEmpty = errors.New("empty value")
+// zeroDuration matches a duration text that is exactly zero, such as
+// "0s" or "0.0ms".
+var zeroDuration = regexp.MustCompile(`^0*\.?0*[a-zµ]+$`)
 
 // ParseBlockTime parses a block time: a Go duration ("250ms", "2s") or a
-// plain number, which means seconds ("5", "0.25"). It does not check the
-// range; see CheckBlockTimeRange.
+// plain number, which means seconds ("5", "0.25"). An empty text means not
+// set and gives 0, as an empty value did when the setting was a number. A
+// value that is not a finite number, is negative, or is not zero but
+// rounds to 0 is refused, so it cannot pass as "not set". It does not check
+// the range; see CheckBlockTimeRange.
 func ParseBlockTime(s string) (time.Duration, error) {
 	s = strings.TrimSpace(s)
 	if s == "" {
-		return 0, errEmpty
+		return 0, nil
 	}
 	if f, err := strconv.ParseFloat(s, 64); err == nil {
-		if f < 0 {
+		switch {
+		case math.IsNaN(f) || math.IsInf(f, 0):
+			return 0, fmt.Errorf("block time %q is not a finite number", s)
+		case f < 0:
 			return 0, fmt.Errorf("negative block time %q", s)
+		case f*float64(time.Second) >= math.MaxInt64:
+			return 0, fmt.Errorf("block time %q is too large", s)
 		}
-		return time.Duration(f * float64(time.Second)), nil
+		d := time.Duration(f * float64(time.Second))
+		if f != 0 && d == 0 {
+			return 0, fmt.Errorf("block time %q is not zero but rounds to 0", s)
+		}
+		return d, nil
 	}
 	d, err := time.ParseDuration(s)
 	if err != nil {
@@ -46,6 +61,9 @@ func ParseBlockTime(s string) (time.Duration, error) {
 	}
 	if d < 0 {
 		return 0, fmt.Errorf("negative block time %q", s)
+	}
+	if d == 0 && !zeroDuration.MatchString(s) {
+		return 0, fmt.Errorf("block time %q is not zero but rounds to 0", s)
 	}
 	return d, nil
 }

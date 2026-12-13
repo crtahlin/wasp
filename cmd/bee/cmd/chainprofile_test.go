@@ -273,7 +273,7 @@ func TestNoProfileKeepsTodaysChainConfiguration(t *testing.T) {
 		{5, []int64{11155111}},
 		{4242, []int64{11155111, 100, 77777}},
 	}
-	blockTimes := [][]string{nil, {"--block-time=0"}, {"--block-time=5"}, {"--block-time=3"}}
+	blockTimes := [][]string{nil, {"--block-time=0"}, {"--block-time="}, {"--block-time=5"}, {"--block-time=3"}}
 
 	for _, n := range networks {
 		for _, chain := range n.chains {
@@ -318,6 +318,7 @@ func TestBlockTimeSettingForms(t *testing.T) {
 		{"environment", "", "3", nil, 3 * time.Second, true},
 		{"flag duration", "", "", []string{"--block-time=2s"}, 2 * time.Second, true},
 		{"unset", "", "", nil, 5 * time.Second, false},
+		{"yaml empty", "block-time: \"\"\n", "", nil, 5 * time.Second, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.env != "" {
