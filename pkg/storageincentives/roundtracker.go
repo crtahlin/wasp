@@ -408,6 +408,8 @@ func (t *RoundTracker) agreed(kind string, block uint64) {
 
 	if changed {
 		t.logger.Info("round length confirmed by the contracts", "length", length, "source", src, "block", block)
+	} else {
+		t.logger.Debug("round check agrees", "check", kind, "length", length, "block", block)
 	}
 	if t.o.OnConfirmed != nil {
 		t.o.OnConfirmed(block)
