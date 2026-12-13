@@ -379,3 +379,20 @@ func nonEmpty(s []string) []string {
 	}
 	return s
 }
+
+// TestRedistributionAddressRefusalReachesTheNode checks that a malformed
+// redistribution-address reaches the node options as a refusal for the
+// storage incentives only.
+func TestRedistributionAddressRefusalReachesTheNode(t *testing.T) {
+	t.Parallel()
+
+	v := startConfig(t, "", "--network-id=1", "--redistribution-address=0x12")
+	var o node.Options
+	applyChainProfile(&o, resolveChainProfile(v, log.Noop, 1))
+	if o.ChainProfileRefusal != nil {
+		t.Errorf("refusal for every node: %v", o.ChainProfileRefusal)
+	}
+	if o.ChainProfileLotteryRefusal == nil || !strings.Contains(o.ChainProfileLotteryRefusal.Error(), "malformed redistribution contract address") {
+		t.Errorf("lottery refusal %v", o.ChainProfileLotteryRefusal)
+	}
+}

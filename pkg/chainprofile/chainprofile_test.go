@@ -485,14 +485,6 @@ func TestFlagRefusals(t *testing.T) {
 			},
 		},
 		{
-			"malformed redistribution", 1,
-			chainprofile.Flags{RedistributionAddress: "0x12"},
-			"malformed redistribution contract address",
-			func(p chainprofile.Profile) bool {
-				return p.Contracts.Redistribution == config.Mainnet.RedistributionAddress
-			},
-		},
-		{
 			"malformed staking", 1,
 			chainprofile.Flags{StakingAddress: "zz"},
 			"malformed staking contract address",
@@ -661,5 +653,29 @@ func TestChequebookHashesAreFixedOnGnosisAndSepolia(t *testing.T) {
 		if !reflect.DeepEqual(got.AcceptedChequebookBytecodeHashes, want.AcceptedChequebookBytecodeHashes) {
 			t.Errorf("chain %d: hashes %x, want %x", chainID, got.AcceptedChequebookBytecodeHashes, want.AcceptedChequebookBytecodeHashes)
 		}
+	}
+}
+
+// TestMalformedRedistributionAddressOnlyForTheLottery checks that a
+// malformed redistribution-address is kept apart from the other refusals:
+// before profiles it refused only a node that runs the storage incentives.
+func TestMalformedRedistributionAddressOnlyForTheLottery(t *testing.T) {
+	t.Parallel()
+
+	res, _ := load(t, "", 1, chainprofile.Flags{RedistributionAddress: "0x12"})
+	if res.Pending != nil {
+		t.Errorf("pending %v, want none for every node", res.Pending)
+	}
+	if res.LotteryPending == nil || !strings.Contains(res.LotteryPending.Error(), "malformed redistribution contract address") {
+		t.Errorf("lottery pending %v, want the malformed address", res.LotteryPending)
+	}
+	if res.Profile.Contracts.Redistribution != config.Mainnet.RedistributionAddress {
+		t.Errorf("redistribution %s, want today's", res.Profile.Contracts.Redistribution)
+	}
+
+	// the staking address still refuses every node
+	res, _ = load(t, "", 1, chainprofile.Flags{StakingAddress: "0x12"})
+	if res.Pending == nil || res.LotteryPending != nil {
+		t.Errorf("staking: pending %v lottery %v", res.Pending, res.LotteryPending)
 	}
 }

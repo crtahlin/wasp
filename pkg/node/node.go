@@ -177,6 +177,9 @@ type Options struct {
 	// ChainProfileRefusal is a refusal found while loading the chain
 	// profile, or nil.
 	ChainProfileRefusal error
+	// ChainProfileLotteryRefusal is a refusal found while loading the chain
+	// profile that applies only when the storage incentives run, or nil.
+	ChainProfileLotteryRefusal error
 	// PostageConfirmationDepth is how many blocks behind the chain head postage
 	// events must be before they are applied (#545). At least 1.
 	PostageConfirmationDepth uint64
@@ -829,7 +832,9 @@ func NewBee(
 		redistributionContract redistribution.Contract
 		revealer               *storageincentives.Revealer
 	)
-	if o.FullNodeMode && !o.BootnodeMode && o.EnableStorageIncentives {
+	runsLottery := o.FullNodeMode && !o.BootnodeMode && o.EnableStorageIncentives
+	pending = withLotteryRefusal(pending, o.ChainProfileLotteryRefusal, runsLottery)
+	if runsLottery {
 		// the token service comes after the chain sync wait; the agent
 		// sets it on the state
 		redistributionState, err := storageincentives.NewRedistributionState(logger, overlayEthAddress, stateStore, nil, transactionService)
@@ -2422,4 +2427,14 @@ func loadPersistedChain(logger log.Logger, store storage.StateStorer) (storagein
 		return storageincentives.ChainState{}, false, nil
 	}
 	return cs, ok, err
+}
+
+// withLotteryRefusal adds a refusal that applies only to a node that runs
+// the storage incentives, such as a malformed redistribution-address, which
+// before profiles refused only such a node.
+func withLotteryRefusal(pending, lottery error, runsLottery bool) error {
+	if !runsLottery || lottery == nil {
+		return pending
+	}
+	return errors.Join(pending, lottery)
 }

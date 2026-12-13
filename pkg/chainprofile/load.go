@@ -71,6 +71,10 @@ type Result struct {
 	// raises it after its early reveal has started (spec section 12), so
 	// that a reveal owed at a refused restart is still sent.
 	Pending error
+	// LotteryPending is a refusal that applies only to a node that runs
+	// the storage incentives, or nil: a malformed redistribution-address,
+	// which the node checked only there before profiles.
+	LotteryPending error
 }
 
 // RefusalError marks a refusal found while loading the chain profile.
@@ -145,15 +149,18 @@ func Load(logger log.Logger, o Options) Result {
 		}
 	}
 
-	profile, flagRefusals := applyFlags(logger, chosen, o.NetworkID, o.Flags, true)
+	profile, flagRefusals, lotteryRefusals := applyFlags(logger, chosen, o.NetworkID, o.Flags, true)
 	refusals = append(refusals, flagRefusals...)
-	fallback, _ := applyFlags(logger, selected, o.NetworkID, o.Flags, false)
+	fallback, _, _ := applyFlags(logger, selected, o.NetworkID, o.Flags, false)
 
 	warn(logger, profile, o.NetworkID)
 
 	res := Result{Profile: profile, Fallback: fallback}
 	if len(refusals) > 0 {
 		res.Pending = &RefusalError{Errs: refusals}
+	}
+	if len(lotteryRefusals) > 0 {
+		res.LotteryPending = &RefusalError{Errs: lotteryRefusals}
 	}
 	return res
 }
@@ -202,9 +209,11 @@ func validate(p Profile) []error {
 }
 
 // applyFlags applies the existing settings to a profile. With log set, it
-// logs every override that changes a value, once, with both values.
-func applyFlags(logger log.Logger, p Profile, networkID uint64, f Flags, logOverrides bool) (Profile, []error) {
-	var refusals []error
+// logs every override that changes a value, once, with both values. The
+// third result holds the refusals that apply only when the storage
+// incentives run.
+func applyFlags(logger log.Logger, p Profile, networkID uint64, f Flags, logOverrides bool) (Profile, []error, []error) {
+	var refusals, lotteryRefusals []error
 	override := func(key string, from, to any) {
 		if logOverrides && fmt.Sprint(from) != fmt.Sprint(to) {
 			logger.Info("chain profile value overridden by flag", "key", key, "profile_value", from, "flag_value", to)
@@ -261,21 +270,24 @@ func applyFlags(logger log.Logger, p Profile, networkID uint64, f Flags, logOver
 			p.Contracts.PostageStamp, p.Contracts.PostageStampDeployBlock = a, f.PostageStampStartBlock
 		}
 	}
-	setAddr := func(key, value, malformed string, dst *common.Address) {
+	setAddr := func(key, value, malformed string, dst *common.Address, refused *[]error) {
 		if value == "" {
 			return
 		}
 		a, err := parseAddress(value)
 		if err != nil {
-			refusals = append(refusals, errors.New(malformed))
+			*refused = append(*refused, errors.New(malformed))
 			return
 		}
 		override(key, *dst, a)
 		*dst = a
 	}
-	setAddr("contracts.redistribution", f.RedistributionAddress, "malformed redistribution contract address", &p.Contracts.Redistribution)
-	setAddr("contracts.staking", f.StakingAddress, "malformed staking contract address", &p.Contracts.Staking)
-	setAddr("tokens.swarm.address", f.BzzTokenAddress, "malformed bzz token address", &p.Tokens.SwarmAddress)
+	// Before profiles a malformed redistribution-address refused only a
+	// node that runs the storage incentives, and the staking, postage and
+	// bzz token addresses refused every node; that stays so.
+	setAddr("contracts.redistribution", f.RedistributionAddress, "malformed redistribution contract address", &p.Contracts.Redistribution, &lotteryRefusals)
+	setAddr("contracts.staking", f.StakingAddress, "malformed staking contract address", &p.Contracts.Staking, &refusals)
+	setAddr("tokens.swarm.address", f.BzzTokenAddress, "malformed bzz token address", &p.Tokens.SwarmAddress, &refusals)
 	if f.SwapFactoryAddress != "" {
 		override("contracts.swap-factory", p.Contracts.SwapFactory, f.SwapFactoryAddress)
 	}
@@ -295,7 +307,7 @@ func applyFlags(logger log.Logger, p Profile, networkID uint64, f Flags, logOver
 		override("rpc.endpoints", fmt.Sprintf("%d endpoints", len(p.RPC.Endpoints)), fmt.Sprintf("%d endpoints", len(f.RPCEndpoints)))
 		p.RPC.Endpoints = append([]string(nil), f.RPCEndpoints...)
 	}
-	return p, refusals
+	return p, refusals, lotteryRefusals
 }
 
 // warn logs what an operator should know about the resolved profile.

@@ -88,7 +88,7 @@ func TestChainRefusalsRaisedAfterEarlyReveal(t *testing.T) {
 	body, render := newBeeBody(t)
 	revealerBlock := -1
 	for i, st := range body {
-		if ifs, ok := st.(*ast.IfStmt); ok && strings.Contains(render(ifs.Cond), "o.EnableStorageIncentives") && strings.Contains(render(ifs.Body), "b.startRevealer") {
+		if ifs, ok := st.(*ast.IfStmt); ok && render(ifs.Cond) == "runsLottery" && strings.Contains(render(ifs.Body), "b.startRevealer") {
 			revealerBlock = i
 			break
 		}
@@ -138,6 +138,8 @@ func TestNewBeeReadsProfileKeys(t *testing.T) {
 		"listener.WithMinBlockPage(profile.Postage.LogPageMin)",
 		"o.BlockTimeSet, profile.BlockTime.DriftWarning)",
 		"profile.ChainConfig(chainID)",
+		"runsLottery := o.FullNodeMode && !o.BootnodeMode && o.EnableStorageIncentives",
+		"pending = withLotteryRefusal(pending, o.ChainProfileLotteryRefusal, runsLottery)",
 		"revealer.SetStartupRoundLength(plan.startupLength)",
 		"revealer.SetChain(plan.persist)",
 		"pending = plan.refusal",
@@ -342,5 +344,33 @@ func TestCorruptPersistedChainState(t *testing.T) {
 	}
 	if cs, ok, err := loadPersistedChain(log.Noop, store); err != nil || !ok || cs != want {
 		t.Errorf("readable state: got %+v %v %v", cs, ok, err)
+	}
+}
+
+// TestWithLotteryRefusal checks that a malformed redistribution-address
+// refuses only a node that runs the storage incentives, raised with the
+// other refusals after the early reveal has started, and leaves a light,
+// ultra-light or boot node, or one with the storage incentives off,
+// starting as before profiles.
+func TestWithLotteryRefusal(t *testing.T) {
+	t.Parallel()
+
+	lottery := errors.New("chain profile: malformed redistribution contract address")
+	other := errors.New("chain profile: other")
+
+	if got := withLotteryRefusal(nil, lottery, false); got != nil {
+		t.Errorf("node without the storage incentives: refused with %v", got)
+	}
+	if got := withLotteryRefusal(other, lottery, false); got != other {
+		t.Errorf("node without the storage incentives: %v, want only the other refusal", got)
+	}
+	if got := withLotteryRefusal(nil, lottery, true); !errors.Is(got, lottery) {
+		t.Errorf("node with the storage incentives: %v, want the malformed address", got)
+	}
+	if got := withLotteryRefusal(other, lottery, true); !errors.Is(got, lottery) || !errors.Is(got, other) {
+		t.Errorf("node with the storage incentives: %v, want both", got)
+	}
+	if got := withLotteryRefusal(other, nil, true); got != other {
+		t.Errorf("nothing to add: %v", got)
 	}
 }

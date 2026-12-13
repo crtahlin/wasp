@@ -80,4 +80,5 @@ func applyChainProfile(o *node.Options, res chainprofile.Result) {
 	o.ChainProfile = &res.Profile
 	o.ChainProfileFallback = &res.Fallback
 	o.ChainProfileRefusal = res.Pending
+	o.ChainProfileLotteryRefusal = res.LotteryPending
 }
