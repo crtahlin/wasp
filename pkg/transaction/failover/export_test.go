@@ -58,3 +58,18 @@ func SetCopyDialTimeout(d time.Duration) func() {
 	copyDialTimeout = d
 	return func() { copyDialTimeout = old }
 }
+
+// Highest reads the highest block seen on any endpoint.
+func Highest(b *Backend) uint64 { return b.highest.Load() }
+
+// ActiveIndex reads the index of the active endpoint.
+func ActiveIndex(b *Backend) int { return int(b.active.Load()) }
+
+// Connected reports whether the endpoint at i has a connection, and which.
+func Connected(b *Backend, i int) any {
+	c := b.endpoints[i].live.Load()
+	if c == nil {
+		return nil
+	}
+	return c.Backend
+}
