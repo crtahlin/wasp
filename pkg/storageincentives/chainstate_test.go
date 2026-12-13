@@ -284,3 +284,23 @@ func TestStopWaitChecksRealHead(t *testing.T) {
 		_ = f.revealer.Close()
 	})
 }
+
+// TestOwedRound checks that the round a reveal is owed for is the newest
+// with a commit key and no reveal.
+func TestOwedRound(t *testing.T) {
+	t.Parallel()
+
+	f := newRevealFixture(t, mock.NewStateStore(), newFakeChain(13), newFakeTxs())
+	if _, ok := f.state().OwedRound(); ok {
+		t.Fatal("owed with no commit key")
+	}
+	for _, round := range []uint64{3, 5, 4} {
+		if err := f.state().SetCommitKey(round, []byte("key")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.state().SetHasRevealed(5)
+	if round, ok := f.state().OwedRound(); !ok || round != 4 {
+		t.Fatalf("owed round %d %v, want 4: round 5 is revealed", round, ok)
+	}
+}

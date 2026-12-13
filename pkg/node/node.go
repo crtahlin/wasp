@@ -629,7 +629,7 @@ func NewBee(
 
 	// What the node last committed with (spec section 5.3): the early
 	// reveal after a restart uses it, and check 1 accepts its chain.
-	persistedChain, havePersistedChain, err := storageincentives.LoadChainState(stateStore)
+	persistedChain, havePersistedChain, err := loadPersistedChain(logger, stateStore)
 	if err != nil {
 		return nil, err
 	}
@@ -830,39 +830,38 @@ func NewBee(
 		revealer               *storageincentives.Revealer
 	)
 	if o.FullNodeMode && !o.BootnodeMode && o.EnableStorageIncentives {
-		if err := profile.RoundLengthSupported(); err != nil {
-			pending = errors.Join(pending, err)
-		}
-		redistributionContractAddress := revealerContractAddress(pending != nil, chainCfg, o.ChainProfileFallback, chainID, persistedChain, havePersistedChain)
-
-		redistributionContract = redistribution.New(swarmAddress, overlayEthAddress, logger, transactionService, redistributionContractAddress, abiutil.MustParseABI(chainCfg.RedistributionABI), contractGasLimit)
-		// a transaction to this contract is a lottery transaction, never
-		// cancelled automatically (#819)
-		transactionService.SetLotteryContract(redistributionContractAddress)
-
 		// the token service comes after the chain sync wait; the agent
 		// sets it on the state
 		redistributionState, err := storageincentives.NewRedistributionState(logger, overlayEthAddress, stateStore, nil, transactionService)
 		if err != nil {
 			return nil, fmt.Errorf("storage incentives state: %w", err)
 		}
-		revealer = storageincentives.NewRevealer(redistributionState, redistributionContract, transactionService, chainBackend, blockTime, storageincentives.DefaultBlocksPerRound, storageincentives.DefaultBlocksPerPhase, logger)
-		// a round committed before this start is revealed with the length
-		// it was committed with (spec section 5.3)
-		revealer.SetStartupRoundLength(startupRoundLength(persistedChain, havePersistedChain))
-		revealer.SetChain(storageincentives.ChainState{
-			RoundLength:           storageincentives.DefaultBlocksPerRound,
-			ChainID:               chainID,
-			RedistributionAddress: redistributionContractAddress,
+		owedRound, owed := redistributionState.OwedRound()
+		plan := planLottery(lotteryInputs{
+			pending:       pending,
+			profile:       *profile,
+			fallback:      o.ChainProfileFallback,
+			chainID:       chainID,
+			persisted:     persistedChain,
+			havePersisted: havePersistedChain,
+			owedRound:     owedRound,
+			owed:          owed,
 		})
-		if err := owedOnAnotherChain(pending != nil, revealer, chainID, persistedChain, havePersistedChain); err != nil {
-			// The reveal cannot be sent to the chain it is owed on, so the
-			// early reveal does not start.
-			pending = errors.Join(pending, err)
-			revealer = nil
-		}
-		if revealer != nil {
+		pending = plan.refusal
+		redistributionContractAddress := plan.contract
+
+		redistributionContract = redistribution.New(swarmAddress, overlayEthAddress, logger, transactionService, redistributionContractAddress, abiutil.MustParseABI(chainCfg.RedistributionABI), contractGasLimit)
+		// a transaction to this contract is a lottery transaction, never
+		// cancelled automatically (#819)
+		transactionService.SetLotteryContract(redistributionContractAddress)
+
+		revealer = storageincentives.NewRevealer(redistributionState, redistributionContract, transactionService, chainBackend, blockTime, storageincentives.DefaultBlocksPerRound, storageincentives.DefaultBlocksPerPhase, logger)
+		revealer.SetStartupRoundLength(plan.startupLength)
+		revealer.SetChain(plan.persist)
+		if plan.startEarlyReveal {
 			b.startRevealer(revealer, o.StopWaitForReveal)
+		} else {
+			revealer = nil
 		}
 	}
 
@@ -2345,23 +2344,82 @@ func startupRoundLength(persisted storageincentives.ChainState, havePersisted bo
 	return storageincentives.DefaultBlocksPerRound
 }
 
-// owedReveals is what owedOnAnotherChain needs from the Revealer.
-type owedReveals interface {
-	OwedAtStart() (round, lastBlock uint64, ok bool)
+// lotteryInputs is what the storage lottery's set-up in NewBee depends on.
+type lotteryInputs struct {
+	// pending is the refusal collected so far, or nil.
+	pending error
+	// profile is the resolved chain profile; fallback the network-ID one
+	// with the flags applied.
+	profile  chainprofile.Profile
+	fallback *chainprofile.Profile
+	// chainID is the chain the endpoint serves.
+	chainID int64
+	// persisted is what the node last committed with, when havePersisted.
+	persisted     storageincentives.ChainState
+	havePersisted bool
+	// owedRound is the newest round with a commit key and no reveal, when
+	// owed.
+	owedRound uint64
+	owed      bool
 }
 
-// owedOnAnotherChain returns an error, on a refused start, when a reveal is
-// owed on the persisted chain and the endpoint serves another: the reveal
-// cannot be sent, and the error names the chain, the round and the last
-// block for it (spec section 12).
-func owedOnAnotherChain(refused bool, r owedReveals, chainID int64, persisted storageincentives.ChainState, havePersisted bool) error {
-	if !refused || !havePersisted || chainID == persisted.ChainID {
-		return nil
+// lotteryPlan is how NewBee sets up the storage lottery.
+type lotteryPlan struct {
+	// contract is the redistribution contract the lottery sends to.
+	contract common.Address
+	// startupLength is the round length a round committed before this
+	// start is revealed with.
+	startupLength uint64
+	// persist is what the node commits with, persisted before a commit.
+	persist storageincentives.ChainState
+	// startEarlyReveal is false when an owed reveal cannot be sent.
+	startEarlyReveal bool
+	// refusal is pending with what the plan adds, or nil.
+	refusal error
+}
+
+// planLottery decides the storage lottery's set-up (spec sections 5.3 and
+// 12). On a refused start the reveal goes to the contract the node last
+// committed to; a round committed before the start is revealed with the
+// length it was committed with; and when a reveal is owed on another chain
+// than the endpoint's, the early reveal does not start and the refusal
+// names the chain, the round and the last block for it.
+func planLottery(in lotteryInputs) lotteryPlan {
+	p := lotteryPlan{refusal: in.pending, startEarlyReveal: true}
+	if err := in.profile.RoundLengthSupported(); err != nil {
+		p.refusal = errors.Join(p.refusal, err)
 	}
-	round, last, owed := r.OwedAtStart()
-	if !owed {
-		return nil
+	refused := p.refusal != nil
+
+	cfg, _ := in.profile.ChainConfig(in.chainID)
+	p.contract = revealerContractAddress(refused, cfg, in.fallback, in.chainID, in.persisted, in.havePersisted)
+	p.startupLength = startupRoundLength(in.persisted, in.havePersisted)
+	p.persist = storageincentives.ChainState{
+		RoundLength:           storageincentives.DefaultBlocksPerRound,
+		ChainID:               in.chainID,
+		RedistributionAddress: p.contract,
 	}
-	return fmt.Errorf("a reveal is owed on chain %d for round %d and must be mined by block %d, but the blockchain rpc endpoint is on chain %d; point the node at chain %d before then",
-		persisted.ChainID, round, last, chainID, persisted.ChainID)
+
+	if refused && in.havePersisted && in.chainID != in.persisted.ChainID && in.owed {
+		l := p.startupLength
+		last := in.owedRound*l + 2*(l/4) - 1
+		p.refusal = errors.Join(p.refusal, fmt.Errorf("a reveal is owed on chain %d for round %d and must be mined by block %d, but the blockchain rpc endpoint is on chain %d; point the node at chain %d before then",
+			in.persisted.ChainID, in.owedRound, last, in.chainID, in.persisted.ChainID))
+		p.startEarlyReveal = false
+	}
+	return p
+}
+
+// loadPersistedChain reads what the node last committed with. An entry
+// that cannot be decoded counts as none, with one error logged: the early
+// reveal then uses the compiled-in round length of 152 and the network-ID
+// configuration, rather than the node stopping before it can send an owed
+// reveal.
+func loadPersistedChain(logger log.Logger, store storage.StateStorer) (storageincentives.ChainState, bool, error) {
+	cs, ok, err := storageincentives.LoadChainState(store)
+	if errors.Is(err, storageincentives.ErrChainStateUnreadable) {
+		logger.Error(err, "ignoring the persisted chain state; a reveal owed from before this start uses 152-block rounds and the network ID's configuration")
+		return storageincentives.ChainState{}, false, nil
+	}
+	return cs, ok, err
 }

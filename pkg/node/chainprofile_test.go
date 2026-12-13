@@ -5,6 +5,8 @@
 package node
 
 import (
+	"bytes"
+	"errors"
 	"go/ast"
 	"go/parser"
 	"go/printer"
@@ -15,6 +17,8 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethersphere/bee/v2/pkg/chainprofile"
 	"github.com/ethersphere/bee/v2/pkg/config"
+	"github.com/ethersphere/bee/v2/pkg/log"
+	"github.com/ethersphere/bee/v2/pkg/statestore/mock"
 	"github.com/ethersphere/bee/v2/pkg/storageincentives"
 )
 
@@ -134,11 +138,23 @@ func TestNewBeeReadsProfileKeys(t *testing.T) {
 		"listener.WithMinBlockPage(profile.Postage.LogPageMin)",
 		"o.BlockTimeSet, profile.BlockTime.DriftWarning)",
 		"profile.ChainConfig(chainID)",
-		"revealer.SetStartupRoundLength(startupRoundLength(persistedChain, havePersistedChain))",
+		"revealer.SetStartupRoundLength(plan.startupLength)",
+		"revealer.SetChain(plan.persist)",
+		"pending = plan.refusal",
+		"redistributionContractAddress := plan.contract",
+		"if plan.startEarlyReveal { b.startRevealer(revealer, o.StopWaitForReveal) } else { revealer = nil }",
+		"pending: pending,",
+		"chainID: chainID,",
+		"persisted: persistedChain,",
+		"havePersisted: havePersistedChain,",
+		"owedRound: owedRound,",
+		"owedRound, owed := redistributionState.OwedRound()",
+		"persistedChain, havePersistedChain, err := loadPersistedChain(logger, stateStore)",
+		"owed: owed,",
+		"profile: *profile,",
+		"fallback: o.ChainProfileFallback,",
 		"Persisted:     persistedChain.ChainID",
 		"revealer.SetMinWaitBlockTime(max(o.BlockTime, chainprofile.NetworkBlockTime(networkID)))",
-		"RedistributionAddress: redistributionContractAddress",
-		"owedOnAnotherChain(pending != nil, revealer, chainID, persistedChain, havePersistedChain)",
 	} {
 		if !strings.Contains(strings.Join(strings.Fields(src.String()), " "), strings.Join(strings.Fields(want), " ")) {
 			t.Errorf("NewBee does not contain %q", want)
@@ -180,37 +196,151 @@ func TestStartupRoundLengthFromPersistedState(t *testing.T) {
 	}
 }
 
-type owed struct {
-	round, last uint64
-	ok          bool
-}
-
-func (o owed) OwedAtStart() (uint64, uint64, bool) { return o.round, o.last, o.ok }
-
-// TestOwedOnAnotherChain checks the refusal that names a reveal owed on the
-// persisted chain when the endpoint serves another (spec section 12).
-func TestOwedOnAnotherChain(t *testing.T) {
+// TestPlanLottery checks the storage lottery's set-up on every path that
+// decides where an owed reveal goes (spec sections 5.3 and 12).
+func TestPlanLottery(t *testing.T) {
 	t.Parallel()
 
-	persisted := storageincentives.ChainState{RoundLength: 152, ChainID: 12345}
-	err := owedOnAnotherChain(true, owed{7, 1101, true}, 100, persisted, true)
-	if err == nil || !strings.Contains(err.Error(), "chain 12345 for round 7") || !strings.Contains(err.Error(), "block 1101") {
-		t.Fatalf("error %v", err)
-	}
+	local := chainprofile.Gnosis()
+	local.ChainID = 12345
+	local.Contracts.Redistribution = common.HexToAddress("0x8000000000000000000000000000000000000001")
+	auto := local
+	auto.StorageIncentives.BlocksPerRound, auto.StorageIncentives.Auto = 0, true
+	fallback := chainprofile.ForNetworkID(1, 0)
+	persistedAddr := common.HexToAddress("0x8000000000000000000000000000000000000002")
+	persisted := storageincentives.ChainState{RoundLength: 76, ChainID: 777, RedistributionAddress: persistedAddr}
+	refusal := errors.New("chain profile: bogus key")
+
 	for _, tc := range []struct {
 		name          string
-		refused       bool
-		r             owed
-		chainID       int64
-		havePersisted bool
+		in            lotteryInputs
+		contract      common.Address
+		startupLength uint64
+		start         bool
+		refusal       []string // substrings; empty means no refusal
 	}{
-		{"not refused", false, owed{7, 1101, true}, 100, true},
-		{"same chain", true, owed{7, 1101, true}, 12345, true},
-		{"nothing persisted", true, owed{7, 1101, true}, 100, false},
-		{"nothing owed", true, owed{}, 100, true},
+		{
+			name:          "no refusal: the profile's contract, the persisted length",
+			in:            lotteryInputs{profile: local, fallback: &fallback, chainID: 12345, persisted: persisted, havePersisted: true, owedRound: 9, owed: true},
+			contract:      local.Contracts.Redistribution,
+			startupLength: 76,
+			start:         true,
+		},
+		{
+			name:          "refused: the persisted contract",
+			in:            lotteryInputs{pending: refusal, profile: local, fallback: &fallback, chainID: 777, persisted: persisted, havePersisted: true, owedRound: 9, owed: true},
+			contract:      persistedAddr,
+			startupLength: 76,
+			start:         true,
+			refusal:       []string{"bogus key"},
+		},
+		{
+			name:          "refused, nothing persisted: the network-ID profile's contract and 152",
+			in:            lotteryInputs{pending: refusal, profile: local, fallback: &fallback, chainID: 100},
+			contract:      config.Mainnet.RedistributionAddress,
+			startupLength: 152,
+			start:         true,
+			refusal:       []string{"bogus key"},
+		},
+		{
+			name:          "an unsupported round length refuses and sends to the persisted contract",
+			in:            lotteryInputs{profile: auto, fallback: &fallback, chainID: 777, persisted: persisted, havePersisted: true},
+			contract:      persistedAddr,
+			startupLength: 76,
+			start:         true,
+			refusal:       []string{"auto"},
+		},
+		{
+			name:          "refused, owed on another chain: no early reveal",
+			in:            lotteryInputs{pending: refusal, profile: local, fallback: &fallback, chainID: 12345, persisted: persisted, havePersisted: true, owedRound: 9, owed: true},
+			contract:      persistedAddr,
+			startupLength: 76,
+			start:         false,
+			refusal:       []string{"bogus key", "owed on chain 777 for round 9", "block 721", "endpoint is on chain 12345"},
+		},
+		{
+			name:          "refused, another chain, nothing owed: early reveal starts",
+			in:            lotteryInputs{pending: refusal, profile: local, fallback: &fallback, chainID: 12345, persisted: persisted, havePersisted: true},
+			contract:      persistedAddr,
+			startupLength: 76,
+			start:         true,
+			refusal:       []string{"bogus key"},
+		},
+		{
+			name:          "not refused, another chain than persisted: early reveal starts",
+			in:            lotteryInputs{profile: local, fallback: &fallback, chainID: 12345, persisted: persisted, havePersisted: true, owedRound: 9, owed: true},
+			contract:      local.Contracts.Redistribution,
+			startupLength: 76,
+			start:         true,
+		},
 	} {
-		if err := owedOnAnotherChain(tc.refused, tc.r, tc.chainID, persisted, tc.havePersisted); err != nil {
-			t.Errorf("%s: %v", tc.name, err)
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			p := planLottery(tc.in)
+			if p.contract != tc.contract {
+				t.Errorf("contract %s, want %s", p.contract, tc.contract)
+			}
+			if p.startupLength != tc.startupLength {
+				t.Errorf("startup length %d, want %d", p.startupLength, tc.startupLength)
+			}
+			if p.startEarlyReveal != tc.start {
+				t.Errorf("early reveal starts %v, want %v", p.startEarlyReveal, tc.start)
+			}
+			// what the node persists before a commit is the endpoint's
+			// chain, the contract it sends to and the length it plays
+			want := storageincentives.ChainState{RoundLength: 152, ChainID: tc.in.chainID, RedistributionAddress: tc.contract}
+			if p.persist != want {
+				t.Errorf("persists %+v, want %+v", p.persist, want)
+			}
+			switch {
+			case len(tc.refusal) == 0 && p.refusal != nil:
+				t.Errorf("refusal %v, want none", p.refusal)
+			case len(tc.refusal) > 0 && p.refusal == nil:
+				t.Errorf("no refusal, want one naming %v", tc.refusal)
+			}
+			for _, w := range tc.refusal {
+				if p.refusal != nil && !strings.Contains(p.refusal.Error(), w) {
+					t.Errorf("refusal %q does not name %q", p.refusal, w)
+				}
+			}
+		})
+	}
+}
+
+// rawValue stores the given bytes as they are.
+type rawValue []byte
+
+func (r rawValue) MarshalBinary() ([]byte, error) { return r, nil }
+
+// TestCorruptPersistedChainState checks that a persisted chain state that
+// cannot be decoded counts as none, with one error logged, instead of
+// stopping the start before an owed reveal is sent.
+func TestCorruptPersistedChainState(t *testing.T) {
+	t.Parallel()
+
+	for _, body := range []string{`{"roundLength":`, `{"roundLength":"x"}`} {
+		store := mock.NewStateStore()
+		if err := store.Put("redistribution_chain", rawValue(body)); err != nil {
+			t.Fatal(err)
 		}
+		var buf bytes.Buffer
+		logger := log.NewLogger("test", log.WithSink(&buf), log.WithVerbosity(log.VerbosityError))
+		cs, ok, err := loadPersistedChain(logger, store)
+		if err != nil || ok || cs != (storageincentives.ChainState{}) {
+			t.Errorf("%s: got %+v %v %v, want none and no error", body, cs, ok, err)
+		}
+		if n := strings.Count(buf.String(), "ignoring the persisted chain state"); n != 1 {
+			t.Errorf("%s: %d error lines, want 1:\n%s", body, n, buf.String())
+		}
+	}
+
+	// a stored, readable state is returned as it is
+	store := mock.NewStateStore()
+	want := storageincentives.ChainState{RoundLength: 152, ChainID: 100}
+	if err := store.Put("redistribution_chain", want); err != nil {
+		t.Fatal(err)
+	}
+	if cs, ok, err := loadPersistedChain(log.Noop, store); err != nil || !ok || cs != want {
+		t.Errorf("readable state: got %+v %v %v", cs, ok, err)
 	}
 }

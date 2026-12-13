@@ -5,6 +5,7 @@
 package storageincentives
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -32,6 +33,10 @@ type ChainState struct {
 	RedistributionAddress common.Address `json:"redistributionAddress"`
 }
 
+// ErrChainStateUnreadable is returned when the persisted chain state is
+// stored but cannot be decoded.
+var ErrChainStateUnreadable = errors.New("persisted chain state cannot be decoded")
+
 // sameCommitValues reports whether two states describe the same round
 // length, chain and contract; the confirmation block does not count.
 func (c ChainState) sameCommitValues(o ChainState) bool {
@@ -48,6 +53,13 @@ func LoadChainState(store storage.StateStorer) (ChainState, bool, error) {
 	case errors.Is(err, storage.ErrNotFound):
 		return ChainState{}, false, nil
 	case err != nil:
+		var (
+			syntaxErr *json.SyntaxError
+			typeErr   *json.UnmarshalTypeError
+		)
+		if errors.As(err, &syntaxErr) || errors.As(err, &typeErr) {
+			return ChainState{}, false, fmt.Errorf("%w: %w", ErrChainStateUnreadable, err)
+		}
 		return ChainState{}, false, fmt.Errorf("read persisted chain state: %w", err)
 	}
 	return cs, true, nil
