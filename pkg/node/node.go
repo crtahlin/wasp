@@ -531,18 +531,19 @@ func NewBee(
 		return nil, fmt.Errorf("invalid NAT address %s: %w", o.NATAddr, err)
 	}
 
-	if o.ChainProfileRefusal != nil {
-		return nil, o.ChainProfileRefusal
-	}
-
 	profile := o.ChainProfile
 	if profile == nil {
 		p := chainprofile.ForNetworkID(networkID, o.BlockTime)
 		profile = &p
 	}
 
+	// Refusals of the chain configuration are not returned here. They are
+	// collected and raised right after the early reveal has started, so a
+	// reveal owed at a refused restart is still sent before the node exits
+	// (#902, spec section 12, "Where the start checks run").
+	pending := o.ChainProfileRefusal
 	if err := validatePostageConfirmationDepth(o.PostageConfirmationDepth); err != nil {
-		return nil, err
+		pending = errors.Join(pending, err)
 	}
 
 	if err := validatePostageStallShutdown(o.PostageStallShutdown); err != nil {
@@ -624,6 +625,13 @@ func NewBee(
 	stateStore, stateStoreMetrics, err := InitStateStore(logger, o.DataDir, o.StatestoreCacheCapacity)
 	if err != nil {
 		return nil, fmt.Errorf("init state store: %w", err)
+	}
+
+	// What the node last committed with (spec section 5.3): the early
+	// reveal after a restart uses it, and check 1 accepts its chain.
+	persistedChain, havePersistedChain, err := storageincentives.LoadChainState(stateStore)
+	if err != nil {
+		return nil, err
 	}
 
 	pubKey, err := signer.PublicKey()
@@ -766,6 +774,7 @@ func NewBee(
 		stateStore,
 		AcceptedChains{
 			Profile:       o.ChainID,
+			Persisted:     persistedChain.ChainID,
 			NetworkPreset: chainprofile.NetworkChainID(networkID),
 		},
 		signer,
@@ -786,7 +795,7 @@ func NewBee(
 		return nil, fmt.Errorf("init chain: %w", err)
 	}
 	if chainRefusal != nil {
-		return nil, chainRefusal
+		pending = errors.Join(pending, chainRefusal)
 	}
 
 	logger.Info("using chain with network", "chain_id", chainID, "network_id", networkID)
@@ -822,9 +831,9 @@ func NewBee(
 	)
 	if o.FullNodeMode && !o.BootnodeMode && o.EnableStorageIncentives {
 		if err := profile.RoundLengthSupported(); err != nil {
-			return nil, err
+			pending = errors.Join(pending, err)
 		}
-		redistributionContractAddress := chainCfg.RedistributionAddress
+		redistributionContractAddress := revealerContractAddress(pending != nil, chainCfg, o.ChainProfileFallback, chainID, persistedChain, havePersistedChain)
 
 		redistributionContract = redistribution.New(swarmAddress, overlayEthAddress, logger, transactionService, redistributionContractAddress, abiutil.MustParseABI(chainCfg.RedistributionABI), contractGasLimit)
 		// a transaction to this contract is a lottery transaction, never
@@ -838,7 +847,34 @@ func NewBee(
 			return nil, fmt.Errorf("storage incentives state: %w", err)
 		}
 		revealer = storageincentives.NewRevealer(redistributionState, redistributionContract, transactionService, chainBackend, blockTime, storageincentives.DefaultBlocksPerRound, storageincentives.DefaultBlocksPerPhase, logger)
-		b.startRevealer(revealer, o.StopWaitForReveal)
+		// a round committed before this start is revealed with the length
+		// it was committed with (spec section 5.3)
+		revealer.SetStartupRoundLength(startupRoundLength(persistedChain, havePersistedChain))
+		revealer.SetChain(storageincentives.ChainState{
+			RoundLength:           storageincentives.DefaultBlocksPerRound,
+			ChainID:               chainID,
+			RedistributionAddress: redistributionContractAddress,
+		})
+		if err := owedOnAnotherChain(pending != nil, revealer, chainID, persistedChain, havePersistedChain); err != nil {
+			// The reveal cannot be sent to the chain it is owed on, so the
+			// early reveal does not start.
+			pending = errors.Join(pending, err)
+			revealer = nil
+		}
+		if revealer != nil {
+			b.startRevealer(revealer, o.StopWaitForReveal)
+		}
+	}
+
+	// A refused start is raised here, after the early reveal has started;
+	// the build error's shutdown waits for the reveal. The wait is bounded
+	// with at least the network's default block time, since the configured
+	// one may be what was refused (spec section 12).
+	if pending != nil {
+		if revealer != nil {
+			revealer.SetMinWaitBlockTime(max(o.BlockTime, chainprofile.NetworkBlockTime(networkID)))
+		}
+		return nil, pending
 	}
 
 	beeNodeMode := api.LightMode
@@ -2278,4 +2314,54 @@ func swapAddressSetting(flag string, profileAddr common.Address, chainID int64, 
 		return ""
 	}
 	return profileAddr.Hex()
+}
+
+// revealerContractAddress is the redistribution contract the lottery uses.
+// On a refused start (spec section 12) it is the contract the node last
+// committed to, which is where a reveal owed from before the restart must
+// go, or, with nothing persisted, the one the network-ID profile with the
+// flags gives, which is today's configuration.
+func revealerContractAddress(refused bool, chainCfg config.ChainConfig, fallback *chainprofile.Profile, chainID int64, persisted storageincentives.ChainState, havePersisted bool) common.Address {
+	switch {
+	case !refused:
+		return chainCfg.RedistributionAddress
+	case havePersisted:
+		return persisted.RedistributionAddress
+	case fallback != nil:
+		cfg, _ := fallback.ChainConfig(chainID)
+		return cfg.RedistributionAddress
+	default:
+		return chainCfg.RedistributionAddress
+	}
+}
+
+// startupRoundLength is the round length a commit stored before this start
+// was made with: the persisted one, or the compiled-in 152 of every build
+// before the persisted chain state (spec section 5.3).
+func startupRoundLength(persisted storageincentives.ChainState, havePersisted bool) uint64 {
+	if havePersisted && persisted.RoundLength != 0 {
+		return persisted.RoundLength
+	}
+	return storageincentives.DefaultBlocksPerRound
+}
+
+// owedReveals is what owedOnAnotherChain needs from the Revealer.
+type owedReveals interface {
+	OwedAtStart() (round, lastBlock uint64, ok bool)
+}
+
+// owedOnAnotherChain returns an error, on a refused start, when a reveal is
+// owed on the persisted chain and the endpoint serves another: the reveal
+// cannot be sent, and the error names the chain, the round and the last
+// block for it (spec section 12).
+func owedOnAnotherChain(refused bool, r owedReveals, chainID int64, persisted storageincentives.ChainState, havePersisted bool) error {
+	if !refused || !havePersisted || chainID == persisted.ChainID {
+		return nil
+	}
+	round, last, owed := r.OwedAtStart()
+	if !owed {
+		return nil
+	}
+	return fmt.Errorf("a reveal is owed on chain %d for round %d and must be mined by block %d, but the blockchain rpc endpoint is on chain %d; point the node at chain %d before then",
+		persisted.ChainID, round, last, chainID, persisted.ChainID)
 }
