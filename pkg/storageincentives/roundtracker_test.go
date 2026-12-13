@@ -572,6 +572,19 @@ func TestAutoDoesNotLearn(t *testing.T) {
 		}
 	}
 
+	// rounds of 76 blocks from block 2: round 1 starts at 78 and round 2
+	// at 154. Each boundary is a multiple of its round (78 / 1, 154 / 2),
+	// so only the distance between the two pins, 76 against 77, shows
+	// that rounds do not start at block 0
+	{
+		f := &fakeContracts{length: 76, origin: 2}
+		tr := newTracker(f, RoundTrackerOptions{Auto: true})
+		learn(t, tr, f, 60, 170)
+		if tr.Length() != 0 || tr.mismatches(t) != 1 {
+			t.Errorf("origin 2, rounds 1 and 2: length %d mismatches %v, want none learned and one mismatch", tr.Length(), tr.mismatches(t))
+		}
+	}
+
 	f := &fakeContracts{length: 76}
 	tr := newTracker(f, RoundTrackerOptions{Auto: true, Validate: func(l uint64) error { return ValidateRoundCounts(l, 5, 20) }})
 	learn(t, tr, f, 745, 845)
