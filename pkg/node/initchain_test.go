@@ -101,6 +101,13 @@ func TestInitChainCheck1(t *testing.T) {
 		{"single, right chain", AcceptedChains{Profile: 100, NetworkPreset: 100}, []int64{100}, "", ""},
 		{"single, wrong chain", AcceptedChains{Profile: 100, NetworkPreset: 100}, []int64{11155111}, "", "is on chain 11155111, but this node is configured for 100"},
 		{"any chain", AcceptedChains{Profile: -1, Persisted: 777, NetworkPreset: -1}, []int64{4321}, "", ""},
+		// A file profile on a network ID without a fixed chain (4242): the
+		// network-ID preset accepts the endpoint's chain, so another chain
+		// than the profile's is a refusal raised later, not at once.
+		{"no fixed chain, profile chain", AcceptedChains{Profile: 12345, NetworkPreset: -1}, []int64{12345}, "", ""},
+		{"no fixed chain, other chain", AcceptedChains{Profile: 12345, NetworkPreset: -1}, []int64{4321}, "is on chain 4321, but the chain profile is for chain 12345", ""},
+		{"no fixed chain, persisted chain", AcceptedChains{Profile: 12345, Persisted: 777, NetworkPreset: -1}, []int64{777}, "is on chain 777", ""},
+		{"no fixed chain, persisted elsewhere, other chain", AcceptedChains{Profile: 12345, Persisted: 777, NetworkPreset: -1}, []int64{4321}, "is on chain 4321", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

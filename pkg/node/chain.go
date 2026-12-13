@@ -63,8 +63,10 @@ type AcceptedChains struct {
 	// Persisted is the chain the node committed on, from its state store;
 	// 0 when none is stored.
 	Persisted int64
-	// NetworkPreset is the chain the network ID's preset is for; 0 or -1
-	// when the network ID fixes none.
+	// NetworkPreset is the chain the network ID's preset is for; -1 when
+	// the network ID fixes none, so that its preset accepts the endpoint's
+	// chain, whatever it is; 0 when there is no network-ID preset to fall
+	// back to (bee deploy).
 	NetworkPreset int64
 }
 
@@ -73,20 +75,22 @@ type AcceptedChains struct {
 func (a AcceptedChains) single() bool {
 	return a.Profile == -1 ||
 		(a.Persisted == 0 || a.Persisted == a.Profile) &&
-			(a.NetworkPreset == 0 || a.NetworkPreset == -1 || a.NetworkPreset == a.Profile)
+			(a.NetworkPreset == 0 || a.NetworkPreset == a.Profile)
 }
 
 // classify decides about the chain the endpoints agree on. An endpoint on
 // the profile's chain is accepted. One on the persisted chain or the
 // network-ID preset's chain, but not the profile's, returns a refusal for
 // the node to raise after its early reveal has started: a reveal may be
-// owed on that chain. Any other chain is refused at once, as before
-// profiles.
+// owed on that chain. On a network ID without a fixed chain the network-ID
+// preset accepts any chain, so every other chain gives that refusal too
+// (spec section 12, "Check 1 with a profile"). Elsewhere any other chain is
+// refused at once, as before profiles.
 func (a AcceptedChains) classify(got int64) (refusal, err error) {
 	switch {
 	case a.Profile == -1 || got == a.Profile:
 		return nil, nil
-	case !a.single() && (got == a.Persisted || got == a.NetworkPreset):
+	case !a.single() && (got == a.Persisted || got == a.NetworkPreset || a.NetworkPreset == -1):
 		return fmt.Errorf("chain profile: the blockchain rpc endpoint is on chain %d, but the chain profile is for chain %d", got, a.Profile), nil
 	default:
 		return nil, fmt.Errorf("connected to wrong network: expected chain id %d, got %d", a.Profile, got)
