@@ -319,6 +319,20 @@ func TestFileWithoutBase(t *testing.T) {
 	}
 }
 
+// TestFileWithBasePostageAddressAndBlock checks that a file with base may
+// set the postage stamp contract with its deploy block.
+func TestFileWithBasePostageAddressAndBlock(t *testing.T) {
+	t.Parallel()
+
+	res, _ := load(t, writeFile(t, "base: gnosis\ncontracts:\n  postage-stamp: {address: \"0x1000000000000000000000000000000000000001\", deploy-block: 9}\n"), 1, chainprofile.Flags{})
+	if res.Pending != nil {
+		t.Fatalf("pending %v", res.Pending)
+	}
+	if c := res.Profile.Contracts; c.PostageStamp != common.HexToAddress("0x1000000000000000000000000000000000000001") || c.PostageStampDeployBlock != 9 {
+		t.Errorf("postage stamp %s at %d", c.PostageStamp, c.PostageStampDeployBlock)
+	}
+}
+
 func TestFileWithBase(t *testing.T) {
 	t.Parallel()
 
@@ -359,6 +373,7 @@ func TestFileRefusals(t *testing.T) {
 		{"confirmation depth", "base: gnosis\npostage:\n  confirmation-depth: 65\n", "confirmation-depth 65"},
 		{"block time", "base: gnosis\nblock-time:\n  fallback: 50ms\n", "outside the accepted range"},
 		{"not yaml", "base: [gnosis\n", "parse"},
+		{"postage address without deploy block", "base: gnosis\ncontracts:\n  postage-stamp: {address: \"0x1000000000000000000000000000000000000001\"}\n", "deploy-block: required when"},
 		{"drift warning zero", "base: gnosis\nblock-time:\n  drift-warning: 0%\n", "drift-warning"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

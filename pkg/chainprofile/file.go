@@ -236,6 +236,14 @@ func fromFile(path string) (Profile, []error) {
 			if c.PostageStamp.DeployBlock != nil {
 				p.Contracts.PostageStampDeployBlock = *c.PostageStamp.DeployBlock
 			}
+			// A new address with the base's deploy block would sync another
+			// contract's events from the wrong block, so the block is
+			// required whenever the address is set, as the
+			// postage-stamp-start-block flag is with its address flag. A
+			// file without base lists it with the other required keys.
+			if raw.Base != nil && c.PostageStamp.Address != nil && c.PostageStamp.DeployBlock == nil {
+				add(errors.New("contracts.postage-stamp.deploy-block: required when contracts.postage-stamp.address is set"))
+			}
 		}
 		if c.Redistribution != nil && c.Redistribution.Address != nil {
 			setAddrErr(&p.Contracts.Redistribution, *c.Redistribution.Address, "contracts.redistribution.address", add)
