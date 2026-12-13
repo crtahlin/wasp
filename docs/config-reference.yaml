@@ -191,7 +191,15 @@
 ## block number cache sync interval in blocks
 # block-sync-interval: 10
 
-## chain block time in seconds; if set, used as is; if unset, the network default is used until the node has measured the chain's block time
+## chain block time, as a duration (250ms, 2s) or a plain number of seconds,
+## from 100ms to 30s; 0 means not set. If set, used as is; if unset, the chain
+## profile's fallback block time is used until the node has measured the
+## chain's block time. Raising it above the chain's real block time makes the
+## node notice phase changes and receipts later and report stamp TTLs too long;
+## lowering it below makes the node poll more often, which costs its RPC
+## provider more calls, and report stamp TTLs too short. A value outside the
+## range is refused at start, after any reveal the node owes from before the
+## restart has been sent.
 # block-time: 5
 
 ## blockchain rpc TCP dial timeout
@@ -212,6 +220,30 @@
 
 ## bzz token contract address
 # bzz-token-address: ""
+
+## chain profile: a preset (gnosis, gnosis-eez, ethereum, sepolia) or the path
+## of a YAML profile file; empty selects the profile by network ID, which is
+## today's configuration. Not a number, so it has no raising or lowering cost:
+## a profile that does not fit the chain the endpoint serves is refused at
+## start, and a wrong file is refused after any owed reveal is sent.
+## A file may name `base: <preset>`; every key it omits takes the base's value.
+## The existing settings block-time, block-sync-interval, postage-confirmation-
+## depth, postage-sync-block-range, skip-postage-snapshot, the contract and
+## token addresses, minimum-gas-tip-cap, gas-limit-fallback and blockchain-rpc-
+## endpoint override the profile, and each override is logged once. Keys,
+## presets and their values: docs/experiments/chain-profile/spec.md, sections 2
+## to 4 and 8.4. This build applies chain-id, block-time, the contracts and
+## token addresses, postage.confirmation-depth, postage.log-page-max,
+## postage.log-page-min, postage.snapshot, rpc.endpoints, rpc.block-sync-
+## interval, block-time.drift-warning, fees.minimum-tip and fees.gas.fallback;
+## it logs a warning listing any other value that differs from today's, and
+## refuses auto or a round length other than 152 while the storage incentives
+## run (both until #903). The fees.* keys other than fees.minimum-tip and
+## fees.gas.fallback are refused as unknown keys until #905. Percentages
+## (block-time.drift-warning, storage-incentives.sample-budget-warning) are
+## written with a % sign, such as 20%, from 0% to 100%; a plain number is
+## refused.
+# chain-profile: ""
 
 ## enable chequebook
 # chequebook-enable: true

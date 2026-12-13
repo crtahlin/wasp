@@ -4,8 +4,10 @@
 # allow-private-cidrs: false
 ## HTTP API listen address
 # api-addr: 127.0.0.1:1633
-## chain block time
+## chain block time: a duration (250ms, 2s) or a number of seconds, 100ms to 30s
 # block-time: "5"
+## chain profile: a preset (gnosis, gnosis-eez, ethereum, sepolia) or a YAML file path
+# chain-profile: ""
 ## block number cache sync interval in blocks
 # block-sync-interval: 10
 ## blockchain rpc configuration

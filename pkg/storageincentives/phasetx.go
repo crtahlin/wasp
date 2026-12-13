@@ -60,6 +60,11 @@ type phaseSteps struct {
 	step func(ctx context.Context, block uint64) (done bool, err error)
 	// after, if not nil, is called after every step that is not done.
 	after func(ctx context.Context)
+	// realHead, if not nil, is asked before the steps end because the
+	// block number reached end: the block number is an estimate between
+	// header fetches and can run ahead of the chain, so the steps end
+	// only if a real head is at or past end too (#902, spec section 12).
+	realHead func(ctx context.Context) (uint64, bool)
 }
 
 // outcomeReadTimeout bounds, together, the reads made after a commit or a
@@ -77,6 +82,11 @@ func (p phaseSteps) run(ctx context.Context) (endSeen bool) {
 		}
 
 		block, err := p.backend.BlockNumber(ctx)
+		if err == nil && block >= p.end && p.realHead != nil {
+			if head, ok := p.realHead(ctx); ok && head < p.end {
+				block = head
+			}
+		}
 		switch {
 		case err != nil:
 			p.logger.Debug(p.name+": reading block number", "error", err)

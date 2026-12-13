@@ -135,9 +135,11 @@ round 0: about 220 blocks at 0.25 s, about 55 at 1 s.
   is its own and it does not change its stake at start.
 - The configuration: network ID 4242, `swap-enable: false`,
   `skip-postage-snapshot: true`, `warmup-time: 20s`, `reserve-capacity: 4096`
-  (the smallest accepted), `bootnode: []`. `block-time` is whole seconds on
-  `main`, so a sub-second chain is configured with 1 s; `run.json` records
-  the value used (`node_block_time`).
+  (the smallest accepted), `bootnode: []`. The scripts write `block-time` in
+  whole seconds, so that a build before #902 accepts it, and a sub-second
+  chain is configured with 1 s; `run.json` records the value used
+  (`node_block_time`). A build with #902 accepts a duration such as `250ms`;
+  edit the generated `bee.yaml` to use one.
 - **The nodes are connected with `POST /connect`, not as bootnodes.**
   Observed on 2026-12-11 with two nodes and `n1` as `n2`'s bootnode: `n2`
   never learned the network storage radius (its health-check counters stayed
@@ -165,7 +167,7 @@ round 0: about 220 blocks at 0.25 s, about 55 at 1 s.
 | `setSampleMaxValue(2^256-1)` on Redistribution, sent by the admin through impersonation | the deployed value lets a claim pass the reserve estimate only with about 1.4 M chunks at depth 0 |
 | network ID 4242 in the StakeRegistry deploy | so the nodes never connect to Swarm mainnet or testnet, and the overlay the contract derives matches the node's |
 | no swap contracts | swap is off; bandwidth is settled by pseudosettle only |
-| whole-second `block-time` on `main` | `main` cannot express 250 ms; a build with #902 can |
+| whole-second `block-time` | a build before #902 cannot express 250 ms; one with #902 can, but the scripts still write whole seconds |
 
 ## What a run records
 
@@ -275,8 +277,9 @@ the condition a block-time measurement on a sub-second chain has to handle.
 
 ## Known limits
 
-- The file profile from #902 does not exist yet. When it does, `nodes` should
-  write one per node; for 76-block rounds it must set
+- `nodes` does not write a chain profile file (#902) yet; it configures the
+  contracts through the address settings. When it writes one, for 76-block
+  rounds it must set
   `storage-incentives.reveal-guard.cancel-at-remaining-blocks: 10`, because
   the default 20 does not fit a 19-block reveal phase.
 - At 1 s blocks the setup finishes around block 290, after the play check for

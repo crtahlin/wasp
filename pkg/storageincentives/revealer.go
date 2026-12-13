@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"math/big"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -132,6 +133,23 @@ type Revealer struct {
 	// one of them counts as a reveal after a restart
 	startupRounds map[uint64]struct{}
 
+	// startupLength is the round length the startup rounds were committed
+	// with: the persisted one, or 152 for a commit by a build before the
+	// persisted chain state. 0 means blocksPerRound. Set before the early
+	// reveal starts and read-only after.
+	startupLength uint64
+
+	// chain is what this node commits with. It is persisted, with a synced
+	// write, before a commit whenever it differs from what is stored
+	// (chainStored). Guarded by commitGate.
+	chain       ChainState
+	chainStored *ChainState
+
+	// minWaitBlockTime is a floor on the block time WaitBudget uses, set
+	// when the node stops on a refused start (spec section 12, "The reveal
+	// wait after a refusal"); nanoseconds, 0 for none.
+	minWaitBlockTime atomic.Int64
+
 	// commitGoneAt is the head at which a round's commit was last seen
 	// missing from a settled head; a second such answer at a later head
 	// removes the key. Guarded by stepMu.
@@ -211,12 +229,107 @@ func (r *Revealer) State() *RedistributionState {
 	return r.state
 }
 
+// SetStartupRoundLength sets the round length the rounds committed before
+// this start were committed with (spec section 5.3): they are revealed with
+// it, whatever the configured length. Call it before StartEarlyReveal.
+func (r *Revealer) SetStartupRoundLength(length uint64) {
+	r.startupLength = length
+}
+
+// SetChain sets the round length, chain and contract this node commits
+// with; beginCommit persists them before a commit (spec section 5.3).
+func (r *Revealer) SetChain(cs ChainState) {
+	r.commitGate.Lock()
+	defer r.commitGate.Unlock()
+	r.chain = cs
+}
+
+// SetMinWaitBlockTime sets a floor on the block time the reveal wait is
+// bounded with, for a node that stops on a refused start whose configured
+// block time may be the refused or a too short one (spec section 12).
+func (r *Revealer) SetMinWaitBlockTime(d time.Duration) {
+	r.minWaitBlockTime.Store(int64(d))
+}
+
+// OwedAtStart returns the newest round that had a commit key and no
+// reveal when the node started, and the last block a reveal for it can be
+// mined in.
+func (r *Revealer) OwedAtStart() (round, lastBlock uint64, ok bool) {
+	for sr := range r.startupRounds {
+		if r.state.HasRevealed(sr) {
+			continue
+		}
+		if !ok || sr > round {
+			round, ok = sr, true
+		}
+	}
+	if !ok {
+		return 0, 0, false
+	}
+	return round, r.claimStart(round) - 1, true
+}
+
+// lengths returns the round and phase length of a round: the startup
+// length for a round committed before this start, the configured one
+// otherwise.
+func (r *Revealer) lengths(round uint64) (perRound, perPhase uint64) {
+	if r.startupLength != 0 && r.startupLength != r.blocksPerRound {
+		if _, ok := r.startupRounds[round]; ok {
+			return r.startupLength, r.startupLength / 4
+		}
+	}
+	return r.blocksPerRound, r.blocksPerPhase
+}
+
+// roundAt returns the round a block is in: a startup round under its own
+// length while its reveal phase can still be open, otherwise the round
+// under the configured length.
+func (r *Revealer) roundAt(block uint64) uint64 {
+	if r.startupLength != 0 && r.startupLength != r.blocksPerRound {
+		sr := block / r.startupLength
+		if _, ok := r.startupRounds[sr]; ok && block < r.claimStart(sr) {
+			return sr
+		}
+	}
+	return block / r.blocksPerRound
+}
+
 func (r *Revealer) revealStart(round uint64) uint64 {
-	return round*r.blocksPerRound + r.blocksPerPhase
+	perRound, perPhase := r.lengths(round)
+	return round*perRound + perPhase
 }
 
 func (r *Revealer) claimStart(round uint64) uint64 {
-	return round*r.blocksPerRound + 2*r.blocksPerPhase
+	perRound, perPhase := r.lengths(round)
+	return round*perRound + 2*perPhase
+}
+
+// recordChain persists the chain state before a commit when it differs
+// from what is stored. The caller holds commitGate. Without a chain set
+// (SetChain) there is nothing to record. An entry that cannot be read
+// counts as none and is overwritten, as the node ignored it at start.
+func (r *Revealer) recordChain() error {
+	if r.chain.RoundLength == 0 {
+		return nil
+	}
+	if r.chainStored == nil {
+		stored, ok, err := LoadChainState(r.state.stateStore)
+		if err != nil && !errors.Is(err, ErrChainStateUnreadable) {
+			return err
+		}
+		if ok {
+			r.chainStored = &stored
+		}
+	}
+	if r.chainStored != nil && r.chainStored.sameCommitValues(r.chain) {
+		return nil
+	}
+	if err := saveChainStateSync(r.state.stateStore, r.chain); err != nil {
+		return err
+	}
+	cs := r.chain
+	r.chainStored = &cs
+	return nil
 }
 
 // beginCommit stores the commit key before the commit is sent and marks
@@ -231,6 +344,12 @@ func (r *Revealer) beginCommit(round uint64, key []byte) error {
 	}
 	if _, exists := r.state.CommitKey(round); exists {
 		return errAlreadyCommitted
+	}
+	// The round length, chain and contract are persisted before the commit
+	// key: a commit is made only when the early reveal after a restart will
+	// know what it was made with (spec section 5.3).
+	if err := r.recordChain(); err != nil {
+		return fmt.Errorf("not committing: %w", err)
 	}
 	if err := r.state.SetCommitKey(round, key); err != nil {
 		return fmt.Errorf("storing commit key: %w", err)
@@ -267,7 +386,7 @@ func (r *Revealer) Pending() (round, deadlineBlock uint64, ok bool) {
 	defer r.commitGate.Unlock()
 
 	block, _ := r.state.lastBlock()
-	round = block / r.blocksPerRound
+	round = r.roundAt(block)
 	deadlineBlock = r.claimStart(round)
 	if block >= deadlineBlock {
 		return 0, 0, false
@@ -288,7 +407,11 @@ func (r *Revealer) WaitBudget() time.Duration {
 		return 0
 	}
 	block, _ := r.state.lastBlock()
-	return time.Duration(deadline-block+1) * r.blockTime()
+	bt := r.blockTime()
+	if floor := time.Duration(r.minWaitBlockTime.Load()); floor > bt {
+		bt = floor
+	}
+	return time.Duration(deadline-block+1) * bt
 }
 
 // Wait implements RevealGuard.
@@ -309,8 +432,13 @@ func (r *Revealer) Wait(ctx context.Context) error {
 	var waited uint64
 	if block, err := r.backend.BlockNumber(waitCtx); err == nil {
 		if block >= deadline {
-			// the last block seen is stale: the phase is over already
-			return nil
+			// The estimate says the phase is over. It can run ahead of the
+			// chain, so give up only if a real head agrees (spec section
+			// 12, "The early reveal checks a real head before giving up").
+			head, ok := r.realHead(waitCtx)
+			if !ok || head >= deadline {
+				return nil
+			}
 		}
 		waited = 1
 	}
@@ -390,6 +518,7 @@ func (r *Revealer) revealUntil(ctx context.Context, round uint64) bool {
 			r.guardOwedReveal(ctx, round)
 			r.warnIfLate(ctx, round)
 		},
+		realHead: r.realHead,
 	}.run(ctx)
 	return r.state.HasRevealed(round)
 }
@@ -896,9 +1025,18 @@ func (r *Revealer) earlyReveal(ctx context.Context) {
 		if r.synced(ctx) {
 			block, err := r.backend.BlockNumber(ctx)
 			if err == nil {
-				round := block / r.blocksPerRound
-				if _, ok := r.state.CommitKey(round); !ok || r.state.HasRevealed(round) || block >= r.claimStart(round) {
-					return
+				round, owed := r.owedAt(block)
+				if !owed {
+					// The block number is an estimate between header
+					// fetches and can run ahead of the chain, so give up
+					// only if a real head agrees (spec section 12).
+					head, ok := r.realHead(ctx)
+					if !ok {
+						return
+					}
+					if round, owed = r.owedAt(head); !owed {
+						return
+					}
 				}
 				r.logger.Info("revealing early after a restart", "round", round)
 				r.revealUntil(ctx, round)
@@ -925,7 +1063,7 @@ func (r *Revealer) estimatedPending() bool {
 	if seenAt.Unix() <= 0 {
 		return false
 	}
-	round := block / r.blocksPerRound
+	round := r.roundAt(block)
 	if _, ok := r.state.CommitKey(round); !ok || r.state.HasRevealed(round) {
 		return false
 	}
@@ -935,4 +1073,25 @@ func (r *Revealer) estimatedPending() bool {
 	}
 	estimate := block + uint64(time.Since(seenAt)/bt)
 	return estimate < r.claimStart(round)
+}
+
+// owedAt reports the round a block is in and whether a reveal is owed for
+// it at that block: a commit key stored, no reveal mined and the claim
+// phase not started.
+func (r *Revealer) owedAt(block uint64) (uint64, bool) {
+	round := r.roundAt(block)
+	if _, ok := r.state.CommitKey(round); !ok || r.state.HasRevealed(round) || block >= r.claimStart(round) {
+		return round, false
+	}
+	return round, true
+}
+
+// realHead reads the newest block header from the endpoint, rather than
+// the block number the wrapped backend estimates between header fetches.
+func (r *Revealer) realHead(ctx context.Context) (uint64, bool) {
+	h, err := r.backend.HeaderByNumber(ctx, nil)
+	if err != nil || h == nil || h.Number == nil {
+		return 0, false
+	}
+	return h.Number.Uint64(), true
 }

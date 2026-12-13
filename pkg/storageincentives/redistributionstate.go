@@ -439,6 +439,27 @@ func (r *RedistributionState) countStop(waited, missed, afterRestart uint64) {
 	}
 }
 
+// OwedRound returns the newest round with a commit key and no reveal: the
+// round a reveal is owed for, if any.
+func (r *RedistributionState) OwedRound() (uint64, bool) {
+	r.mtx.Lock()
+	defer r.mtx.Unlock()
+
+	var (
+		owed  uint64
+		found bool
+	)
+	for round, rd := range r.status.RoundData {
+		if rd.CommitKey == nil || rd.HasRevealed {
+			continue
+		}
+		if !found || round > owed {
+			owed, found = round, true
+		}
+	}
+	return owed, found
+}
+
 func (r *RedistributionState) HasRevealed(round uint64) bool {
 	r.mtx.Lock()
 	defer r.mtx.Unlock()

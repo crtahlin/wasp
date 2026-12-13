@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -53,13 +54,59 @@ type BlockchainRPCConfig struct {
 	Keepalive   time.Duration
 }
 
+// AcceptedChains are the chains InitChain accepts the endpoint on (check 1
+// of the chain profile spec, "Check 1 with a profile").
+type AcceptedChains struct {
+	// Profile is the chain the chain profile is for; -1 accepts any chain,
+	// as a network ID without a fixed chain does.
+	Profile int64
+	// Persisted is the chain the node committed on, from its state store;
+	// 0 when none is stored.
+	Persisted int64
+	// NetworkPreset is the chain the network ID's preset is for; -1 when
+	// the network ID fixes none, so that its preset accepts the endpoint's
+	// chain, whatever it is; 0 when there is no network-ID preset to fall
+	// back to (bee deploy).
+	NetworkPreset int64
+}
+
+// single reports that only the profile's chain is accepted, which is the
+// path every node took before profiles.
+func (a AcceptedChains) single() bool {
+	return a.Profile == -1 ||
+		(a.Persisted == 0 || a.Persisted == a.Profile) &&
+			(a.NetworkPreset == 0 || a.NetworkPreset == a.Profile)
+}
+
+// classify decides about the chain the endpoints agree on. An endpoint on
+// the profile's chain is accepted. One on the persisted chain or the
+// network-ID preset's chain, but not the profile's, returns a refusal for
+// the node to raise after its early reveal has started: a reveal may be
+// owed on that chain. On a network ID without a fixed chain the network-ID
+// preset accepts any chain, so every other chain gives that refusal too
+// (spec section 12, "Check 1 with a profile"). Elsewhere any other chain is
+// refused at once, as before profiles.
+func (a AcceptedChains) classify(got int64) (refusal, err error) {
+	switch {
+	case a.Profile == -1 || got == a.Profile:
+		return nil, nil
+	case !a.single() && (got == a.Persisted || got == a.NetworkPreset || a.NetworkPreset == -1):
+		return fmt.Errorf("chain profile: the blockchain rpc endpoint is on chain %d, but the chain profile is for chain %d", got, a.Profile), nil
+	default:
+		return nil, fmt.Errorf("connected to wrong network: expected chain id %d, got %d", a.Profile, got)
+	}
+}
+
 // InitChain will initialize the Ethereum backend at the given endpoint and
 // set up the Transaction Service to interact with it using the provided signer.
+//
+// The last result is a refusal found by the chain-ID check that the caller
+// raises after its early reveal has started; see AcceptedChains.classify.
 func InitChain(
 	ctx context.Context,
 	logger log.Logger,
 	stateStore storage.StateStorer,
-	chainID int64,
+	accepted AcceptedChains,
 	signer crypto.Signer,
 	pollingInterval time.Duration,
 	chainEnabled bool,
@@ -67,7 +114,19 @@ func InitChain(
 	fallbackGasLimit uint64,
 	rpcCfg BlockchainRPCConfig,
 	blockSyncInterval uint64,
-) (transaction.Backend, common.Address, int64, transaction.Monitor, transaction.Service, error) {
+) (transaction.Backend, common.Address, int64, transaction.Monitor, transaction.Service, error, error) {
+	chainID := accepted.Profile
+	// The chain the endpoints are checked against: the profile's, as before
+	// profiles, unless another chain may also be accepted. Then any chain is
+	// let through to classify, and endpoints adopted later must be on the
+	// chain classify accepted.
+	want := chainID
+	if !accepted.single() {
+		want = -1
+	}
+	var dialWant atomic.Int64
+	dialWant.Store(want)
+
 	backend := backendnoop.New(chainID)
 
 	if chainEnabled {
@@ -103,7 +162,7 @@ func InitChain(
 			connected int
 		)
 		for _, url := range rpcCfg.Endpoints {
-			dial := dialEndpoint(url, transport, chainID, minimumGasTipCap, pollingInterval, blockSyncInterval)
+			dial := dialEndpoint(url, transport, dialWant.Load, minimumGasTipCap, pollingInterval, blockSyncInterval)
 
 			backend, err := dial(ctx)
 			if err != nil {
@@ -129,20 +188,20 @@ func InitChain(
 				"(for xDAI network in production, SepoliaETH in testnet) is required; "+
 				"check your node or specify another using --blockchain-rpc-endpoint.",
 				"endpoints", rpcCfg.Endpoints)
-			return nil, common.Address{}, 0, nil, nil, fmt.Errorf("no usable blockchain rpc endpoint: %w", errors.Join(dialErrs...))
+			return nil, common.Address{}, 0, nil, nil, nil, fmt.Errorf("no usable blockchain rpc endpoint: %w", errors.Join(dialErrs...))
 		}
 
 		// Every endpoint must agree on the network. A mismatch is a
 		// configuration error, not a health problem, and failing over to it
 		// would silently put the node on a different chain.
-		endpoints, err := verifySameChain(ctx, logger, endpoints, chainID)
+		endpoints, err := verifySameChain(ctx, logger, endpoints, want)
 		if err != nil {
 			for _, ep := range endpoints {
 				if ep.Backend != nil {
 					ep.Backend.Close()
 				}
 			}
-			return nil, common.Address{}, 0, nil, nil, err
+			return nil, common.Address{}, 0, nil, nil, nil, err
 		}
 
 		warnSingleEndpoint(logger, len(rpcCfg.Endpoints))
@@ -157,7 +216,7 @@ func InitChain(
 		} else {
 			fb, err := failover.New(logger, failover.DefaultMaxBlockLag, endpoints...)
 			if err != nil {
-				return nil, common.Address{}, 0, nil, nil, fmt.Errorf("failover backend: %w", err)
+				return nil, common.Address{}, 0, nil, nil, nil, fmt.Errorf("failover backend: %w", err)
 			}
 			go fb.Recover(ctx, 0)
 			logger.Info("blockchain rpc failover enabled", "endpoints", len(endpoints), "active", fb.Active())
@@ -167,27 +226,42 @@ func InitChain(
 
 	backendChainID, err := backend.ChainID(ctx)
 	if err != nil {
-		return nil, common.Address{}, 0, nil, nil, fmt.Errorf("getting chain id: %w", err)
+		return nil, common.Address{}, 0, nil, nil, nil, fmt.Errorf("getting chain id: %w", err)
 	}
 
-	if chainID != -1 && chainID != backendChainID.Int64() {
-		return nil, common.Address{}, 0, nil, nil, fmt.Errorf("connected to wrong network: expected chain id %d, got %d", chainID, backendChainID.Int64())
+	refusal, err := accepted.classify(backendChainID.Int64())
+	if err != nil {
+		return nil, common.Address{}, 0, nil, nil, nil, err
+	}
+	if !accepted.single() {
+		dialWant.Store(backendChainID.Int64())
 	}
 
 	overlayEthAddress, err := signer.EthereumAddress()
 	if err != nil {
-		return nil, common.Address{}, 0, nil, nil, fmt.Errorf("blockchain address: %w", err)
+		return nil, common.Address{}, 0, nil, nil, nil, fmt.Errorf("blockchain address: %w", err)
 	}
 
 	transactionMonitor := transaction.NewMonitor(logger, backend, overlayEthAddress, pollingInterval, cancellationDepth)
 
 	transactionService, err := transaction.NewService(logger, overlayEthAddress, backend, signer, stateStore, backendChainID, transactionMonitor, fallbackGasLimit, transaction.WithBlockTime(pollingInterval))
 	if err != nil {
-		return nil, common.Address{}, 0, nil, nil, fmt.Errorf("transaction service: %w", err)
+		return nil, common.Address{}, 0, nil, nil, nil, fmt.Errorf("transaction service: %w", err)
 	}
 
-	return backend, overlayEthAddress, backendChainID.Int64(), transactionMonitor, transactionService, nil
+	if observe, ok := ctx.Value(dialChainObserverKey{}).(func(func() int64)); ok {
+		observe(dialWant.Load)
+	}
+
+	return backend, overlayEthAddress, backendChainID.Int64(), transactionMonitor, transactionService, refusal, nil
 }
+
+// dialChainObserverKey is a context key for tests: a func(func() int64)
+// stored under it receives the function that tells the dial of an endpoint
+// adopted later by failover which chain it must be on. Failover adopts
+// such an endpoint only on its 30 s real-clock recovery, so a test reads
+// the chain this way instead.
+type dialChainObserverKey struct{}
 
 // warnSingleEndpoint warns when fewer than two blockchain endpoints are
 // configured: the node then sends its transactions to one endpoint only, and
@@ -274,7 +348,7 @@ func verifySameChain(ctx context.Context, logger log.Logger, endpoints []failove
 func dialEndpoint(
 	url string,
 	transport *http.Transport,
-	wantChainID int64,
+	wantChainID func() int64,
 	minimumGasTipCap uint64,
 	pollingInterval time.Duration,
 	blockSyncInterval uint64,
@@ -293,16 +367,16 @@ func dialEndpoint(
 
 		backend := wrapped.NewBackend(ethclient.NewClient(rpcClient), minimumGasTipCap, pollingInterval, blockSyncInterval)
 
-		if wantChainID != -1 {
+		if want := wantChainID(); want != -1 {
 			got, err := backend.ChainID(ctx)
 			if err != nil {
 				backend.Close()
 				return nil, fmt.Errorf("%s: chain id: %w", url, err)
 			}
-			if got.Int64() != wantChainID {
+			if got.Int64() != want {
 				backend.Close()
 				return nil, fmt.Errorf("%s: is on chain %d, but this node is configured for %d",
-					url, got.Int64(), wantChainID)
+					url, got.Int64(), want)
 			}
 		}
 

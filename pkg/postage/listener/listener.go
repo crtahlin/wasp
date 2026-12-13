@@ -42,8 +42,9 @@ const (
 	blockPageSnapshot  = 50000     // how many blocks to sync every time from snapshot
 	defaultBatchFactor = uint64(5) // minimal number of blocks to sync at once
 
-	// minBlockPage is the smallest page the listener falls back to when log
-	// queries fail: 500 s of chain at 5 s blocks, 200 s at 2 s (#583).
+	// minBlockPage is the default smallest page the listener falls back to
+	// when log queries fail: 500 s of chain at 5 s blocks, 200 s at 2 s
+	// (#583). The chain profile's postage.log-page-min sets it (#902).
 	minBlockPage = 100
 	// pageGrowAfter is how many pages applied in a row at a reduced size
 	// double the page again (#583).
@@ -116,6 +117,7 @@ type listener struct {
 	stallingTimeout             time.Duration
 	backoffTime                 time.Duration
 	blockPage                   uint64
+	minBlockPage                uint64
 	syncingStopped              *syncutil.Signaler
 	blockNumberTimeout          time.Duration
 	filterLogsTimeout           time.Duration
@@ -176,6 +178,7 @@ func New(
 		stallingTimeout:             stallingTimeout,
 		backoffTime:                 backoffTime,
 		blockPage:                   DefaultBlockPage,
+		minBlockPage:                minBlockPage,
 		blockNumberTimeout:          blockNumberTimeout,
 		filterLogsTimeout:           filterLogsTimeout,
 		watchInterval:               staleWatchInterval,
@@ -214,6 +217,17 @@ func WithBlockPage(n uint64) Option {
 	return func(l *listener) {
 		if n > 0 {
 			l.blockPage = n
+		}
+	}
+}
+
+// WithMinBlockPage sets the smallest page the pager halves down to after a
+// failed log query (the chain profile's postage.log-page-min). Zero keeps
+// the default of 100.
+func WithMinBlockPage(n uint64) Option {
+	return func(l *listener) {
+		if n > 0 {
+			l.minBlockPage = n
 		}
 	}
 }
@@ -607,10 +621,10 @@ func (l *listener) Listen(ctx context.Context, from uint64, updater postage.Even
 				// The block number answered and the log query did not: try
 				// a smaller page next, down to minBlockPage. A failed block
 				// number query does not change the page (#583).
-				if page > minBlockPage {
+				if page > l.minBlockPage {
 					page /= 2
-					if page < minBlockPage {
-						page = minBlockPage
+					if page < l.minBlockPage {
+						page = l.minBlockPage
 					}
 					l.metrics.PageBlocks.Set(float64(page))
 				}

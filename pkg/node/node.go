@@ -31,6 +31,7 @@ import (
 	"github.com/ethersphere/bee/v2/pkg/accounting"
 	"github.com/ethersphere/bee/v2/pkg/addressbook"
 	"github.com/ethersphere/bee/v2/pkg/api"
+	"github.com/ethersphere/bee/v2/pkg/chainprofile"
 	"github.com/ethersphere/bee/v2/pkg/config"
 	"github.com/ethersphere/bee/v2/pkg/crypto"
 	"github.com/ethersphere/bee/v2/pkg/feeds/factory"
@@ -159,13 +160,26 @@ type Options struct {
 	BlockchainRpcTLSTimeout  time.Duration
 	BlockchainRpcIdleTimeout time.Duration
 	BlockchainRpcKeepalive   time.Duration
-	BzzTokenAddress          common.Address
 	BlockProfile             bool
 	BlockTime                time.Duration
 	// BlockTimeSet reports that the operator set block-time explicitly. Then
 	// BlockTime is used as is; otherwise it is only the starting value until
 	// the chain's block time has been observed (#540).
 	BlockTimeSet bool
+	// ChainProfile is the resolved chain profile (#902): the contracts,
+	// tokens and chain settings the node uses. Nil selects the profile the
+	// network ID selects, with no flags applied.
+	ChainProfile *chainprofile.Profile
+	// ChainProfileFallback is the profile the network ID selects, with the
+	// flags applied. A start refused by the chain-ID check is built from it
+	// until the refusal is raised.
+	ChainProfileFallback *chainprofile.Profile
+	// ChainProfileRefusal is a refusal found while loading the chain
+	// profile, or nil.
+	ChainProfileRefusal error
+	// ChainProfileLotteryRefusal is a refusal found while loading the chain
+	// profile that applies only when the storage incentives run, or nil.
+	ChainProfileLotteryRefusal error
 	// PostageConfirmationDepth is how many blocks behind the chain head postage
 	// events must be before they are applied (#545). At least 1.
 	PostageConfirmationDepth uint64
@@ -225,10 +239,7 @@ type Options struct {
 	PaymentThreshold                string
 	PaymentTolerance                int64
 	RefreshAllowanceAccrual         string
-	PostageContractAddress          string
-	PostageContractStartBlock       uint64
 	PriceOracleAddress              string
-	RedistributionContractAddress   string
 	ReserveCapacityDoubling         int
 	MaxReserveCapacityDoubling      int
 	ReserveCapacity                 uint64
@@ -243,7 +254,6 @@ type Options struct {
 	ProvidersPaymentThreshold       string
 	ProvidersCreditBudget           string
 	SkipPostageSnapshot             bool
-	StakingContractAddress          string
 	StatestoreCacheCapacity         uint64
 	StaticNodes                     []swarm.Address
 	SwapEnable                      bool
@@ -524,8 +534,19 @@ func NewBee(
 		return nil, fmt.Errorf("invalid NAT address %s: %w", o.NATAddr, err)
 	}
 
+	profile := o.ChainProfile
+	if profile == nil {
+		p := chainprofile.ForNetworkID(networkID, o.BlockTime)
+		profile = &p
+	}
+
+	// Refusals of the chain configuration are not returned here. They are
+	// collected and raised right after the early reveal has started, so a
+	// reveal owed at a refused restart is still sent before the node exits
+	// (#902, spec section 12, "Where the start checks run").
+	pending := o.ChainProfileRefusal
 	if err := validatePostageConfirmationDepth(o.PostageConfirmationDepth); err != nil {
-		return nil, err
+		pending = errors.Join(pending, err)
 	}
 
 	if err := validatePostageStallShutdown(o.PostageStallShutdown); err != nil {
@@ -607,6 +628,13 @@ func NewBee(
 	stateStore, stateStoreMetrics, err := InitStateStore(logger, o.DataDir, o.StatestoreCacheCapacity)
 	if err != nil {
 		return nil, fmt.Errorf("init state store: %w", err)
+	}
+
+	// What the node last committed with (spec section 5.3): the early
+	// reveal after a restart uses it, and check 1 accepts its chain.
+	persistedChain, havePersistedChain, err := loadPersistedChain(logger, stateStore)
+	if err != nil {
+		return nil, err
 	}
 
 	pubKey, err := signer.PublicKey()
@@ -743,11 +771,15 @@ func NewBee(
 		}
 	}
 
-	chainBackend, overlayEthAddress, chainID, transactionMonitor, transactionService, err := InitChain(
+	chainBackend, overlayEthAddress, chainID, transactionMonitor, transactionService, chainRefusal, err := InitChain(
 		ctx,
 		logger,
 		stateStore,
-		o.ChainID,
+		AcceptedChains{
+			Profile:       o.ChainID,
+			Persisted:     persistedChain.ChainID,
+			NetworkPreset: chainprofile.NetworkChainID(networkID),
+		},
 		signer,
 		o.BlockTime,
 		chainEnabled,
@@ -765,13 +797,22 @@ func NewBee(
 	if err != nil {
 		return nil, fmt.Errorf("init chain: %w", err)
 	}
+	if chainRefusal != nil {
+		pending = errors.Join(pending, chainRefusal)
+	}
 
 	logger.Info("using chain with network", "chain_id", chainID, "network_id", networkID)
+
+	chainCfg, knownChain := profile.ChainConfig(chainID)
+	if chainEnabled && profile.ChainID == chainprofile.FromEndpoint && !knownChain {
+		logger.Warning("no chain profile preset describes this chain; using the built-in contract ABI set",
+			"chain_id", chainID, "abi", chainprofile.ABIV094)
+	}
 
 	b.ethClientCloser = chainBackend.Close
 
 	blockTime := blockTimeFunc(chainBackend, o.BlockTime, o.BlockTimeSet)
-	go watchBlockTime(ctx, logger, chainBackend, o.BlockTime, o.BlockTimeSet)
+	go watchBlockTime(ctx, logger, chainBackend, o.BlockTime, o.BlockTimeSet, profile.BlockTime.DriftWarning)
 	b.transactionCloser = transactionService
 	b.transactionMonitorCloser = transactionMonitor
 
@@ -791,29 +832,53 @@ func NewBee(
 		redistributionContract redistribution.Contract
 		revealer               *storageincentives.Revealer
 	)
-	if o.FullNodeMode && !o.BootnodeMode && o.EnableStorageIncentives {
-		chainCfg, _ := config.GetByChainID(chainID)
-		redistributionContractAddress := chainCfg.RedistributionAddress
-		if o.RedistributionContractAddress != "" {
-			if !common.IsHexAddress(o.RedistributionContractAddress) {
-				return nil, errors.New("malformed redistribution contract address")
-			}
-			redistributionContractAddress = common.HexToAddress(o.RedistributionContractAddress)
-		}
-
-		redistributionContract = redistribution.New(swarmAddress, overlayEthAddress, logger, transactionService, redistributionContractAddress, abiutil.MustParseABI(chainCfg.RedistributionABI), contractGasLimit)
-		// a transaction to this contract is a lottery transaction, never
-		// cancelled automatically (#819)
-		transactionService.SetLotteryContract(redistributionContractAddress)
-
+	runsLottery := o.FullNodeMode && !o.BootnodeMode && o.EnableStorageIncentives
+	pending = withLotteryRefusal(pending, o.ChainProfileLotteryRefusal, runsLottery)
+	if runsLottery {
 		// the token service comes after the chain sync wait; the agent
 		// sets it on the state
 		redistributionState, err := storageincentives.NewRedistributionState(logger, overlayEthAddress, stateStore, nil, transactionService)
 		if err != nil {
 			return nil, fmt.Errorf("storage incentives state: %w", err)
 		}
+		owedRound, owed := redistributionState.OwedRound()
+		plan := planLottery(lotteryInputs{
+			pending:       pending,
+			profile:       *profile,
+			fallback:      o.ChainProfileFallback,
+			chainID:       chainID,
+			persisted:     persistedChain,
+			havePersisted: havePersistedChain,
+			owedRound:     owedRound,
+			owed:          owed,
+		})
+		pending = plan.refusal
+		redistributionContractAddress := plan.contract
+
+		redistributionContract = redistribution.New(swarmAddress, overlayEthAddress, logger, transactionService, redistributionContractAddress, abiutil.MustParseABI(chainCfg.RedistributionABI), contractGasLimit)
+		// a transaction to this contract is a lottery transaction, never
+		// cancelled automatically (#819)
+		transactionService.SetLotteryContract(redistributionContractAddress)
+
 		revealer = storageincentives.NewRevealer(redistributionState, redistributionContract, transactionService, chainBackend, blockTime, storageincentives.DefaultBlocksPerRound, storageincentives.DefaultBlocksPerPhase, logger)
-		b.startRevealer(revealer, o.StopWaitForReveal)
+		revealer.SetStartupRoundLength(plan.startupLength)
+		revealer.SetChain(plan.persist)
+		if plan.startEarlyReveal {
+			b.startRevealer(revealer, o.StopWaitForReveal)
+		} else {
+			revealer = nil
+		}
+	}
+
+	// A refused start is raised here, after the early reveal has started;
+	// the build error's shutdown waits for the reveal. The wait is bounded
+	// with at least the network's default block time, since the configured
+	// one may be what was refused (spec section 12).
+	if pending != nil {
+		if revealer != nil {
+			revealer.SetMinWaitBlockTime(max(o.BlockTime, chainprofile.NetworkBlockTime(networkID)))
+		}
+		return nil, pending
 	}
 
 	beeNodeMode := api.LightMode
@@ -912,12 +977,7 @@ func NewBee(
 		}
 	}
 
-	chainCfg, knownChain := config.GetByChainID(chainID)
-
 	bzzTokenAddress := chainCfg.TokenContractAddress
-	if o.BzzTokenAddress != (common.Address{}) {
-		bzzTokenAddress = o.BzzTokenAddress
-	}
 
 	if chainEnabled {
 		if bzzTokenAddress == (common.Address{}) {
@@ -928,7 +988,7 @@ func NewBee(
 	}
 
 	if o.SwapEnable {
-		chequebookFactory, err := InitChequebookFactory(logger, chainBackend, chainID, transactionService, o.SwapFactoryAddress)
+		chequebookFactory, err := InitChequebookFactory(logger, chainBackend, chainID, transactionService, swapAddressSetting(o.SwapFactoryAddress, chainCfg.CurrentFactoryAddress, chainID, func(c config.ChainConfig) common.Address { return c.CurrentFactoryAddress }))
 		if err != nil {
 			return nil, fmt.Errorf("init chequebook factory: %w", err)
 		}
@@ -1118,16 +1178,7 @@ func NewBee(
 	)
 
 	postageStampContractAddress, postageSyncStart := chainCfg.PostageStampAddress, chainCfg.PostageStampStartBlock
-	if o.PostageContractAddress != "" {
-		if !common.IsHexAddress(o.PostageContractAddress) {
-			return nil, errors.New("malformed postage stamp address")
-		}
-		postageStampContractAddress = common.HexToAddress(o.PostageContractAddress)
-		if o.PostageContractStartBlock == 0 {
-			return nil, errors.New("postage contract start block option not provided")
-		}
-		postageSyncStart = o.PostageContractStartBlock
-	} else if !knownChain {
+	if postageStampContractAddress == (common.Address{}) {
 		return nil, errors.New("no known postage stamp addresses for this network")
 	}
 
@@ -1145,7 +1196,7 @@ func NewBee(
 		contractGasLimit,
 	)
 
-	eventListener = listener.New(b.syncingStopped, logger, chainBackend, postageStampContractAddress, postageStampContractABI, blockTime, o.PostageConfirmationDepth, postageSyncingStallingTimeout, postageSyncingBackoffTimeout, listener.WithStallShutdown(o.PostageStallShutdown), listener.WithBlockPage(o.PostageSyncBlockRange))
+	eventListener = listener.New(b.syncingStopped, logger, chainBackend, postageStampContractAddress, postageStampContractABI, blockTime, o.PostageConfirmationDepth, postageSyncingStallingTimeout, postageSyncingBackoffTimeout, listener.WithStallShutdown(o.PostageStallShutdown), listener.WithBlockPage(o.PostageSyncBlockRange), listener.WithMinBlockPage(profile.Postage.LogPageMin))
 	b.listenerCloser = eventListener
 
 	// Construct protocols.
@@ -1476,7 +1527,7 @@ func NewBee(
 			chequeStore,
 			cashoutService,
 			acc,
-			o.PriceOracleAddress,
+			swapAddressSetting(o.PriceOracleAddress, chainCfg.SwapPriceOracleAddress, chainID, func(c config.ChainConfig) common.Address { return c.SwapPriceOracleAddress }),
 			chainID,
 			transactionService,
 		)
@@ -1629,12 +1680,6 @@ func NewBee(
 	}()
 
 	stakingContractAddress := chainCfg.StakingAddress
-	if o.StakingContractAddress != "" {
-		if !common.IsHexAddress(o.StakingContractAddress) {
-			return nil, errors.New("malformed staking contract address")
-		}
-		stakingContractAddress = common.HexToAddress(o.StakingContractAddress)
-	}
 
 	stakingContract := staking.New(overlayEthAddress, stakingContractAddress, abiutil.MustParseABI(chainCfg.StakingABI), bzzTokenAddress, transactionService, common.BytesToHash(nonce), contractGasLimit, uint8(o.ReserveCapacityDoubling))
 
@@ -2258,4 +2303,138 @@ func optionalInt(v int) *int {
 		return nil
 	}
 	return &v
+}
+
+// swapAddressSetting returns the address setting the swap set-up reads: the
+// flag as before profiles when it is set, otherwise the chain profile's
+// address when it differs from the one pkg/config knows for the chain, and
+// otherwise empty, which keeps the set-up's own default and its log line.
+func swapAddressSetting(flag string, profileAddr common.Address, chainID int64, known func(config.ChainConfig) common.Address) string {
+	if flag != "" {
+		return flag
+	}
+	cfg, found := config.GetByChainID(chainID)
+	if profileAddr == (common.Address{}) || (found && profileAddr == known(cfg)) {
+		return ""
+	}
+	return profileAddr.Hex()
+}
+
+// revealerContractAddress is the redistribution contract the lottery uses.
+// On a refused start (spec section 12) it is the contract the node last
+// committed to, which is where a reveal owed from before the restart must
+// go, or, with nothing persisted, the one the network-ID profile with the
+// flags gives, which is today's configuration.
+func revealerContractAddress(refused bool, chainCfg config.ChainConfig, fallback *chainprofile.Profile, chainID int64, persisted storageincentives.ChainState, havePersisted bool) common.Address {
+	switch {
+	case !refused:
+		return chainCfg.RedistributionAddress
+	case havePersisted:
+		return persisted.RedistributionAddress
+	case fallback != nil:
+		cfg, _ := fallback.ChainConfig(chainID)
+		return cfg.RedistributionAddress
+	default:
+		return chainCfg.RedistributionAddress
+	}
+}
+
+// startupRoundLength is the round length a commit stored before this start
+// was made with: the persisted one, or the compiled-in 152 of every build
+// before the persisted chain state (spec section 5.3).
+func startupRoundLength(persisted storageincentives.ChainState, havePersisted bool) uint64 {
+	if havePersisted && persisted.RoundLength != 0 {
+		return persisted.RoundLength
+	}
+	return storageincentives.DefaultBlocksPerRound
+}
+
+// lotteryInputs is what the storage lottery's set-up in NewBee depends on.
+type lotteryInputs struct {
+	// pending is the refusal collected so far, or nil.
+	pending error
+	// profile is the resolved chain profile; fallback the network-ID one
+	// with the flags applied.
+	profile  chainprofile.Profile
+	fallback *chainprofile.Profile
+	// chainID is the chain the endpoint serves.
+	chainID int64
+	// persisted is what the node last committed with, when havePersisted.
+	persisted     storageincentives.ChainState
+	havePersisted bool
+	// owedRound is the newest round with a commit key and no reveal, when
+	// owed.
+	owedRound uint64
+	owed      bool
+}
+
+// lotteryPlan is how NewBee sets up the storage lottery.
+type lotteryPlan struct {
+	// contract is the redistribution contract the lottery sends to.
+	contract common.Address
+	// startupLength is the round length a round committed before this
+	// start is revealed with.
+	startupLength uint64
+	// persist is what the node commits with, persisted before a commit.
+	persist storageincentives.ChainState
+	// startEarlyReveal is false when an owed reveal cannot be sent.
+	startEarlyReveal bool
+	// refusal is pending with what the plan adds, or nil.
+	refusal error
+}
+
+// planLottery decides the storage lottery's set-up (spec sections 5.3 and
+// 12). On a refused start the reveal goes to the contract the node last
+// committed to; a round committed before the start is revealed with the
+// length it was committed with; and when a reveal is owed on another chain
+// than the endpoint's, the early reveal does not start and the refusal
+// names the chain, the round and the last block for it.
+func planLottery(in lotteryInputs) lotteryPlan {
+	p := lotteryPlan{refusal: in.pending, startEarlyReveal: true}
+	if err := in.profile.RoundLengthSupported(); err != nil {
+		p.refusal = errors.Join(p.refusal, err)
+	}
+	refused := p.refusal != nil
+
+	cfg, _ := in.profile.ChainConfig(in.chainID)
+	p.contract = revealerContractAddress(refused, cfg, in.fallback, in.chainID, in.persisted, in.havePersisted)
+	p.startupLength = startupRoundLength(in.persisted, in.havePersisted)
+	p.persist = storageincentives.ChainState{
+		RoundLength:           storageincentives.DefaultBlocksPerRound,
+		ChainID:               in.chainID,
+		RedistributionAddress: p.contract,
+	}
+
+	if refused && in.havePersisted && in.chainID != in.persisted.ChainID && in.owed {
+		l := p.startupLength
+		last := in.owedRound*l + 2*(l/4) - 1
+		p.refusal = errors.Join(p.refusal, fmt.Errorf("a reveal is owed on chain %d for round %d and must be mined by block %d, but the blockchain rpc endpoint is on chain %d; point the node at chain %d before then",
+			in.persisted.ChainID, in.owedRound, last, in.chainID, in.persisted.ChainID))
+		p.startEarlyReveal = false
+	}
+	return p
+}
+
+// loadPersistedChain reads what the node last committed with. An entry
+// that cannot be decoded counts as none, with one error logged: the early
+// reveal then uses the compiled-in round length of 152 and the network-ID
+// configuration, rather than the node stopping before it can send an owed
+// reveal.
+func loadPersistedChain(logger log.Logger, store storage.StateStorer) (storageincentives.ChainState, bool, error) {
+	cs, ok, err := storageincentives.LoadChainState(store)
+	if errors.Is(err, storageincentives.ErrChainStateUnreadable) {
+		logger.Error(err, "ignoring the persisted chain state; a reveal owed from before this start uses 152-block rounds and the network ID's configuration")
+		return storageincentives.ChainState{}, false, nil
+	}
+	return cs, ok, err
+}
+
+// withLotteryRefusal adds a refusal that applies only to a node that runs
+// the storage incentives, such as a malformed redistribution-address, which
+// before profiles refused only such a node.
+func withLotteryRefusal(pending, lottery error, runsLottery bool) error {
+	if !runsLottery || lottery == nil {
+		return pending
+	}
+	return errors.Join(pending, lottery)
 }
