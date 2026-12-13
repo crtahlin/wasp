@@ -154,3 +154,52 @@ func TestDialEndpointFollowsTheAcceptedChain(t *testing.T) {
 		t.Fatalf("after the accepted chain is fixed: %v", err)
 	}
 }
+
+// TestInitChainFixesTheDialChain checks that, when more than one chain can
+// be accepted, an endpoint adopted later must be on the chain InitChain
+// accepted, not on any chain.
+func TestInitChainFixesTheDialChain(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name     string
+		accepted AcceptedChains
+		chain    int64
+		want     int64
+	}{
+		{"profile chain", AcceptedChains{Profile: 12345, NetworkPreset: 100}, 12345, 12345},
+		{"network preset chain, refused later", AcceptedChains{Profile: 12345, NetworkPreset: 100}, 100, 100},
+		{"single chain, as before", AcceptedChains{Profile: 100, NetworkPreset: 100}, 100, 100},
+		{"any chain, as before", AcceptedChains{Profile: -1, NetworkPreset: -1}, 4321, -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			key, err := crypto.GenerateSecp256k1Key()
+			if err != nil {
+				t.Fatal(err)
+			}
+			var dialChain func() int64
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			ctx = context.WithValue(ctx, dialChainObserverKey{}, func(f func() int64) { dialChain = f })
+			urls := []string{fakeRPC(t, tc.chain), fakeRPC(t, tc.chain)}
+			backend, _, _, monitor, txs, _, err := InitChain(ctx, log.Noop, mock.NewStateStore(), tc.accepted,
+				crypto.NewDefaultSigner(key), 5*time.Second, true, 0, 0,
+				BlockchainRPCConfig{Endpoints: urls, DialTimeout: time.Second, TLSTimeout: time.Second, IdleTimeout: time.Second, Keepalive: time.Second}, 10)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				_ = txs.Close()
+				_ = monitor.Close()
+				backend.Close()
+			}()
+			if dialChain == nil {
+				t.Fatal("the dial chain was not observed")
+			}
+			if got := dialChain(); got != tc.want {
+				t.Errorf("a later endpoint must be on chain %d, want %d", got, tc.want)
+			}
+		})
+	}
+}

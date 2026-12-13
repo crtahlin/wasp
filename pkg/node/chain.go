@@ -249,8 +249,19 @@ func InitChain(
 		return nil, common.Address{}, 0, nil, nil, nil, fmt.Errorf("transaction service: %w", err)
 	}
 
+	if observe, ok := ctx.Value(dialChainObserverKey{}).(func(func() int64)); ok {
+		observe(dialWant.Load)
+	}
+
 	return backend, overlayEthAddress, backendChainID.Int64(), transactionMonitor, transactionService, refusal, nil
 }
+
+// dialChainObserverKey is a context key for tests: a func(func() int64)
+// stored under it receives the function that tells the dial of an endpoint
+// adopted later by failover which chain it must be on. Failover adopts
+// such an endpoint only on its 30 s real-clock recovery, so a test reads
+// the chain this way instead.
+type dialChainObserverKey struct{}
 
 // warnSingleEndpoint warns when fewer than two blockchain endpoints are
 // configured: the node then sends its transactions to one endpoint only, and
