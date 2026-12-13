@@ -590,13 +590,16 @@ func TestWarnings(t *testing.T) {
 	}
 
 	_, logs = load(t, "gnosis-eez", 1, chainprofile.Flags{})
-	for _, want := range []string{"proposals", "storage-incentives.phase-check-blocks=1 (#903)", "transactions.cancellation-depth=30 (#904)", "block-time.refuse-factor=2 (#907)", "randomness=sequencer (#906)"} {
+	for _, want := range []string{"proposals", "transactions.cancellation-depth=30 (#904)", "block-time.refuse-factor=2 (#907)", "randomness=sequencer (#906)"} {
 		if !strings.Contains(logs, want) {
 			t.Errorf("gnosis-eez: want %q in:\n%s", want, logs)
 		}
 	}
-	if strings.Contains(logs, "postage.confirmation-depth") {
-		t.Errorf("an applied key was listed as not applied:\n%s", logs)
+	// applied since #903: the round keys and the storage PriceOracle
+	for _, applied := range []string{"postage.confirmation-depth", "phase-check-blocks", "cancel-at-remaining-blocks", "storage-price-oracle"} {
+		if strings.Contains(logs, applied) {
+			t.Errorf("an applied key %s was listed as not applied:\n%s", applied, logs)
+		}
 	}
 
 	_, logs = load(t, "ethereum", 1, chainprofile.Flags{})
@@ -605,19 +608,45 @@ func TestWarnings(t *testing.T) {
 	}
 }
 
-func TestRoundLengthSupported(t *testing.T) {
+// TestRoundFlags: redistribution-blocks-per-round and
+// storage-incentives-phase-check-blocks override the profile, with the
+// override line; a round length that is neither a number nor auto is
+// refused; not set, the profile's values stay (#903).
+func TestRoundFlags(t *testing.T) {
 	t.Parallel()
 
-	if err := chainprofile.Gnosis().RoundLengthSupported(); err != nil {
-		t.Errorf("gnosis: %v", err)
+	str := func(s string) *string { return &s }
+	u64 := func(v uint64) *uint64 { return &v }
+
+	res, logs := load(t, "", 1, chainprofile.Flags{})
+	if si := res.Profile.StorageIncentives; si.BlocksPerRound != 152 || si.Auto || si.PhaseCheckBlocks != 5 || res.Pending != nil {
+		t.Fatalf("no flags: %+v %v", si, res.Pending)
 	}
-	if err := chainprofile.Ethereum().RoundLengthSupported(); err == nil || !strings.Contains(err.Error(), "auto") {
-		t.Errorf("ethereum: %v", err)
+	if strings.Contains(logs, "overridden") {
+		t.Fatalf("no flags, override logged:\n%s", logs)
 	}
-	p := chainprofile.Gnosis()
-	p.StorageIncentives.BlocksPerRound = 76
-	if err := p.RoundLengthSupported(); err == nil || !strings.Contains(err.Error(), "76") {
-		t.Errorf("76: %v", err)
+
+	res, logs = load(t, "", 1, chainprofile.Flags{BlocksPerRound: str("76"), PhaseCheckBlocks: u64(1)})
+	if si := res.Profile.StorageIncentives; si.BlocksPerRound != 76 || si.Auto || si.PhaseCheckBlocks != 1 || res.Pending != nil {
+		t.Fatalf("76 and 1: %+v %v", si, res.Pending)
+	}
+	for _, want := range []string{`"key"="storage-incentives.blocks-per-round" "profile_value"="152" "flag_value"="76"`, `"key"="storage-incentives.phase-check-blocks"`} {
+		if !strings.Contains(logs, want) {
+			t.Errorf("want %q in:\n%s", want, logs)
+		}
+	}
+
+	res, _ = load(t, "", 1, chainprofile.Flags{BlocksPerRound: str("auto")})
+	if si := res.Profile.StorageIncentives; si.BlocksPerRound != 0 || !si.Auto || res.Pending != nil {
+		t.Fatalf("auto: %+v %v", si, res.Pending)
+	}
+
+	res, _ = load(t, "", 1, chainprofile.Flags{BlocksPerRound: str("152x")})
+	if res.Pending == nil || !strings.Contains(res.Pending.Error(), "redistribution-blocks-per-round") {
+		t.Fatalf("152x: %v, want a refusal naming the setting", res.Pending)
+	}
+	if res.Profile.StorageIncentives.BlocksPerRound != 152 {
+		t.Fatal("a refused round length replaced the profile's")
 	}
 }
 

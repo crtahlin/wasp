@@ -113,7 +113,7 @@ func TestChainRefusalsRaisedAfterEarlyReveal(t *testing.T) {
 			if ifs.Init != nil {
 				init = render(ifs.Init)
 			}
-			for _, refusal := range []string{"validatePostageConfirmationDepth", "chainRefusal != nil", "RoundLengthSupported", "o.ChainProfileRefusal"} {
+			for _, refusal := range []string{"validatePostageConfirmationDepth", "chainRefusal != nil", "ValidateRoundCounts", "CheckAtStart", "o.ChainProfileRefusal"} {
 				if strings.Contains(cond+init, refusal) && strings.Contains(render(ifs.Body), "return") {
 					t.Errorf("a chain refusal is returned before the early reveal starts: %s", cond+init)
 				}
@@ -157,6 +157,15 @@ func TestNewBeeReadsProfileKeys(t *testing.T) {
 		"fallback: o.ChainProfileFallback,",
 		"Persisted:     persistedChain.ChainID",
 		"revealer.SetMinWaitBlockTime(max(o.BlockTime, chainprofile.NetworkBlockTime(networkID)))",
+		// #903: the round tracker and its keys
+		"storageincentives.NewRevealer(redistributionState, redistributionContract, transactionService, chainBackend, blockTime, plan.roundLength, logger)",
+		"revealer.SetCancelAtRemainingBlocks(profile.StorageIncentives.CancelAtRemainingBlocks)",
+		"roundTracker = newRoundTracker(logger, profile.StorageIncentives, plan.roundLength, chainBackend, blockTime, o.BlockSyncInterval, revealer,",
+		"redistribution.NewRoundReader(transactionService, redistributionContractAddress, abiutil.MustParseABI(chainCfg.RedistributionABI), profile.Contracts.StoragePriceOracle)",
+		"revealer.UseRoundTracker(roundTracker)",
+		"if pending == nil && !profile.StorageIncentives.Auto {",
+		"pending = roundTracker.CheckAtStart(cctx)",
+		"roundTracker,",
 	} {
 		if !strings.Contains(strings.Join(strings.Fields(src.String()), " "), strings.Join(strings.Fields(want), " ")) {
 			t.Errorf("NewBee does not contain %q", want)
@@ -208,6 +217,12 @@ func TestPlanLottery(t *testing.T) {
 	local.Contracts.Redistribution = common.HexToAddress("0x8000000000000000000000000000000000000001")
 	auto := local
 	auto.StorageIncentives.BlocksPerRound, auto.StorageIncentives.Auto = 0, true
+	short := local
+	short.StorageIncentives.BlocksPerRound = 76
+	shortFits := short
+	shortFits.StorageIncentives.CancelAtRemainingBlocks = 10
+	shortSlowCheck := shortFits
+	shortSlowCheck.StorageIncentives.PhaseCheckBlocks = 13
 	fallback := chainprofile.ForNetworkID(1, 0)
 	persistedAddr := common.HexToAddress("0x8000000000000000000000000000000000000002")
 	persisted := storageincentives.ChainState{RoundLength: 76, ChainID: 777, RedistributionAddress: persistedAddr}
@@ -245,12 +260,34 @@ func TestPlanLottery(t *testing.T) {
 			refusal:       []string{"bogus key"},
 		},
 		{
-			name:          "an unsupported round length refuses and sends to the persisted contract",
-			in:            lotteryInputs{profile: auto, fallback: &fallback, chainID: 777, persisted: persisted, havePersisted: true},
+			name:          "auto: no refusal, no length to persist until it is learned",
+			in:            lotteryInputs{profile: auto, fallback: &fallback, chainID: 12345, persisted: persisted, havePersisted: true},
+			contract:      local.Contracts.Redistribution,
+			startupLength: 76,
+			start:         true,
+		},
+		{
+			name:          "a stated 76 with the default cancel-at refuses, naming the count, the length and the owed reveal",
+			in:            lotteryInputs{profile: short, fallback: &fallback, chainID: 777, persisted: persisted, havePersisted: true, owedRound: 9, owed: true},
 			contract:      persistedAddr,
 			startupLength: 76,
 			start:         true,
-			refusal:       []string{"auto"},
+			refusal:       []string{"cancel-at-remaining-blocks 20", "76-block rounds", "owed for round 9", "by block 721"},
+		},
+		{
+			name:          "a stated 76 with cancel-at 10 starts",
+			in:            lotteryInputs{profile: shortFits, fallback: &fallback, chainID: 12345},
+			contract:      local.Contracts.Redistribution,
+			startupLength: 152,
+			start:         true,
+		},
+		{
+			name:          "a stated 76 with a phase check of 13 blocks refuses",
+			in:            lotteryInputs{profile: shortSlowCheck, fallback: &fallback, chainID: 12345},
+			contract:      config.Mainnet.RedistributionAddress,
+			startupLength: 152,
+			start:         true,
+			refusal:       []string{"phase-check-blocks 13", "at most L/4-7 (12)"},
 		},
 		{
 			name:          "refused, owed on another chain: no early reveal",
@@ -290,7 +327,11 @@ func TestPlanLottery(t *testing.T) {
 			}
 			// what the node persists before a commit is the endpoint's
 			// chain, the contract it sends to and the length it plays
-			want := storageincentives.ChainState{RoundLength: 152, ChainID: tc.in.chainID, RedistributionAddress: tc.contract}
+			length := tc.in.profile.StorageIncentives.BlocksPerRound // 0 with auto
+			want := storageincentives.ChainState{RoundLength: length, ChainID: tc.in.chainID, RedistributionAddress: tc.contract}
+			if p.roundLength != length {
+				t.Errorf("round length %d, want %d", p.roundLength, length)
+			}
 			if p.persist != want {
 				t.Errorf("persists %+v, want %+v", p.persist, want)
 			}

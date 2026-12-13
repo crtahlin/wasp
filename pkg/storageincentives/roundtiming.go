@@ -23,6 +23,13 @@ func phaseOffsets(l uint64) (revealStart, claimStart uint64) {
 	return l / 4, l / 2
 }
 
+// LastRevealBlock is the last block of a round's reveal phase in rounds of
+// length l: a reveal owed for the round must be mined by it.
+func LastRevealBlock(round, l uint64) uint64 {
+	_, claimStart := phaseOffsets(l)
+	return round*l + claimStart - 1
+}
+
 // phaseOf returns the round and the phase of block in rounds of length l,
 // which must not be 0.
 func phaseOf(block, l uint64) (uint64, PhaseType) {

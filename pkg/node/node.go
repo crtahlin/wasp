@@ -831,6 +831,7 @@ func NewBee(
 	var (
 		redistributionContract redistribution.Contract
 		revealer               *storageincentives.Revealer
+		roundTracker           *storageincentives.RoundTracker
 	)
 	runsLottery := o.FullNodeMode && !o.BootnodeMode && o.EnableStorageIncentives
 	pending = withLotteryRefusal(pending, o.ChainProfileLotteryRefusal, runsLottery)
@@ -860,13 +861,27 @@ func NewBee(
 		// cancelled automatically (#819)
 		transactionService.SetLotteryContract(redistributionContractAddress)
 
-		revealer = storageincentives.NewRevealer(redistributionState, redistributionContract, transactionService, chainBackend, blockTime, storageincentives.DefaultBlocksPerRound, logger)
+		revealer = storageincentives.NewRevealer(redistributionState, redistributionContract, transactionService, chainBackend, blockTime, plan.roundLength, logger)
 		revealer.SetStartupRoundLength(plan.startupLength)
 		revealer.SetChain(plan.persist)
+		revealer.SetCancelAtRemainingBlocks(profile.StorageIncentives.CancelAtRemainingBlocks)
+		roundTracker = newRoundTracker(logger, profile.StorageIncentives, plan.roundLength, chainBackend, blockTime, o.BlockSyncInterval, revealer,
+			redistribution.NewRoundReader(transactionService, redistributionContractAddress, abiutil.MustParseABI(chainCfg.RedistributionABI), profile.Contracts.StoragePriceOracle))
+		revealer.UseRoundTracker(roundTracker)
 		if plan.startEarlyReveal {
 			b.startRevealer(revealer, o.StopWaitForReveal)
 		} else {
 			revealer = nil
+		}
+
+		// Checks 4 and 6 at start (spec section 5.3), after the early
+		// reveal has started, as every start refusal: a stated length must
+		// agree with the contract's round at a real head. Skipped when the
+		// start is refused already.
+		if pending == nil && !profile.StorageIncentives.Auto {
+			cctx, cancel := context.WithTimeout(ctx, 30*time.Second+4*blockTime())
+			pending = roundTracker.CheckAtStart(cctx)
+			cancel()
 		}
 	}
 
@@ -1812,7 +1827,7 @@ func NewBee(
 				localStore,
 				isFullySynced,
 				blockTime,
-				storageincentives.StatedRoundTracker(storageincentives.DefaultBlocksPerRound, blockTime),
+				roundTracker,
 				revealer,
 				batchStore,
 				saludService,
@@ -2369,6 +2384,8 @@ type lotteryInputs struct {
 
 // lotteryPlan is how NewBee sets up the storage lottery.
 type lotteryPlan struct {
+	// roundLength is the stated round length, 0 with auto.
+	roundLength uint64
 	// contract is the redistribution contract the lottery sends to.
 	contract common.Address
 	// startupLength is the round length a round committed before this
@@ -2390,23 +2407,32 @@ type lotteryPlan struct {
 // names the chain, the round and the last block for it.
 func planLottery(in lotteryInputs) lotteryPlan {
 	p := lotteryPlan{refusal: in.pending, startEarlyReveal: true}
-	if err := in.profile.RoundLengthSupported(); err != nil {
-		p.refusal = errors.Join(p.refusal, err)
+	p.startupLength = startupRoundLength(in.persisted, in.havePersisted)
+	si := in.profile.StorageIncentives
+	if !si.Auto {
+		p.roundLength = si.BlocksPerRound
+		// The block counts inside a phase must fit a stated length (spec
+		// sections 5.1 and 5.5). A learned length is checked when it is
+		// learned.
+		if err := storageincentives.ValidateRoundCounts(si.BlocksPerRound, si.PhaseCheckBlocks, si.CancelAtRemainingBlocks); err != nil {
+			if in.owed {
+				err = fmt.Errorf("%w; a reveal is owed for round %d and must be mined by block %d", err, in.owedRound, storageincentives.LastRevealBlock(in.owedRound, p.startupLength))
+			}
+			p.refusal = errors.Join(p.refusal, fmt.Errorf("chain profile: %w", err))
+		}
 	}
 	refused := p.refusal != nil
 
 	cfg, _ := in.profile.ChainConfig(in.chainID)
 	p.contract = revealerContractAddress(refused, cfg, in.fallback, in.chainID, in.persisted, in.havePersisted)
-	p.startupLength = startupRoundLength(in.persisted, in.havePersisted)
 	p.persist = storageincentives.ChainState{
-		RoundLength:           storageincentives.DefaultBlocksPerRound,
+		RoundLength:           p.roundLength,
 		ChainID:               in.chainID,
 		RedistributionAddress: p.contract,
 	}
 
 	if refused && in.havePersisted && in.chainID != in.persisted.ChainID && in.owed {
-		l := p.startupLength
-		last := in.owedRound*l + 2*(l/4) - 1
+		last := storageincentives.LastRevealBlock(in.owedRound, p.startupLength)
 		p.refusal = errors.Join(p.refusal, fmt.Errorf("a reveal is owed on chain %d for round %d and must be mined by block %d, but the blockchain rpc endpoint is on chain %d; point the node at chain %d before then",
 			in.persisted.ChainID, in.owedRound, last, in.chainID, in.persisted.ChainID))
 		p.startEarlyReveal = false
@@ -2436,4 +2462,38 @@ func withLotteryRefusal(pending, lottery error, runsLottery bool) error {
 		return pending
 	}
 	return errors.Join(pending, lottery)
+}
+
+// newRoundTracker builds the round tracker the storage lottery plays with
+// (spec section 5): a stated length, or auto, checked against the
+// contracts through reader at real heads of backend. While auto learns, it
+// reads a real head at least every 10 blocks, more often with a smaller
+// block-sync-interval. A learned length goes to the revealer's commits,
+// and each confirming check's block to the persisted chain state.
+func newRoundTracker(logger log.Logger, si chainprofile.StorageIncentives, stated uint64, backend transaction.Backend, blockTime func() time.Duration, blockSyncInterval uint64, revealer *storageincentives.Revealer, reader redistribution.RoundReader) *storageincentives.RoundTracker {
+	return storageincentives.NewRoundTracker(storageincentives.RoundTrackerOptions{
+		Length: stated,
+		Auto:   si.Auto,
+		Reader: reader,
+		Head: func(ctx context.Context) (uint64, error) {
+			h, err := backend.HeaderByNumber(ctx, nil)
+			if err != nil {
+				return 0, err
+			}
+			if h == nil || h.Number == nil {
+				return 0, errors.New("latest block header unavailable")
+			}
+			return h.Number.Uint64(), nil
+		},
+		BlockTime:        blockTime,
+		PhaseCheckBlocks: si.PhaseCheckBlocks,
+		LearnEveryBlocks: min(blockSyncInterval, 10),
+		Validate: func(l uint64) error {
+			return storageincentives.ValidateRoundCounts(l, si.PhaseCheckBlocks, si.CancelAtRemainingBlocks)
+		},
+		OnLearned:   revealer.SetChainRoundLength,
+		OnConfirmed: revealer.ConfirmChain,
+		OwedAtStart: revealer.OwedAtStart,
+		Logger:      logger,
+	})
 }

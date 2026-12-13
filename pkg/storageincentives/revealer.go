@@ -295,6 +295,14 @@ func (r *Revealer) ConfirmChain(block uint64) {
 	r.chainStored = &cs
 }
 
+// CommittingWith returns the round length, chain and contract the node
+// commits with, and the block that last confirmed the length.
+func (r *Revealer) CommittingWith() ChainState {
+	r.commitGate.Lock()
+	defer r.commitGate.Unlock()
+	return r.chain
+}
+
 // UseRoundTracker makes the revealer take the round length from the
 // tracker, the one the agent plays with.
 func (r *Revealer) UseRoundTracker(t *RoundTracker) {

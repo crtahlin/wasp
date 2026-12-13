@@ -44,6 +44,11 @@ func chainProfileFlags(config *viper.Viper) chainprofile.Flags {
 		v := config.GetString(optionNameBlockTime)
 		f.BlockTime = &v
 	}
+	if config.IsSet(optionNameBlocksPerRound) && config.GetString(optionNameBlocksPerRound) != "" {
+		v := config.GetString(optionNameBlocksPerRound)
+		f.BlocksPerRound = &v
+	}
+	f.PhaseCheckBlocks = setU64(optionNamePhaseCheckBlocks)
 	if config.IsSet(optionSkipPostageSnapshot) {
 		v := config.GetBool(optionSkipPostageSnapshot)
 		f.SkipPostageSnapshot = &v

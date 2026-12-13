@@ -166,3 +166,19 @@ func TestValidateRoundCounts(t *testing.T) {
 		}
 	}
 }
+
+// TestLastRevealBlock: the last block a reveal can be mined in is the one
+// before the claim phase, L/2 into the round.
+func TestLastRevealBlock(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct{ round, l, want uint64 }{
+		{9, 152, 9*152 + 75},
+		{9, 76, 9*76 + 37},
+		{3, 150, 3*150 + 74},
+	} {
+		if got := LastRevealBlock(tc.round, tc.l); got != tc.want {
+			t.Errorf("round %d of %d blocks: %d, want %d", tc.round, tc.l, got, tc.want)
+		}
+	}
+}
