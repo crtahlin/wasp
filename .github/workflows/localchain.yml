@@ -1,0 +1,41 @@
+name: Local test chain
+
+# The harness in scripts/localchain/ is how chain-timing changes are measured
+# (docs/agent-playbooks/local-test-chain.md). Its offline tests and the shell
+# lint need no Docker, anvil or wasp binary, so they run here on every change
+# to the harness. The live selftest and the node runs stay manual.
+
+on:
+  pull_request:
+    branches:
+      - '**'
+    paths:
+      - 'scripts/localchain/**'
+      - '.github/workflows/localchain.yml'
+  push:
+    branches:
+      - 'main'
+    paths:
+      - 'scripts/localchain/**'
+      - '.github/workflows/localchain.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Local test chain
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Offline tests
+        run: python3 -m unittest scripts/localchain/test_localchain.py
+
+      - name: Shell lint
+        # shellcheck is preinstalled on the ubuntu-latest image.
+        run: shellcheck scripts/localchain/*.sh
+
+      - name: Bash syntax
+        run: for f in scripts/localchain/*.sh; do bash -n "$f"; done

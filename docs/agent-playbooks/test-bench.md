@@ -253,6 +253,12 @@ Every table in a result document gets a caption naming the build, the machine
 role, the network, and the conditions, results get read on their own, out of
 context.
 
+A change to round or phase timing, block time handling or the round checks
+cannot wait for a real chain to change. Measure it on the local test chain
+first: anvil at a chosen block time, with the storage-incentive contracts built
+for a chosen round length. See `local-test-chain.md`. A bench run on a real
+chain follows where the spec asks for one.
+
 ## Self-hosted CI runner
 
 Only after the roles above are stable, and with one hard constraint: **this is a

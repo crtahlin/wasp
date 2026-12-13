@@ -1,0 +1,63 @@
+#!/bin/sh
+# Runs inside the ethersphere/bee-localchain image (busybox sh), started by
+# deploy.sh. Usage: deploy-inner.sh ROUND_LENGTH RPC_URL NETWORK_ID
+set -eu
+L=$1
+URL=$2
+NETWORK_ID=$3
+H=/lc/deploy-helpers.js
+cd /app
+
+echo "source_commit $(cat .git/HEAD)" >/out/build.txt
+mkdir -p /tmp/orig
+cp src/Redistribution.sol src/PriceOracle.sol hardhat.config.ts helper-hardhat-config.ts /tmp/orig/
+cp -R artifacts /tmp/orig-artifacts
+
+# edit FILE OLD NEW: replace a text that must occur exactly once.
+edit() {
+	n=$(grep -cF "$2" "$1" || true)
+	if [ "$n" != 1 ]; then
+		echo "expected one '$2' in $1, found $n" >&2
+		exit 3
+	fi
+	sed -i "s|$2|$3|" "$1"
+	if ! grep -qF "$3" "$1"; then
+		echo "edit of $1 not applied" >&2
+		exit 3
+	fi
+}
+
+edit src/Redistribution.sol "uint256 private constant ROUND_LENGTH = 152;" "uint256 private constant ROUND_LENGTH = $L;"
+if [ "$L" -gt 255 ]; then
+	edit src/PriceOracle.sol "uint8 private constant ROUND_LENGTH = 152;" "uint16 private constant ROUND_LENGTH = $L;"
+else
+	edit src/PriceOracle.sol "uint8 private constant ROUND_LENGTH = 152;" "uint8 private constant ROUND_LENGTH = $L;"
+fi
+edit helper-hardhat-config.ts "localhost: { swarmNetworkId: 0," "localhost: { swarmNetworkId: $NETWORK_ID,"
+node "$H" patch-config "$URL"
+
+for f in Redistribution.sol PriceOracle.sol; do
+	diff -u "/tmp/orig/$f" "src/$f" || true
+done >/out/diff.patch
+for f in hardhat.config.ts helper-hardhat-config.ts; do
+	diff -u "/tmp/orig/$f" "$f" || true
+done | sed -E 's/0x[0-9a-fA-F]{64}/<test key from the image>/g' >>/out/diff.patch
+
+if ! npx hardhat compile --force >/out/compile.log 2>&1; then
+	tail -20 /out/compile.log >&2
+	exit 4
+fi
+node "$H" compare-bytecode /app/artifacts /tmp/orig-artifacts >>/out/build.txt
+if [ "$L" = 152 ] && grep -q ' false$' /out/build.txt; then
+	echo "unchanged sources did not reproduce the image bytecode" >&2
+	exit 5
+fi
+
+node "$H" fund "$URL" >/out/deployer.txt
+rm -f /tmp/keys.json
+rm -rf deployments/localhost
+if ! npx hardhat deploy --network localhost >/out/deploy.log 2>&1; then
+	tail -20 /out/deploy.log >&2
+	exit 6
+fi
+node "$H" summarise localhost_deployed.json >/out/deployed.json
