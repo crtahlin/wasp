@@ -33,8 +33,7 @@ func TestAgentMarksTheLotterySample(t *testing.T) {
 
 	synctest.Test(t, func(t *testing.T) {
 		const (
-			blocksPerRound = 9
-			blocksPerPhase = 3
+			blocksPerRound = 12
 		)
 		var radius uint8 = 8
 		wait := make(chan struct{}, 1)
@@ -61,7 +60,7 @@ func TestAgentMarksTheLotterySample(t *testing.T) {
 			}),
 		)
 
-		revealer, err := newRevealer(statestore.NewStateStore(), mc, transactionmock.New(), backend, func() time.Duration { return 100 * time.Millisecond }, blocksPerRound, blocksPerPhase)
+		revealer, err := newRevealer(statestore.NewStateStore(), mc, transactionmock.New(), backend, func() time.Duration { return 100 * time.Millisecond }, blocksPerRound)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -72,7 +71,7 @@ func TestAgentMarksTheLotterySample(t *testing.T) {
 			reserve,
 			func() bool { return true },
 			func() time.Duration { return 100 * time.Millisecond },
-			blocksPerRound, blocksPerPhase,
+			blocksPerRound,
 			revealer, &postage.NoOpBatchStore{},
 			&mockHealth{}, log.Noop, storer.ReserveProofModeClassic,
 		)

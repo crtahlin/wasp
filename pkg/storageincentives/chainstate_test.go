@@ -69,7 +69,7 @@ func TestCommitPersistsChainStateFirst(t *testing.T) {
 	t.Parallel()
 
 	store := &recordingStore{StateStorer: mock.NewStateStore()}
-	f := newRevealFixture(t, store, newFakeChain(13), newFakeTxs())
+	f := newRevealFixture(t, store, newFakeChain(17), newFakeTxs())
 	f.revealer.SetChain(testChain)
 
 	if err := f.revealer.beginCommit(1, []byte("key")); err != nil {
@@ -114,7 +114,7 @@ func TestNoCommitWithoutChainState(t *testing.T) {
 	t.Parallel()
 
 	store := &recordingStore{StateStorer: mock.NewStateStore(), failChain: true}
-	f := newRevealFixture(t, store, newFakeChain(13), newFakeTxs())
+	f := newRevealFixture(t, store, newFakeChain(17), newFakeTxs())
 	f.revealer.SetChain(testChain)
 	f.setSample(1)
 
@@ -146,7 +146,7 @@ func TestStartupRoundLength(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.state().SetCurrentBlock(785)
-	f.blocksPerRound, f.blocksPerPhase = 152, 38
+	f.blocksPerRound = 152
 	f.restart(t)
 	f.revealer.SetStartupRoundLength(76)
 
@@ -208,8 +208,8 @@ func TestEarlyRevealChecksRealHead(t *testing.T) {
 	t.Parallel()
 
 	synctest.Test(t, func(t *testing.T) {
-		// the claim phase of round 1 starts at block 20; the chain is at
-		// 16, the estimate says 22
+		// the claim phase of round 1 starts at block 24; the chain is at
+		// 20, the estimate says 26
 		chain := newFakeChain(testBlocksPerRound + 4)
 		est := &aheadChain{fakeChain: chain, ahead: 6}
 		f := newRevealFixture(t, mock.NewStateStore(), chain, newFakeTxs())
@@ -272,7 +272,7 @@ func TestStopWaitChecksRealHead(t *testing.T) {
 	t.Parallel()
 
 	synctest.Test(t, func(t *testing.T) {
-		f := revealFixtureInRevealPhase(t) // block 17, claim phase from 20
+		f := revealFixtureInRevealPhase(t) // block 21, claim phase from 24
 		f.state().SetCurrentBlock(f.chain.block())
 		f.revealer.backend = &aheadChain{fakeChain: f.chain, ahead: 6}
 		if err := f.revealer.Wait(context.Background()); err != nil {
@@ -292,7 +292,7 @@ func TestStopWaitChecksRealHead(t *testing.T) {
 func TestOwedRound(t *testing.T) {
 	t.Parallel()
 
-	f := newRevealFixture(t, mock.NewStateStore(), newFakeChain(13), newFakeTxs())
+	f := newRevealFixture(t, mock.NewStateStore(), newFakeChain(17), newFakeTxs())
 	if _, ok := f.state().OwedRound(); ok {
 		t.Fatal("owed with no commit key")
 	}
@@ -332,7 +332,7 @@ func TestCommitOverwritesUnreadableChainState(t *testing.T) {
 		if err := store.Put(chainStateKey, rawEntry(body)); err != nil {
 			t.Fatal(err)
 		}
-		f := newRevealFixture(t, store, newFakeChain(13), newFakeTxs())
+		f := newRevealFixture(t, store, newFakeChain(17), newFakeTxs())
 		f.revealer.SetChain(testChain)
 		if err := f.revealer.beginCommit(1, []byte("key")); err != nil {
 			t.Fatalf("%s: commit refused: %v", body, err)

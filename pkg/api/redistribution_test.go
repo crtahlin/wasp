@@ -31,7 +31,7 @@ func TestRedistributionStatus(t *testing.T) {
 		err := store.Put("redistribution_state", storageincentives.Status{
 			Phase: storageincentives.PhaseType(1),
 			Round: 1,
-			Block: 12,
+			Block: 16, // round 1 of 16-block rounds
 		})
 		if err != nil {
 			t.Errorf("redistribution put state: %v", err)
@@ -75,7 +75,7 @@ func TestRedistributionStatus(t *testing.T) {
 		err := store.Put("redistribution_state", storageincentives.Status{
 			Phase: storageincentives.PhaseType(1),
 			Round: 1,
-			Block: 12,
+			Block: 16, // round 1 of 16-block rounds
 			RoundData: map[uint64]storageincentives.RoundData{
 				1: {
 					CommitKey:   []byte{1, 2, 3},
@@ -121,7 +121,7 @@ func TestRedistributionStatus(t *testing.T) {
 		err := store.Put("redistribution_state", storageincentives.Status{
 			Phase: storageincentives.PhaseType(1),
 			Round: 1,
-			Block: 12,
+			Block: 16, // round 1 of 16-block rounds
 			RoundData: map[uint64]storageincentives.RoundData{
 				1: {CommitKey: []byte{1, 2, 3}},
 			},
@@ -246,7 +246,7 @@ func redistributionTestOpts(t *testing.T) testServerOptions {
 	if err := store.Put("redistribution_state", storageincentives.Status{
 		Phase: storageincentives.PhaseType(1),
 		Round: 1,
-		Block: 12,
+		Block: 16, // round 1 of 16-block rounds
 	}); err != nil {
 		t.Fatal(err)
 	}

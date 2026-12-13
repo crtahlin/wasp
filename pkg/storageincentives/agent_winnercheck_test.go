@@ -114,7 +114,7 @@ func warningLines(logs, msg string) int {
 func runWinnerCheck(t *testing.T, ctx context.Context, answer func(call int) (bool, error)) winnerCheckRun {
 	t.Helper()
 	const round = 1
-	f := newRevealFixture(t, mock.NewStateStore(), newFakeChain(13), newFakeTxs())
+	f := newRevealFixture(t, mock.NewStateStore(), newFakeChain(17), newFakeTxs())
 	logs := &lockedBuffer{}
 	f.agent.logger = log.NewLogger(t.Name(), log.WithSink(logs), log.WithVerbosity(log.VerbosityAll)).Build()
 	f.agent.blockTime = func() time.Duration { return testBlockTime }

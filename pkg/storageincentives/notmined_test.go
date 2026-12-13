@@ -186,7 +186,7 @@ func TestCommitNotMinedCancelled(t *testing.T) {
 			baseFeeIsBlock(h)
 			ctx, cancel := context.WithCancel(roundCtx(t))
 			defer cancel()
-			cancelAt(cancel, 2.2) // head at 48, the step's bound at 48.5
+			cancelAt(cancel, 2.2) // head at 60, the step's bound at 60.5
 			time.Sleep(testBlockTime / 2)
 
 			if err := h.agent.commit(ctx, h.sample(t), 1); !errors.Is(err, errSkipCommit) {
@@ -300,7 +300,7 @@ func TestCommitPhaseEndedCancelFirst(t *testing.T) {
 		h, logs := notMinedHarness(t, ptCommitStart)
 		ctx, cancel := context.WithCancel(roundCtx(t))
 		defer cancel()
-		// the loop reads at x.5; the cancel comes at 48.2
+		// the loop reads at x.5; the cancel comes at 60.2
 		cancelAt(cancel, ptBlocksPerPhase+0.2)
 		time.Sleep(testBlockTime / 2)
 
@@ -346,7 +346,7 @@ func TestCommitMinedLastBlockCancelFirst(t *testing.T) {
 		ctx, cancel := context.WithCancel(roundCtx(t))
 		defer cancel()
 		go func() {
-			// after the last step at 47.5
+			// after the last step at 59.5
 			time.Sleep(time.Duration((ptBlocksPerPhase - 0.4) * float64(testBlockTime)))
 			h.chain.mine(h.chain.signedTxs()[0].tx.Hash())
 		}()
@@ -745,7 +745,7 @@ func TestCommitRevertedAfterLastStep(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h, logs := notMinedHarness(t, ptCommitStart)
 		go func() {
-			// after the last step at 47.5
+			// after the last step at 59.5
 			time.Sleep(time.Duration((ptBlocksPerPhase - 0.4) * float64(testBlockTime)))
 			signed := h.chain.signedTxs()
 			h.chain.revert(signed[len(signed)-1].tx.Hash())
@@ -778,8 +778,8 @@ func TestClaimMinedLastBlockPersistentScan(t *testing.T) {
 		h.chain.persistentOnly = func() bool { return h.chain.chain.block() >= ptRoundEnd }
 		h.chain.mu.Unlock()
 		go func() {
-			// after the last step at 71.5
-			time.Sleep(time.Duration((ptBlocksPerPhase - 0.4) * float64(testBlockTime)))
+			// after the last step at 95.5
+			time.Sleep(time.Duration((ptClaimBlocks - 0.4) * float64(testBlockTime)))
 			h.chain.mine(h.chain.signedTxs()[0].tx.Hash())
 		}()
 		time.Sleep(testBlockTime / 2)
@@ -838,7 +838,7 @@ func TestCommitCancelledAfterLastStep(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h, logs := notMinedHarness(t, ptCommitStart)
 		go func() {
-			// after the last step at 47.5: another transaction uses the
+			// after the last step at 59.5: another transaction uses the
 			// nonce, and the endpoint no longer knows the commits
 			time.Sleep(time.Duration((ptBlocksPerPhase - 0.4) * float64(testBlockTime)))
 			h.chain.mine(common.Hash{0x01})

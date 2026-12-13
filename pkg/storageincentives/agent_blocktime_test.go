@@ -56,7 +56,7 @@ func TestAgentPhaseCheckFollowsBlockTime(t *testing.T) {
 		contract := &mockContract{t: t}
 		service, _ := createServiceWithBlockTime(t, swarm.RandAddress(t), backend, contract,
 			func() time.Duration { return time.Duration(blockTime.Load()) },
-			152, 38, 8, 0, storer.ReserveProofModeClassic)
+			152, 8, 0, storer.ReserveProofModeClassic)
 		testutil.CleanupCloser(t, service)
 
 		// 5 s blocks: one initial check, then one every 25 s.
@@ -84,7 +84,7 @@ func TestAgentPhaseCheckFollowsBlockTime(t *testing.T) {
 func TestAgentRoundCheck(t *testing.T) {
 	t.Parallel()
 
-	const blocksPerRound, blocksPerPhase = 9, 3
+	const blocksPerRound = 12
 
 	for _, tc := range []struct {
 		name       string
@@ -158,7 +158,7 @@ func TestAgentRoundCheck(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				wait := make(chan struct{}, 1)
 				backend := &mockchainBackend{
-					limit:         108,
+					limit:         12 * blocksPerRound,
 					limitCallback: func() { wait <- struct{}{} },
 					incrementBy:   1,
 					block:         blocksPerRound,
@@ -167,7 +167,7 @@ func TestAgentRoundCheck(t *testing.T) {
 				var radius uint8 = 8
 				contract := &mockContract{t: t, expectedRadius: radius, currentRound: tc.round(backend)}
 
-				service, _ := createService(t, swarm.RandAddress(t), backend, contract, blocksPerRound, blocksPerPhase, radius, 0, storer.ReserveProofModeClassic)
+				service, _ := createService(t, swarm.RandAddress(t), backend, contract, blocksPerRound, radius, 0, storer.ReserveProofModeClassic)
 				testutil.CleanupCloser(t, service)
 
 				<-wait

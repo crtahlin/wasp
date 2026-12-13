@@ -78,10 +78,10 @@ func TestAgentMarksLotteryCallsPersistent(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		wait := make(chan struct{}, 1)
 		backend := &mockchainBackend{
-			limit:         108,
+			limit:         144,
 			limitCallback: func() { wait <- struct{}{} },
 			incrementBy:   1,
-			block:         9,
+			block:         12,
 			balance:       big.NewInt(4_000_000_000),
 		}
 		var radius uint8 = 8
@@ -91,7 +91,7 @@ func TestAgentMarksLotteryCallsPersistent(t *testing.T) {
 			marked:       map[string]bool{},
 		}
 
-		service, _ := createService(t, swarm.RandAddress(t), backend, contract, 9, 3, radius, 0, storer.ReserveProofModeClassic)
+		service, _ := createService(t, swarm.RandAddress(t), backend, contract, 12, radius, 0, storer.ReserveProofModeClassic)
 		testutil.CleanupCloser(t, service)
 
 		<-wait

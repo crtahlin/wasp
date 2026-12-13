@@ -39,7 +39,6 @@ func TestAgent(t *testing.T) {
 	tests := []struct {
 		name           string
 		blocksPerRound uint64
-		blocksPerPhase uint64
 		incrementBy    uint64
 		limit          uint64
 		expectedCalls  bool
@@ -48,49 +47,49 @@ func TestAgent(t *testing.T) {
 	}{
 		{
 			name:           "3 blocks per phase, same block number returns twice",
-			blocksPerRound: 9,
-			blocksPerPhase: 3,
+			blocksPerRound: 12,
 			incrementBy:    1,
 			expectedCalls:  true,
-			limit:          108, // computed with blocksPerRound * (exptectedCalls + 2)
+			limit:          144, // computed with blocksPerRound * (exptectedCalls + 2)
 			balance:        bigBalance,
 			doubling:       1,
 		}, {
 			name:           "3 blocks per phase, block number returns every block",
-			blocksPerRound: 9,
-			blocksPerPhase: 3,
+			blocksPerRound: 12,
 			incrementBy:    1,
 			expectedCalls:  true,
-			limit:          108,
+			limit:          144,
 			balance:        bigBalance,
 			doubling:       0,
 		}, {
+			// Each read moves 8 blocks in 12-block rounds (phases of 3, 3
+			// and 6 blocks), so the node sees commit of round r, claim of
+			// r, reveal of r+1, commit of r+2, and so on: the same order
+			// as 9-block rounds read every 6 blocks before the phases
+			// followed the contract.
 			name:           "no expected calls - block number returns late after each phase",
-			blocksPerRound: 9,
-			blocksPerPhase: 3,
-			incrementBy:    6,
+			blocksPerRound: 12,
+			incrementBy:    8,
 			expectedCalls:  false,
-			limit:          108,
+			limit:          144,
 			balance:        bigBalance,
 			doubling:       0,
 		}, {
 			name:           "4 blocks per phase, block number returns every other block",
-			blocksPerRound: 12,
-			blocksPerPhase: 4,
+			blocksPerRound: 16,
 			incrementBy:    2,
 			expectedCalls:  true,
-			limit:          144,
+			limit:          192,
 			balance:        bigBalance,
 			doubling:       1,
 		}, {
 			// This test case is based on previous, but this time agent will not have enough
 			// balance to participate in the game so no calls are going to be made.
 			name:           "no expected calls - insufficient balance",
-			blocksPerRound: 12,
-			blocksPerPhase: 4,
+			blocksPerRound: 16,
 			incrementBy:    2,
 			expectedCalls:  false,
-			limit:          144,
+			limit:          192,
 			balance:        big.NewInt(0),
 			doubling:       1,
 		},
@@ -116,7 +115,7 @@ func TestAgent(t *testing.T) {
 
 				contract := &mockContract{t: t, expectedRadius: radius + tc.doubling}
 
-				service, _ := createService(t, addr, backend, contract, tc.blocksPerRound, tc.blocksPerPhase, radius, tc.doubling, storer.ReserveProofModeClassic)
+				service, _ := createService(t, addr, backend, contract, tc.blocksPerRound, radius, tc.doubling, storer.ReserveProofModeClassic)
 				testutil.CleanupCloser(t, service)
 
 				<-wait
@@ -168,12 +167,12 @@ func TestAgentEnabledDefault(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		backend := &mockchainBackend{
 			incrementBy: 1,
-			block:       9,
-			limit:       18,
+			block:       12,
+			limit:       24,
 			balance:     big.NewInt(4_000_000_000),
 		}
 		contract := &mockContract{t: t, expectedRadius: 8}
-		service, err := createService(t, swarm.RandAddress(t), backend, contract, 9, 3, 8, 0, storer.ReserveProofModeClassic)
+		service, err := createService(t, swarm.RandAddress(t), backend, contract, 12, 8, 0, storer.ReserveProofModeClassic)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -199,9 +198,8 @@ func TestAgentParticipationToggle(t *testing.T) {
 	t.Parallel()
 
 	const (
-		blocksPerRound = uint64(9)
-		blocksPerPhase = uint64(3)
-		limit          = uint64(108)
+		blocksPerRound = uint64(12)
+		limit          = 12 * blocksPerRound
 	)
 	bigBalance := big.NewInt(4_000_000_000)
 
@@ -220,7 +218,7 @@ func TestAgentParticipationToggle(t *testing.T) {
 				balance:     bigBalance,
 			}
 			contract := &mockContract{t: t, expectedRadius: 8}
-			service, err := createService(t, swarm.RandAddress(t), backend, contract, blocksPerRound, blocksPerPhase, 8, 0, storer.ReserveProofModeClassic)
+			service, err := createService(t, swarm.RandAddress(t), backend, contract, blocksPerRound, 8, 0, storer.ReserveProofModeClassic)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -266,7 +264,7 @@ func TestAgentParticipationToggle(t *testing.T) {
 					<-unblock
 				},
 			}
-			service, err := createService(t, swarm.RandAddress(t), backend, contract, blocksPerRound, blocksPerPhase, 8, 0, storer.ReserveProofModeClassic)
+			service, err := createService(t, swarm.RandAddress(t), backend, contract, blocksPerRound, 8, 0, storer.ReserveProofModeClassic)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -313,7 +311,7 @@ func TestAgentParticipationToggle(t *testing.T) {
 					once.Do(func() { close(committed) })
 				},
 			}
-			service, err := createService(t, swarm.RandAddress(t), backend, contract, blocksPerRound, blocksPerPhase, 8, 0, storer.ReserveProofModeClassic)
+			service, err := createService(t, swarm.RandAddress(t), backend, contract, blocksPerRound, 8, 0, storer.ReserveProofModeClassic)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -363,7 +361,7 @@ func TestAgentParticipationToggle(t *testing.T) {
 					<-unblock
 				},
 			}
-			service, err := createService(t, swarm.RandAddress(t), backend, contract, blocksPerRound, blocksPerPhase, 8, 0, storer.ReserveProofModeClassic)
+			service, err := createService(t, swarm.RandAddress(t), backend, contract, blocksPerRound, 8, 0, storer.ReserveProofModeClassic)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -408,7 +406,7 @@ func TestAgentParticipationToggle(t *testing.T) {
 					<-unblock
 				},
 			}
-			service, err := createService(t, swarm.RandAddress(t), backend, contract, blocksPerRound, blocksPerPhase, 8, 0, storer.ReserveProofModeClassic)
+			service, err := createService(t, swarm.RandAddress(t), backend, contract, blocksPerRound, 8, 0, storer.ReserveProofModeClassic)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -467,7 +465,6 @@ func createService(
 	backend storageincentives.ChainBackend,
 	contract redistribution.Contract,
 	blocksPerRound uint64,
-	blocksPerPhase uint64,
 	radius uint8,
 	doubling uint8,
 	reserveProofMode string,
@@ -475,7 +472,7 @@ func createService(
 ) (*storageincentives.Agent, error) {
 	t.Helper()
 	return createServiceWithBlockTime(t, addr, backend, contract, func() time.Duration { return time.Millisecond * 100 },
-		blocksPerRound, blocksPerPhase, radius, doubling, reserveProofMode, reserveOpts...)
+		blocksPerRound, radius, doubling, reserveProofMode, reserveOpts...)
 }
 
 func createServiceWithBlockTime(
@@ -485,7 +482,6 @@ func createServiceWithBlockTime(
 	contract redistribution.Contract,
 	blockTime func() time.Duration,
 	blocksPerRound uint64,
-	blocksPerPhase uint64,
 	radius uint8,
 	doubling uint8,
 	reserveProofMode string,
@@ -508,7 +504,7 @@ func createServiceWithBlockTime(
 	}, reserveOpts...)
 	reserve := resMock.NewReserve(reserveOpts...)
 
-	revealer, err := newRevealer(statestore.NewStateStore(), contract, transactionmock.New(), revealBackend{backend}, blockTime, blocksPerRound, blocksPerPhase)
+	revealer, err := newRevealer(statestore.NewStateStore(), contract, transactionmock.New(), revealBackend{backend}, blockTime, blocksPerRound)
 	if err != nil {
 		return nil, err
 	}
@@ -523,7 +519,6 @@ func createServiceWithBlockTime(
 		func() bool { return true },
 		blockTime,
 		blocksPerRound,
-		blocksPerPhase,
 		revealer,
 		&postage.NoOpBatchStore{},
 		&mockHealth{},
@@ -533,12 +528,12 @@ func createServiceWithBlockTime(
 }
 
 // newRevealer builds the shared state and Revealer an agent runs on.
-func newRevealer(store storage.StateStorer, contract redistribution.Contract, txService transaction.Service, backend storageincentives.RevealBackend, blockTime func() time.Duration, blocksPerRound, blocksPerPhase uint64) (*storageincentives.Revealer, error) {
+func newRevealer(store storage.StateStorer, contract redistribution.Contract, txService transaction.Service, backend storageincentives.RevealBackend, blockTime func() time.Duration, blocksPerRound uint64) (*storageincentives.Revealer, error) {
 	state, err := storageincentives.NewRedistributionState(log.Noop, common.Address{}, store, erc20mock.New(), txService)
 	if err != nil {
 		return nil, err
 	}
-	return storageincentives.NewRevealer(state, contract, txService, backend, blockTime, blocksPerRound, blocksPerPhase, log.Noop), nil
+	return storageincentives.NewRevealer(state, contract, txService, backend, blockTime, blocksPerRound, log.Noop), nil
 }
 
 // revealBackend gives an agent test's chain backend the nonce read the
@@ -753,7 +748,7 @@ func TestAgentReserveProofModeRouting(t *testing.T) {
 				incrementBy: 1,
 			}
 			contract := &mockContract{t: t, expectedRadius: radius}
-			svc, err := createService(t, addr, backend, contract, 12, 4, radius, 0, mode,
+			svc, err := createService(t, addr, backend, contract, 16, radius, 0, mode,
 				resMock.WithSample(classicSample), resMock.WithWindowedSample(windowedSample))
 			if err != nil {
 				t.Fatal(err)

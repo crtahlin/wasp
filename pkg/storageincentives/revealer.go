@@ -117,7 +117,6 @@ type Revealer struct {
 	backend        RevealBackend
 	blockTime      func() time.Duration
 	blocksPerRound uint64
-	blocksPerPhase uint64
 	logger         log.Logger
 
 	flight singleflight.Group[uint64, bool]
@@ -188,7 +187,7 @@ func NewRevealer(
 	txService transaction.Service,
 	backend RevealBackend,
 	blockTime func() time.Duration,
-	blocksPerRound, blocksPerPhase uint64,
+	blocksPerRound uint64,
 	logger log.Logger,
 ) *Revealer {
 	r := &Revealer{
@@ -198,7 +197,6 @@ func NewRevealer(
 		backend:          backend,
 		blockTime:        blockTime,
 		blocksPerRound:   blocksPerRound,
-		blocksPerPhase:   blocksPerPhase,
 		logger:           logger.WithName(loggerName).Register(),
 		inProgress:       make(map[uint64]struct{}),
 		startupRounds:    make(map[uint64]struct{}),
@@ -269,16 +267,15 @@ func (r *Revealer) OwedAtStart() (round, lastBlock uint64, ok bool) {
 	return round, r.claimStart(round) - 1, true
 }
 
-// lengths returns the round and phase length of a round: the startup
-// length for a round committed before this start, the configured one
-// otherwise.
-func (r *Revealer) lengths(round uint64) (perRound, perPhase uint64) {
+// length returns the round length of a round: the startup length for a
+// round committed before this start, the configured one otherwise.
+func (r *Revealer) length(round uint64) uint64 {
 	if r.startupLength != 0 && r.startupLength != r.blocksPerRound {
 		if _, ok := r.startupRounds[round]; ok {
-			return r.startupLength, r.startupLength / 4
+			return r.startupLength
 		}
 	}
-	return r.blocksPerRound, r.blocksPerPhase
+	return r.blocksPerRound
 }
 
 // roundAt returns the round a block is in: a startup round under its own
@@ -294,14 +291,23 @@ func (r *Revealer) roundAt(block uint64) uint64 {
 	return block / r.blocksPerRound
 }
 
+// revealStart is the first block of a round's reveal phase.
 func (r *Revealer) revealStart(round uint64) uint64 {
-	perRound, perPhase := r.lengths(round)
-	return round*perRound + perPhase
+	l := r.length(round)
+	offset, _ := phaseOffsets(l)
+	return round*l + offset
 }
 
+// claimStart is the first block of a round's claim phase.
 func (r *Revealer) claimStart(round uint64) uint64 {
-	perRound, perPhase := r.lengths(round)
-	return round*perRound + 2*perPhase
+	l := r.length(round)
+	_, offset := phaseOffsets(l)
+	return round*l + offset
+}
+
+// claimEnd is the first block after a round's claim phase.
+func (r *Revealer) claimEnd(round uint64) uint64 {
+	return (round + 1) * r.length(round)
 }
 
 // recordChain persists the chain state before a commit when it differs

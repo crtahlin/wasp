@@ -20,7 +20,7 @@ func listReveals(t *testing.T, f *revealFixture, states ...transaction.TxState) 
 	for _, st := range states {
 		h := f.txs.newHash()
 		f.txs.set(h, st)
-		if err := f.state().AddRevealTx(1, h, 17); err != nil {
+		if err := f.state().AddRevealTx(1, h, 21); err != nil {
 			t.Fatal(err)
 		}
 		hashes = append(hashes, h)

@@ -73,7 +73,7 @@ func TestBuildErrorClosesEarlyReveal(t *testing.T) {
 		state.SetCurrentBlock(uint64(commitPhase + 2))
 
 		chain := &unsyncedChain{start: time.Now(), base: uint64(commitPhase + 2)}
-		revealer := storageincentives.NewRevealer(state, nil, transactionmock.New(), chain, func() time.Duration { return testBuildBlockTime }, storageincentives.DefaultBlocksPerRound, storageincentives.DefaultBlocksPerPhase, log.Noop)
+		revealer := storageincentives.NewRevealer(state, nil, transactionmock.New(), chain, func() time.Duration { return testBuildBlockTime }, storageincentives.DefaultBlocksPerRound, log.Noop)
 
 		b := &Bee{logger: log.Noop, ctxCancel: func() {}}
 		// no stop wait, so the shutdown reaches the Revealer's close

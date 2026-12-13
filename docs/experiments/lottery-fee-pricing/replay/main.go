@@ -622,7 +622,7 @@ func replayInBubble(t *testing.T, d *feeData, j job) outcome {
 	if err != nil {
 		t.Fatal(err)
 	}
-	revealer := storageincentives.NewRevealer(state, contract, txs, be, func() time.Duration { return blockTime }, blocksPerRound, blocksPerPhase, log.Noop)
+	revealer := storageincentives.NewRevealer(state, contract, txs, be, func() time.Duration { return blockTime }, blocksPerRound, log.Noop)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

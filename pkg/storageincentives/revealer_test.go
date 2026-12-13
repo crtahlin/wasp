@@ -28,8 +28,8 @@ import (
 )
 
 const (
-	testBlocksPerRound = 12
-	testBlocksPerPhase = 4 // commit 0-3, reveal 4-7, claim 8-11
+	testBlocksPerRound = 16
+	testBlocksPerPhase = testBlocksPerRound / 4 // commit 0-3, reveal 4-7, claim 8-15
 	testBlockTime      = time.Second
 )
 
@@ -321,9 +321,9 @@ type revealFixture struct {
 	contract *fakeContract
 	revealer *Revealer
 	agent    *Agent
-	// blocksPerRound and blocksPerPhase, when set before restart,
-	// replace testBlocksPerRound and testBlocksPerPhase
-	blocksPerRound, blocksPerPhase uint64
+	// blocksPerRound, when set before restart, replaces
+	// testBlocksPerRound
+	blocksPerRound uint64
 }
 
 func newRevealFixture(t *testing.T, store storage.StateStorer, chain *fakeChain, txs *fakeTxs) *revealFixture {
@@ -342,11 +342,11 @@ func (f *revealFixture) restart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	perRound, perPhase := uint64(testBlocksPerRound), uint64(testBlocksPerPhase)
+	perRound := uint64(testBlocksPerRound)
 	if f.blocksPerRound != 0 {
-		perRound, perPhase = f.blocksPerRound, f.blocksPerPhase
+		perRound = f.blocksPerRound
 	}
-	f.revealer = NewRevealer(state, f.contract, txService, f.chain, func() time.Duration { return testBlockTime }, perRound, perPhase, log.Noop)
+	f.revealer = NewRevealer(state, f.contract, txService, f.chain, func() time.Duration { return testBlockTime }, perRound, log.Noop)
 	f.agent = &Agent{
 		logger:   log.Noop,
 		metrics:  newMetrics(),
@@ -374,7 +374,7 @@ func TestCommitKeyStoredBeforeSend(t *testing.T) {
 		t.Run(fmt.Sprintf("restart=%v", restart), func(t *testing.T) {
 			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
-				f := newRevealFixture(t, mock.NewStateStore(), newFakeChain(13), newFakeTxs())
+				f := newRevealFixture(t, mock.NewStateStore(), newFakeChain(17), newFakeTxs())
 				const round = 1
 				f.setSample(round)
 				// the commit was mined in time: its nonce is used at the
@@ -421,7 +421,7 @@ func TestCommitKeyStoredBeforeSend(t *testing.T) {
 func TestCommitKeyWriteFails(t *testing.T) {
 	t.Parallel()
 
-	f := newRevealFixture(t, &failingSyncStore{StateStorer: mock.NewStateStore()}, newFakeChain(13), newFakeTxs())
+	f := newRevealFixture(t, &failingSyncStore{StateStorer: mock.NewStateStore()}, newFakeChain(17), newFakeTxs())
 	const round = 1
 	f.setSample(round)
 	sample, _ := f.state().SampleData(round - 1)
@@ -457,10 +457,10 @@ func TestCommitErrorsAndKey(t *testing.T) {
 			// a commit that may be on its way is looked at until the
 			// commit phase ends (#796): the bubble's clock runs that
 			synctest.Test(t, func(t *testing.T) {
-				f := newRevealFixture(t, mock.NewStateStore(), newFakeChain(13), newFakeTxs())
+				f := newRevealFixture(t, mock.NewStateStore(), newFakeChain(17), newFakeTxs())
 				const round = 1
 				f.setSample(round)
-				f.state().SetCurrentBlock(13)
+				f.state().SetCurrentBlock(17)
 				f.contract.commitResult = func(context.Context, common.Hash) error { return tc.err }
 				sample, _ := f.state().SampleData(round - 1)
 
@@ -487,7 +487,7 @@ func TestNoSecondCommit(t *testing.T) {
 	t.Parallel()
 
 	synctest.Test(t, func(t *testing.T) {
-		f := newRevealFixture(t, mock.NewStateStore(), newFakeChain(13), newFakeTxs())
+		f := newRevealFixture(t, mock.NewStateStore(), newFakeChain(17), newFakeTxs())
 		const round = 1
 		f.setSample(round)
 		f.contract.commitResult = func(context.Context, common.Hash) error { return errors.New("connection reset") }
@@ -509,7 +509,7 @@ func TestNoSecondCommit(t *testing.T) {
 // the chain into its reveal phase.
 func revealFixtureInRevealPhase(t *testing.T) *revealFixture {
 	t.Helper()
-	return revealFixtureAt(t, 17)
+	return revealFixtureAt(t, 21)
 }
 
 // revealFixtureAt is revealFixtureInRevealPhase with the chain at block.
@@ -550,7 +550,7 @@ func TestOneReveal(t *testing.T) {
 			t.Fatalf("%d reveals, want 1", reveals)
 		}
 
-		f.agent.state.SetCurrentBlock(18)
+		f.agent.state.SetCurrentBlock(22)
 		f.restart(t)
 		if !f.state().HasRevealed(1) {
 			t.Fatal("HasRevealed lost")
@@ -565,7 +565,7 @@ func TestRevealNotResentWhilePending(t *testing.T) {
 	f := revealFixtureInRevealPhase(t)
 	h := f.txs.newHash()
 	f.txs.set(h, transaction.TxPending)
-	if err := f.state().AddRevealTx(1, h, 17); err != nil {
+	if err := f.state().AddRevealTx(1, h, 21); err != nil {
 		t.Fatal(err)
 	}
 	f.restart(t)
@@ -654,7 +654,7 @@ func TestRevealRebroadcastAndReplace(t *testing.T) {
 		t.Parallel()
 		f := revealFixtureInRevealPhase(t)
 		h := f.txs.newHash() // not known to the chain
-		if err := f.state().AddRevealTx(1, h, 17); err != nil {
+		if err := f.state().AddRevealTx(1, h, 21); err != nil {
 			t.Fatal(err)
 		}
 		if done, err := f.revealer.Reveal(context.Background(), 1); done || err != nil {
@@ -673,7 +673,7 @@ func TestRevealRebroadcastAndReplace(t *testing.T) {
 		f := revealFixtureInRevealPhase(t)
 		f.chain.setLag(time.Hour)
 		h := f.txs.newHash()
-		if err := f.state().AddRevealTx(1, h, 17); err != nil {
+		if err := f.state().AddRevealTx(1, h, 21); err != nil {
 			t.Fatal(err)
 		}
 		_, _ = f.revealer.Reveal(context.Background(), 1)
@@ -688,7 +688,7 @@ func TestRevealRebroadcastAndReplace(t *testing.T) {
 		h := f.txs.newHash()
 		f.txs.feeCaps[h] = big.NewInt(1)
 		f.chain.baseFee = big.NewInt(1000)
-		if err := f.state().AddRevealTx(1, h, 17); err != nil {
+		if err := f.state().AddRevealTx(1, h, 21); err != nil {
 			t.Fatal(err)
 		}
 		listedBeforeSend := false
@@ -715,7 +715,7 @@ func TestRevealRebroadcastAndReplace(t *testing.T) {
 		f := revealFixtureInRevealPhase(t)
 		h := f.txs.newHash()
 		f.txs.set(h, transaction.TxPending)
-		if err := f.state().AddRevealTx(1, h, 17-revealReplaceAfterBlocks); err != nil {
+		if err := f.state().AddRevealTx(1, h, 21-revealReplaceAfterBlocks); err != nil {
 			t.Fatal(err)
 		}
 		_, _ = f.revealer.Reveal(context.Background(), 1)
@@ -732,7 +732,7 @@ func TestRevealCancelledSendsNew(t *testing.T) {
 	f := revealFixtureInRevealPhase(t)
 	h := f.txs.newHash()
 	f.txs.set(h, transaction.TxCancelled)
-	if err := f.state().AddRevealTx(1, h, 17); err != nil {
+	if err := f.state().AddRevealTx(1, h, 21); err != nil {
 		t.Fatal(err)
 	}
 	if done, err := f.revealer.Reveal(context.Background(), 1); !done || err != nil {
@@ -752,10 +752,10 @@ func TestRevealOlderHashMined(t *testing.T) {
 	f := revealFixtureInRevealPhase(t)
 	older, newer := f.txs.newHash(), f.txs.newHash()
 	f.txs.set(older, transaction.TxMined)
-	if err := f.state().AddRevealTx(1, older, 17); err != nil {
+	if err := f.state().AddRevealTx(1, older, 21); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.state().AddRevealTx(1, newer, 17); err != nil {
+	if err := f.state().AddRevealTx(1, newer, 21); err != nil {
 		t.Fatal(err)
 	}
 	if done, err := f.revealer.Reveal(context.Background(), 1); !done || err != nil {
@@ -775,8 +775,8 @@ func TestNoWindowBetweenCommitAndShutdown(t *testing.T) {
 	t.Parallel()
 
 	for range 200 {
-		f := newRevealFixture(t, mock.NewStateStore(), newFakeChain(13), newFakeTxs())
-		f.state().SetCurrentBlock(13)
+		f := newRevealFixture(t, mock.NewStateStore(), newFakeChain(17), newFakeTxs())
+		f.state().SetCurrentBlock(17)
 		const round = 1
 		f.setSample(round)
 		sample, _ := f.state().SampleData(round - 1)
@@ -811,7 +811,7 @@ func TestNoWindowBetweenCommitAndShutdown(t *testing.T) {
 func TestShutdownDuringCommitSend(t *testing.T) {
 	t.Parallel()
 
-	f := newRevealFixture(t, mock.NewStateStore(), newFakeChain(13), newFakeTxs())
+	f := newRevealFixture(t, mock.NewStateStore(), newFakeChain(17), newFakeTxs())
 	const round = 1
 	f.setSample(round)
 	f.setSample(round + 1)
@@ -1087,8 +1087,8 @@ func TestWaitCoversEarlyReveal(t *testing.T) {
 func TestPendingConcurrentWithCommits(t *testing.T) {
 	t.Parallel()
 
-	f := newRevealFixture(t, mock.NewStateStore(), newFakeChain(13), newFakeTxs())
-	f.state().SetCurrentBlock(13)
+	f := newRevealFixture(t, mock.NewStateStore(), newFakeChain(17), newFakeTxs())
+	f.state().SetCurrentBlock(17)
 	f.contract.commitResult = func(context.Context, common.Hash) error {
 		return fmt.Errorf("x: %w", transaction.ErrNotBroadcast) // clears the mark
 	}
@@ -1302,10 +1302,10 @@ func TestRevealRevertedRechecksListed(t *testing.T) {
 	older, newer := f.txs.newHash(), f.txs.newHash()
 	f.txs.set(older, transaction.TxPending)
 	f.txs.set(newer, transaction.TxCancelled)
-	if err := f.state().AddRevealTx(1, older, 17); err != nil {
+	if err := f.state().AddRevealTx(1, older, 21); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.state().AddRevealTx(1, newer, 17); err != nil {
+	if err := f.state().AddRevealTx(1, newer, 21); err != nil {
 		t.Fatal(err)
 	}
 	f.contract.revealResult = func(context.Context, common.Hash) error {
@@ -1409,10 +1409,10 @@ func TestRevealListedRevertedRechecksListed(t *testing.T) {
 	older, newer := f.txs.newHash(), f.txs.newHash()
 	f.txs.set(older, transaction.TxPending)
 	f.txs.set(newer, transaction.TxReverted)
-	if err := f.state().AddRevealTx(1, older, 17); err != nil {
+	if err := f.state().AddRevealTx(1, older, 21); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.state().AddRevealTx(1, newer, 17); err != nil {
+	if err := f.state().AddRevealTx(1, newer, 21); err != nil {
 		t.Fatal(err)
 	}
 	// the older reveal is mined between the step's first check and the
@@ -1459,7 +1459,7 @@ func TestClaimRechecksListedReveals(t *testing.T) {
 	f := revealFixtureInRevealPhase(t)
 	h := f.txs.newHash()
 	f.txs.set(h, transaction.TxMined)
-	if err := f.state().AddRevealTx(1, h, 17); err != nil {
+	if err := f.state().AddRevealTx(1, h, 21); err != nil {
 		t.Fatal(err)
 	}
 	c := &winnerCheckContract{fakeContract: f.contract}

@@ -707,8 +707,7 @@ func createRedistributionAgentService(
 ) (*storageincentives.Agent, error) {
 	t.Helper()
 
-	const blocksPerRound uint64 = 12
-	const blocksPerPhase uint64 = 4
+	const blocksPerRound uint64 = 16 // phases of 4, 4 and 8 blocks
 	postageContract := contractMock.New(contractMock.WithExpiresBatchesFunc(func(context.Context) error {
 		return nil
 	}),
@@ -723,7 +722,7 @@ func createRedistributionAgentService(
 		return nil, err
 	}
 	blockTime := func() time.Duration { return time.Millisecond * 10 }
-	revealer := storageincentives.NewRevealer(state, contract, tranService, revealBackend{backend}, blockTime, blocksPerRound, blocksPerPhase, log.Noop)
+	revealer := storageincentives.NewRevealer(state, contract, tranService, revealBackend{backend}, blockTime, blocksPerRound, log.Noop)
 
 	return storageincentives.New(
 		addr,
@@ -735,7 +734,6 @@ func createRedistributionAgentService(
 		func() bool { return true },
 		blockTime,
 		blocksPerRound,
-		blocksPerPhase,
 		revealer,
 		chainStateGetter,
 		&mockHealth{},

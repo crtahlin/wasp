@@ -110,8 +110,7 @@ func New(overlay swarm.Address,
 	store storer.Reserve,
 	fullSyncedFunc func() bool,
 	blockTime func() time.Duration,
-	blocksPerRound,
-	blocksPerPhase uint64,
+	blocksPerRound uint64,
 	revealer *Revealer,
 	chainStateGetter postage.ChainStateGetter,
 	health Health,
@@ -141,13 +140,14 @@ func New(overlay swarm.Address,
 	a.metrics.Enabled.Set(1)
 
 	a.wg.Add(1)
-	go a.start(blockTime, a.blocksPerRound, blocksPerPhase)
+	go a.start(blockTime, a.blocksPerRound)
 
 	return a, nil
 }
 
 // start polls the current block number, calculates, and publishes only once the current phase.
-// Each round is blocksPerRound long and is divided into three blocksPerPhase long phases: commit, reveal, claim.
+// Each round is blocksPerRound long and is divided into three phases, commit, reveal and claim, where the contract
+// divides it (phaseOf).
 // The sample phase is triggered upon entering the claim phase and may run until the end of the commit phase.
 // If our neighborhood is selected to participate, a sample is created during the sample phase. In the commit phase,
 // the sample is submitted, and in the reveal phase, the obfuscation key from the commit phase is submitted.
@@ -163,7 +163,7 @@ func New(overlay swarm.Address,
 // floor for a shared deadline.
 const lotteryAttemptTimeout = 10 * time.Second
 
-func (a *Agent) start(blockTime func() time.Duration, blocksPerRound, blocksPerPhase uint64) {
+func (a *Agent) start(blockTime func() time.Duration, blocksPerRound uint64) {
 	defer a.wg.Done()
 
 	phaseEvents := newEvents()
@@ -235,18 +235,11 @@ func (a *Agent) start(blockTime func() time.Duration, blocksPerRound, blocksPerP
 
 		a.state.SetCurrentBlock(block)
 
-		round := block / blocksPerRound
+		// for 152-block rounds: commit [0, 37], reveal [38, 75], claim [76, 151]
+		var round uint64
+		round, currentPhase = phaseOf(block, blocksPerRound)
 
 		a.metrics.Round.Set(float64(round))
-
-		p := block % blocksPerRound
-		if p < blocksPerPhase {
-			currentPhase = commit // [0, 37]
-		} else if p >= blocksPerPhase && p < 2*blocksPerPhase { // [38, 75]
-			currentPhase = reveal
-		} else if p >= 2*blocksPerPhase {
-			currentPhase = claim // [76, 151]
-		}
 
 		// write the current phase only once
 		if currentPhase == prevPhase {
@@ -287,16 +280,13 @@ func (a *Agent) start(blockTime func() time.Duration, blocksPerRound, blocksPerP
 	phaseCheck(ctx)
 
 	for {
-		phaseCheckInterval := blockTime()
 		// optimization, we do not need to check the phase change at every new block
-		if blocksPerPhase > 10 {
-			phaseCheckInterval *= 5
-		}
+		interval := phaseCheckInterval(blocksPerRound, DefaultPhaseCheckBlocks, blockTime())
 
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(phaseCheckInterval):
+		case <-time.After(interval):
 			phaseCheck(ctx)
 		}
 	}
@@ -575,7 +565,7 @@ func (a *Agent) handleClaim(ctx context.Context, round uint64) error {
 // (#796).
 func (a *Agent) claim(ctx context.Context, round uint64, proofs redistribution.ChunkInclusionProofs) (common.Hash, error) {
 	r := a.revealer
-	return r.sendInPhase(ctx, "claim", round, (round+1)*r.blocksPerRound,
+	return r.sendInPhase(ctx, "claim", round, r.claimEnd(round),
 		func(ctx context.Context, hook transaction.BeforeBroadcastFunc) (common.Hash, error) {
 			return a.contract.Claim(ctx, proofs, hook)
 		}, nil, nil)

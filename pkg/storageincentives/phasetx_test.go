@@ -32,14 +32,15 @@ import (
 )
 
 // Phases long enough for a replacement after revealReplaceAfterBlocks:
-// round 1 commits in blocks 36-47, reveals in 48-59 and claims in 60-71.
+// round 1 commits in blocks 48-59, reveals in 60-71 and claims in 72-95.
 const (
-	ptBlocksPerRound = 36
-	ptBlocksPerPhase = 12
+	ptBlocksPerRound = 48
+	ptBlocksPerPhase = ptBlocksPerRound / 4
 	ptCommitStart    = ptBlocksPerRound
 	ptRevealStart    = ptBlocksPerRound + ptBlocksPerPhase
 	ptClaimStart     = ptBlocksPerRound + 2*ptBlocksPerPhase
 	ptRoundEnd       = 2 * ptBlocksPerRound
+	ptClaimBlocks    = ptRoundEnd - ptClaimStart
 )
 
 var lotteryABI = abiutil.MustParseABI(chaincfg.Testnet.RedistributionABI)
@@ -319,7 +320,7 @@ func newLotteryHarnessGas(t *testing.T, block, gasLimit uint64) *lotteryHarness 
 	if err != nil {
 		t.Fatal(err)
 	}
-	revealer := NewRevealer(state, contract, svc, c.chain, func() time.Duration { return testBlockTime }, ptBlocksPerRound, ptBlocksPerPhase, log.Noop)
+	revealer := NewRevealer(state, contract, svc, c.chain, func() time.Duration { return testBlockTime }, ptBlocksPerRound, log.Noop)
 	return &lotteryHarness{
 		chain: c,
 		state: state,
@@ -426,7 +427,7 @@ func ptFixture(t *testing.T, block uint64) *revealFixture {
 	f := &revealFixture{
 		store: mock.NewStateStore(), chain: chain, txs: txs,
 		contract:       &fakeContract{txs: txs, chain: chain},
-		blocksPerRound: ptBlocksPerRound, blocksPerPhase: ptBlocksPerPhase,
+		blocksPerRound: ptBlocksPerRound,
 	}
 	f.restart(t)
 	f.setSample(1)

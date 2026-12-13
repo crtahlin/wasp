@@ -87,7 +87,7 @@ func runCommitRound(t *testing.T, ctx context.Context, answer func(call int) (ui
 	t.Helper()
 	const round = commitRoundTestRound
 	f := newRevealFixture(t, mock.NewStateStore(), newFakeChain(round*DefaultBlocksPerRound), newFakeTxs())
-	f.blocksPerRound, f.blocksPerPhase = DefaultBlocksPerRound, DefaultBlocksPerPhase
+	f.blocksPerRound = DefaultBlocksPerRound
 	f.restart(t)
 	logs := &lockedBuffer{}
 	f.agent.logger = log.NewLogger(t.Name(), log.WithSink(logs), log.WithVerbosity(log.VerbosityAll)).Build()

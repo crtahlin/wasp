@@ -106,8 +106,7 @@ func runPlayCheckAgent(t *testing.T, answer func(call int) (bool, error)) playCh
 	var run playCheckRun
 	synctest.Test(t, func(t *testing.T) {
 		const (
-			blocksPerRound = 9
-			blocksPerPhase = 3
+			blocksPerRound = 12
 		)
 		var radius uint8 = 8
 		blockTime := func() time.Duration { return 100 * time.Millisecond }
@@ -127,7 +126,7 @@ func runPlayCheckAgent(t *testing.T, answer func(call int) (bool, error)) playCh
 		reserve := resMock.NewReserve(resMock.WithRadius(radius), resMock.WithSample(storer.RandSample(t, nil)))
 		postageContract := contractMock.New(contractMock.WithExpiresBatchesFunc(func(context.Context) error { return nil }))
 		stakingContract := stakingmock.New(stakingmock.WithIsFrozen(func(context.Context, uint64) (bool, error) { return false, nil }))
-		revealer, err := newRevealer(statestore.NewStateStore(), contract, transactionmock.New(), revealBackend{backend}, blockTime, blocksPerRound, blocksPerPhase)
+		revealer, err := newRevealer(statestore.NewStateStore(), contract, transactionmock.New(), revealBackend{backend}, blockTime, blocksPerRound)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -136,7 +135,7 @@ func runPlayCheckAgent(t *testing.T, answer func(call int) (bool, error)) playCh
 			backend, contract, postageContract, stakingContract, reserve,
 			func() bool { return true },
 			blockTime,
-			blocksPerRound, blocksPerPhase,
+			blocksPerRound,
 			revealer, &postage.NoOpBatchStore{},
 			&mockHealth{}, logger, storer.ReserveProofModeClassic,
 		)
@@ -302,7 +301,7 @@ func TestPlayCheckStopsAtPhaseEnd(t *testing.T) {
 		contract := &countingContract{mockContract: mc}
 		backend := &mockchainBackend{block: 0, balance: big.NewInt(4_000_000_000)}
 		agent, err := createServiceWithBlockTime(t, swarm.RandAddress(t), backend, contract,
-			func() time.Duration { return time.Hour }, 9, 3, 8, 0, storer.ReserveProofModeClassic)
+			func() time.Duration { return time.Hour }, 12, 8, 0, storer.ReserveProofModeClassic)
 		if err != nil {
 			t.Fatal(err)
 		}

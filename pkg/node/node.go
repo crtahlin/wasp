@@ -860,7 +860,7 @@ func NewBee(
 		// cancelled automatically (#819)
 		transactionService.SetLotteryContract(redistributionContractAddress)
 
-		revealer = storageincentives.NewRevealer(redistributionState, redistributionContract, transactionService, chainBackend, blockTime, storageincentives.DefaultBlocksPerRound, storageincentives.DefaultBlocksPerPhase, logger)
+		revealer = storageincentives.NewRevealer(redistributionState, redistributionContract, transactionService, chainBackend, blockTime, storageincentives.DefaultBlocksPerRound, logger)
 		revealer.SetStartupRoundLength(plan.startupLength)
 		revealer.SetChain(plan.persist)
 		if plan.startEarlyReveal {
@@ -1813,7 +1813,6 @@ func NewBee(
 				isFullySynced,
 				blockTime,
 				storageincentives.DefaultBlocksPerRound,
-				storageincentives.DefaultBlocksPerPhase,
 				revealer,
 				batchStore,
 				saludService,
