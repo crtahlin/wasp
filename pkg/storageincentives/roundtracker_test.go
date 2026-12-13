@@ -37,7 +37,7 @@ type fakeContracts struct {
 	// block makes every read wait for its context
 	block bool
 	// gate, when set, holds every read until it is closed
-	gate chan struct{}
+	gate  chan struct{}
 	other *fakeContracts
 	reads int
 	heads int
