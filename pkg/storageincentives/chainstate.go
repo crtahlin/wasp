@@ -34,7 +34,9 @@ type ChainState struct {
 }
 
 // ErrChainStateUnreadable is returned when the persisted chain state is
-// stored but cannot be decoded.
+// stored but cannot be decoded, or decodes without a chain ID or a
+// redistribution address (a stored null or {}), which no commit was made
+// with.
 var ErrChainStateUnreadable = errors.New("persisted chain state cannot be decoded")
 
 // sameCommitValues reports whether two states describe the same round
@@ -61,6 +63,9 @@ func LoadChainState(store storage.StateStorer) (ChainState, bool, error) {
 			return ChainState{}, false, fmt.Errorf("%w: %w", ErrChainStateUnreadable, err)
 		}
 		return ChainState{}, false, fmt.Errorf("read persisted chain state: %w", err)
+	}
+	if cs.ChainID == 0 || cs.RedistributionAddress == (common.Address{}) {
+		return ChainState{}, false, fmt.Errorf("%w: no chain ID or redistribution address in %+v", ErrChainStateUnreadable, cs)
 	}
 	return cs, true, nil
 }

@@ -306,14 +306,15 @@ func (r *Revealer) claimStart(round uint64) uint64 {
 
 // recordChain persists the chain state before a commit when it differs
 // from what is stored. The caller holds commitGate. Without a chain set
-// (SetChain) there is nothing to record.
+// (SetChain) there is nothing to record. An entry that cannot be read
+// counts as none and is overwritten, as the node ignored it at start.
 func (r *Revealer) recordChain() error {
 	if r.chain.RoundLength == 0 {
 		return nil
 	}
 	if r.chainStored == nil {
 		stored, ok, err := LoadChainState(r.state.stateStore)
-		if err != nil {
+		if err != nil && !errors.Is(err, ErrChainStateUnreadable) {
 			return err
 		}
 		if ok {

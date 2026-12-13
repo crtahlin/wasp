@@ -318,7 +318,7 @@ func (r rawValue) MarshalBinary() ([]byte, error) { return r, nil }
 func TestCorruptPersistedChainState(t *testing.T) {
 	t.Parallel()
 
-	for _, body := range []string{`{"roundLength":`, `{"roundLength":"x"}`} {
+	for _, body := range []string{`{"roundLength":`, `{"roundLength":"x"}`, `null`, `{}`} {
 		store := mock.NewStateStore()
 		if err := store.Put("redistribution_chain", rawValue(body)); err != nil {
 			t.Fatal(err)
@@ -336,7 +336,7 @@ func TestCorruptPersistedChainState(t *testing.T) {
 
 	// a stored, readable state is returned as it is
 	store := mock.NewStateStore()
-	want := storageincentives.ChainState{RoundLength: 152, ChainID: 100}
+	want := storageincentives.ChainState{RoundLength: 152, ChainID: 100, RedistributionAddress: config.Mainnet.RedistributionAddress}
 	if err := store.Put("redistribution_chain", want); err != nil {
 		t.Fatal(err)
 	}

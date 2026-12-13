@@ -315,3 +315,48 @@ func TestOwedRound(t *testing.T) {
 		}
 	}
 }
+
+// rawEntry stores the given bytes as they are.
+type rawEntry []byte
+
+func (r rawEntry) MarshalBinary() ([]byte, error) { return r, nil }
+
+// TestCommitOverwritesUnreadableChainState checks that an entry the node
+// ignored at start does not block every later commit: it counts as none
+// and is overwritten before the commit.
+func TestCommitOverwritesUnreadableChainState(t *testing.T) {
+	t.Parallel()
+
+	for _, body := range []string{"{not json", "null", "{}"} {
+		store := mock.NewStateStore()
+		if err := store.Put(chainStateKey, rawEntry(body)); err != nil {
+			t.Fatal(err)
+		}
+		f := newRevealFixture(t, store, newFakeChain(13), newFakeTxs())
+		f.revealer.SetChain(testChain)
+		if err := f.revealer.beginCommit(1, []byte("key")); err != nil {
+			t.Fatalf("%s: commit refused: %v", body, err)
+		}
+		if got, ok, err := LoadChainState(store); err != nil || !ok || got != testChain {
+			t.Fatalf("%s: entry %+v %v %v, want it rewritten to %+v", body, got, ok, err, testChain)
+		}
+	}
+}
+
+// TestLoadChainStateRefusesEmptyValues checks that a stored null or {}
+// decodes to no chain state, not to a zero one: on a refused start that
+// would send the early reveal to the zero address.
+func TestLoadChainStateRefusesEmptyValues(t *testing.T) {
+	t.Parallel()
+
+	for _, body := range []string{"null", "{}", `{"roundLength":152,"chainId":100}`, `{"roundLength":152,"redistributionAddress":"0x6000000000000000000000000000000000000001"}`} {
+		store := mock.NewStateStore()
+		if err := store.Put(chainStateKey, rawEntry(body)); err != nil {
+			t.Fatal(err)
+		}
+		cs, ok, err := LoadChainState(store)
+		if !errors.Is(err, ErrChainStateUnreadable) || ok || cs != (ChainState{}) {
+			t.Errorf("%s: got %+v %v %v, want ErrChainStateUnreadable and none", body, cs, ok, err)
+		}
+	}
+}
