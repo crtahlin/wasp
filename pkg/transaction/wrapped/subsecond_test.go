@@ -183,3 +183,48 @@ func TestSubSecondMeasurementThroughBlockNumber(t *testing.T) {
 		}
 	})
 }
+
+// TestFiveSecondBlocksEveryBlockMatchesMain checks, at block-sync-interval
+// 1 with 5 s blocks and irregular gaps of 5, 10 and 15 s, that every
+// measurement is origin/main's: the time between the two last headers
+// divided by the blocks between them.
+func TestFiveSecondBlocksEveryBlockMatchesMain(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		var (
+			mu     sync.Mutex
+			number = uint64(1000)
+			stamp  = time.Unix(time.Now().Unix(), 0)
+		)
+		header := func(context.Context, *big.Int) (*types.Header, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			return &types.Header{Number: new(big.Int).SetUint64(number), Time: uint64(stamp.Unix())}, nil
+		}
+		b := newTestWrappedBackendWithConfig(t, 5*time.Second, 1, backendmock.WithHeaderbyNumberFunc(header))
+		if _, err := b.BlockNumber(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		// each gap is at least the block time in use, so every read
+		// fetches a header
+		for i, g := range []struct {
+			seconds int
+			blocks  uint64
+		}{{5, 1}, {10, 1}, {15, 2}, {10, 2}, {5, 1}} {
+			gap := time.Duration(g.seconds) * time.Second
+			time.Sleep(gap)
+			mu.Lock()
+			number += g.blocks
+			stamp = stamp.Add(gap)
+			mu.Unlock()
+			if _, err := b.BlockNumber(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			want := gap / time.Duration(g.blocks) // origin/main's formula
+			if got := b.AverageBlockTime(); got != want {
+				t.Fatalf("gap %d: measured %v, want %v", i, got, want)
+			}
+		}
+	})
+}
