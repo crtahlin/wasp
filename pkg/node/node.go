@@ -760,11 +760,14 @@ func NewBee(
 		}
 	}
 
-	chainBackend, overlayEthAddress, chainID, transactionMonitor, transactionService, err := InitChain(
+	chainBackend, overlayEthAddress, chainID, transactionMonitor, transactionService, chainRefusal, err := InitChain(
 		ctx,
 		logger,
 		stateStore,
-		o.ChainID,
+		AcceptedChains{
+			Profile:       o.ChainID,
+			NetworkPreset: chainprofile.NetworkChainID(networkID),
+		},
 		signer,
 		o.BlockTime,
 		chainEnabled,
@@ -781,6 +784,9 @@ func NewBee(
 	)
 	if err != nil {
 		return nil, fmt.Errorf("init chain: %w", err)
+	}
+	if chainRefusal != nil {
+		return nil, chainRefusal
 	}
 
 	logger.Info("using chain with network", "chain_id", chainID, "network_id", networkID)

@@ -42,11 +42,11 @@ func (c *command) initDeployCmd() error {
 
 			ctx := cmd.Context()
 
-			swapBackend, overlayEthAddress, chainID, transactionMonitor, transactionService, err := node.InitChain(
+			swapBackend, overlayEthAddress, chainID, transactionMonitor, transactionService, _, err := node.InitChain(
 				ctx,
 				logger,
 				stateStore,
-				0,
+				node.AcceptedChains{Profile: 0},
 				signer,
 				blocktime,
 				true,
