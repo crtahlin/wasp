@@ -23,12 +23,15 @@ import (
 // section 5; #903): at start, at the first block of every round (a pin),
 // and at the start of the reveal and the claim phase (the phase split).
 //
-// A read that answers and disagrees makes the node not play that round:
-// no new commit and no claim in it. A reveal owed from a commit already
-// mined is never held back (section 1). A disagreement that is confirmed,
-// by the next check of the same kind or by another endpoint, stops play
-// for the rest of the run. A read that fails keeps today's behaviour: the
-// node plays on its length. L never changes while the node runs: a stated
+// A read that answers and disagrees makes the node not play that round: it
+// sends no claim in it, and no commit in it if the commit was not sent yet.
+// The commit does not wait for the round's pin, so a pin that answers after
+// the commit was sent does not stop that commit; the commit's own guard is
+// waitForCommitRound. A reveal owed from a commit already mined is never
+// held back (section 1). A disagreement that is confirmed, by the next
+// check of the same kind or by another endpoint, stops every commit and
+// claim for the rest of the run. A read that fails keeps today's
+// behaviour: the node plays on its length. L never changes while the node runs: a stated
 // L is fixed at start, and a learned one (auto) once two pins agree.
 
 // RoundSource says where the round length comes from (spec section 5.3).
@@ -176,7 +179,8 @@ func (t *RoundTracker) Source() (RoundSource, uint64) {
 }
 
 // MayPlay reports whether the node may send a new commit or a claim in the
-// round.
+// round. It reflects the checks that have answered by now; it does not wait
+// for one still running.
 func (t *RoundTracker) MayPlay(round uint64) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -187,8 +191,8 @@ func (t *RoundTracker) MayPlay(round uint64) bool {
 	return !skip
 }
 
-// Stopped reports a confirmed disagreement: the node does not play for the
-// rest of the run.
+// Stopped reports a confirmed disagreement: the node sends no commit and no
+// claim for the rest of the run.
 func (t *RoundTracker) Stopped() bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -421,9 +425,10 @@ func (t *RoundTracker) failed(kind string, round uint64, why string) {
 	t.logger.Debug("round check could not be read; playing on the node's own length", "check", kind, "round", round, "reason", why)
 }
 
-// disagreed records a disagreement of a check of kind for the round: the
-// round is not played, and a confirmed disagreement stops play for the
-// rest of the run.
+// disagreed records a disagreement of a check of kind for the round: no
+// claim in the round, and no commit in it if it was not sent yet; a
+// confirmed disagreement stops every commit and claim for the rest of the
+// run.
 func (t *RoundTracker) disagreed(kind string, round uint64, why string, confirmedElsewhere, agreedElsewhere bool) {
 	t.metrics.RoundStructureMismatch.Inc()
 
@@ -448,11 +453,11 @@ func (t *RoundTracker) disagreed(kind string, round uint64, why string, confirme
 		return
 	}
 	if stopsNow {
-		t.logger.Error(nil, "the contracts' round structure disagrees with the node's, confirmed; not playing for the rest of the run (an owed reveal is still sent); restart with the correct redistribution-blocks-per-round, or auto",
+		t.logger.Error(nil, "the contracts' round structure disagrees with the node's, confirmed; no commit and no claim for the rest of the run (an owed reveal is still sent); restart with the correct redistribution-blocks-per-round, or auto",
 			"check", kind, "round", round, "length", length, "reason", why)
 		return
 	}
-	t.logger.Error(nil, "the contracts' round structure disagrees with the node's; not playing this round (an owed reveal is still sent)",
+	t.logger.Error(nil, "the contracts' round structure disagrees with the node's; no claim in this round, and no commit if it was not sent yet (an owed reveal is still sent)",
 		"check", kind, "round", round, "length", length, "reason", why, "another_endpoint_agrees", agreedElsewhere)
 }
 
@@ -779,7 +784,7 @@ func newRoundMetrics() roundMetrics {
 			Namespace: m.Namespace,
 			Subsystem: "storageincentives",
 			Name:      "round_structure_mismatch_total",
-			Help:      "Round checks whose contract answer disagreed with the node's round length; the node does not play that round (wasp #903).",
+			Help:      "Round checks whose contract answer disagreed with the node's round length; no claim in that round, and no commit if it was not sent yet (wasp #903).",
 		}),
 		RoundCheckFailures: prometheus.NewCounter(prometheus.CounterOpts{
 			Namespace: m.Namespace,

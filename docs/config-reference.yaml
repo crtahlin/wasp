@@ -288,8 +288,12 @@
 ## against them, at start with currentRound() at a real head and every round
 ## at the round's first block and at the reveal and claim phase starts. A
 ## number other than the contracts' refuses the start (after a second read
-## agrees, and after any owed reveal is sent) or, found while running, stops
-## the node playing; a failed read changes nothing. auto learns the length
+## agrees, and after any owed reveal is sent). Found while running, a
+## disagreement stops that round's claim, and its commit only if it answered
+## before the commit was sent, since the commit does not wait for it (the
+## commit's own guard is the existing round check before a commit); once
+## confirmed it stops every later commit and claim. An owed reveal is always
+## sent, and a failed read changes nothing. auto learns the length
 ## from the contracts and plays only after two round changes agree, up to two
 ## rounds after start; a reveal owed at a restart uses the length the commit
 ## was made with. Costs per round about 3 header reads and 9 eth_call reads at

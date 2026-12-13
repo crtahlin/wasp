@@ -36,6 +36,8 @@ type fakeContracts struct {
 	fail func(method string, block uint64) error
 	// block makes every read wait for its context
 	block bool
+	// gate, when set, holds every read until it is closed
+	gate chan struct{}
 	other *fakeContracts
 	reads int
 	heads int
@@ -65,8 +67,15 @@ func (f *fakeContracts) readCount() int {
 func (f *fakeContracts) start(ctx context.Context, method string, block uint64) error {
 	f.mu.Lock()
 	f.reads++
-	blocking, fail := f.block, f.fail
+	blocking, fail, gate := f.block, f.fail, f.gate
 	f.mu.Unlock()
+	if gate != nil {
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	if blocking {
 		<-ctx.Done()
 		return ctx.Err()
@@ -349,6 +358,22 @@ func TestConfirmation(t *testing.T) {
 		}
 		if tr.MayPlay(1000) {
 			t.Fatal("the round of the disagreement was played")
+		}
+	})
+
+	t.Run("a second endpoint could not be asked, then agrees", func(t *testing.T) {
+		t.Parallel()
+		other := &fakeContracts{length: 152, fail: func(string, uint64) error { return errReadFailed }}
+		f := &fakeContracts{length: 76, head: 1000*152 + 2, other: other}
+		tr := newTracker(f, RoundTrackerOptions{Length: 152})
+		tr.Pin(t.Context(), 1000)
+		other.mu.Lock()
+		other.fail = nil
+		other.mu.Unlock()
+		f.setHead(1001*152 + 2)
+		tr.Pin(t.Context(), 1001)
+		if tr.Stopped() || !tr.MayPlay(1002) {
+			t.Fatal("play stopped for the run although the second endpoint agreed at the second disagreement")
 		}
 	})
 

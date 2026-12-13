@@ -11,6 +11,8 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethersphere/bee/v2/pkg/statestore/mock"
 	mockstorer "github.com/ethersphere/bee/v2/pkg/storer/mock"
 )
 
@@ -165,6 +167,74 @@ func TestClaimAndThePhaseSplit(t *testing.T) {
 				}
 				cancel()
 				<-done
+			})
+		})
+	}
+}
+
+// TestPinAndTheCommitOfItsRound: the commit does not wait for the pin of
+// its round (the commit's own guard is waitForCommitRound). A pin that
+// answers and disagrees after the round's commit was sent does not stop
+// that commit, but stops the round's claim; a pin that answered before
+// the commit stops the commit. Here the pin's reads are held until the
+// commit has been broadcast, which is the order of a normal round.
+func TestPinAndTheCommitOfItsRound(t *testing.T) {
+	t.Parallel()
+
+	for _, pinFirst := range []bool{false, true} {
+		t.Run(map[bool]string{false: "the pin answers after the commit", true: "the pin answered before the commit"}[pinFirst], func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				// round 1 of 16-block rounds, commit phase; the contracts
+				// use 20-block rounds
+				f := newRevealFixture(t, mock.NewStateStore(), newFakeChain(testBlocksPerRound+1), newFakeTxs())
+				f.setSample(1)
+				f.state().SetCurrentBlock(testBlocksPerRound + 1)
+				contracts := &fakeContracts{length: 20, head: testBlocksPerRound + 1}
+				tr := newTracker(contracts, RoundTrackerOptions{Length: testBlocksPerRound})
+				f.agent.rounds = tr
+				winner := &winnerCounter{fakeContract: f.contract}
+				f.agent.contract = winner
+				ctx := t.Context()
+
+				pinned := make(chan struct{})
+				if pinFirst {
+					tr.Pin(ctx, 1)
+					close(pinned)
+				} else {
+					// the pin starts with the commit, as the agent starts
+					// both at the first phase check of the round, and its
+					// reads answer only once the commit is broadcast
+					contracts.gate = make(chan struct{})
+					f.contract.commitResult = func(context.Context, common.Hash) error {
+						close(contracts.gate)
+						return nil
+					}
+					go func() {
+						tr.Pin(ctx, 1)
+						close(pinned)
+					}()
+				}
+				if err := f.agent.handleCommit(ctx, 1); err != nil {
+					t.Fatalf("commit: %v", err)
+				}
+				<-pinned
+				commits, _ := f.contract.counts()
+				if want := map[bool]int{false: 1, true: 0}[pinFirst]; commits != want {
+					t.Fatalf("%d commits, want %d", commits, want)
+				}
+				if tr.mismatches(t) != 1 || tr.MayPlay(1) {
+					t.Fatalf("mismatches %v, may play %v", tr.mismatches(t), tr.MayPlay(1))
+				}
+
+				// the round's claim, after a reveal
+				f.state().SetHasRevealed(1)
+				if err := f.agent.handleClaim(ctx, 1); err != nil {
+					t.Fatalf("claim: %v", err)
+				}
+				if n := winner.checks.Load(); n != 0 {
+					t.Fatalf("%d winner checks: the claim of the round was not stopped", n)
+				}
 			})
 		})
 	}

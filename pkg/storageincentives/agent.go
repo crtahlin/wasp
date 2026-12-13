@@ -356,8 +356,12 @@ func (a *Agent) handleCommit(ctx context.Context, round uint64) error {
 		return nil
 	}
 
-	// A round check that answered and disagreed (#903) stops new commits
-	// in that round, or for the run once confirmed; the tracker logs why.
+	// A round check that has answered and disagreed (#903) stops the
+	// commit of that round, or every commit once confirmed; the tracker
+	// logs why. The commit does not wait for the round's pin, which runs
+	// next to it: a pin that answers after the commit is sent stops only
+	// the round's claim. The commit's own guard is waitForCommitRound
+	// below.
 	if !a.rounds.MayPlay(round) {
 		a.logger.Debug("not committing: the round structure check disagrees", "round", round)
 		return nil
