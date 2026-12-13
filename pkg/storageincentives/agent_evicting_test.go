@@ -184,7 +184,7 @@ func runEvictingAgentCounters(t *testing.T, tc evictingCase) ([]contractCall, ag
 			backend, contract, postageContract, stakingContract, reserve,
 			func() bool { return tc.fullySynced },
 			func() time.Duration { return 100 * time.Millisecond },
-			blocksPerRound,
+			storageincentives.StatedRoundTracker(blocksPerRound, nil),
 			revealer, &postage.NoOpBatchStore{},
 			&mockHealth{}, log.Noop, storer.ReserveProofModeClassic,
 		)

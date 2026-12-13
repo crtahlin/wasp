@@ -324,7 +324,7 @@ func newLotteryHarnessGas(t *testing.T, block, gasLimit uint64) *lotteryHarness 
 	return &lotteryHarness{
 		chain: c,
 		state: state,
-		agent: &Agent{logger: log.Noop, metrics: newMetrics(), backend: c.backend(), contract: contract, revealer: revealer, state: state, overlay: swarm.RandAddress(t)},
+		agent: &Agent{logger: log.Noop, metrics: newMetrics(), backend: c.backend(), contract: contract, revealer: revealer, state: state, overlay: swarm.RandAddress(t), rounds: StatedRoundTracker(ptBlocksPerRound, nil)},
 	}
 }
 

@@ -717,7 +717,7 @@ func TestPhaseSplitEndsWithItsPhase(t *testing.T) {
 func TestTrackerWithoutChecks(t *testing.T) {
 	t.Parallel()
 
-	tr := StatedRoundTracker(152)
+	tr := StatedRoundTracker(152, nil)
 	tr.Pin(t.Context(), 5)
 	tr.PhaseSplit(t.Context(), 5, claim)
 	if err := tr.CheckAtStart(t.Context()); err != nil || tr.Length() != 152 || !tr.MayPlay(5) || !tr.ClaimAllowed(5) {

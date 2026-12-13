@@ -507,3 +507,22 @@ func TestLastResortCancel(t *testing.T) {
 		}
 	})
 }
+
+// TestCancelAtRemainingBlocksIsConfigurable: the reveal guard's last-resort
+// cancel follows storage-incentives.reveal-guard.cancel-at-remaining-blocks
+// (#903).
+func TestCancelAtRemainingBlocksIsConfigurable(t *testing.T) {
+	t.Parallel()
+
+	f := newGuardFixture(t)
+	f.revealer.SetCancelAtRemainingBlocks(10)
+	f.chain.set(func(c *guardChain) { c.balance = f.need(blockerHash) })
+	f.at(11)
+	if calls := f.txs.callList(); len(calls) != 0 {
+		t.Fatalf("acted with 11 blocks left and a threshold of 10: %v", calls)
+	}
+	f.at(10)
+	if calls := f.txs.callList(); len(calls) == 0 {
+		t.Fatal("did not act with 10 blocks left and a threshold of 10")
+	}
+}

@@ -74,7 +74,7 @@ func createServiceWithRevealer(t *testing.T, backend storageincentives.ChainBack
 		resMock.NewReserve(resMock.WithSample(storer.RandSample(t, nil))),
 		func() bool { return true },
 		blockTime,
-		16,
+		storageincentives.StatedRoundTracker(16, blockTime),
 		revealer,
 		&postage.NoOpBatchStore{},
 		&mockHealth{},

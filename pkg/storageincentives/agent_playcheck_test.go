@@ -135,7 +135,7 @@ func runPlayCheckAgent(t *testing.T, answer func(call int) (bool, error)) playCh
 			backend, contract, postageContract, stakingContract, reserve,
 			func() bool { return true },
 			blockTime,
-			blocksPerRound,
+			storageincentives.StatedRoundTracker(blocksPerRound, nil),
 			revealer, &postage.NoOpBatchStore{},
 			&mockHealth{}, logger, storer.ReserveProofModeClassic,
 		)

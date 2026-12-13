@@ -348,6 +348,7 @@ func (f *revealFixture) restart(t *testing.T) {
 	}
 	f.revealer = NewRevealer(state, f.contract, txService, f.chain, func() time.Duration { return testBlockTime }, perRound, log.Noop)
 	f.agent = &Agent{
+		rounds:   StatedRoundTracker(perRound, nil),
 		logger:   log.Noop,
 		metrics:  newMetrics(),
 		contract: f.contract,

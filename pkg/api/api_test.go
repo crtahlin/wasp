@@ -733,7 +733,7 @@ func createRedistributionAgentService(
 		mockstorer.NewReserve(),
 		func() bool { return true },
 		blockTime,
-		blocksPerRound,
+		storageincentives.StatedRoundTracker(blocksPerRound, blockTime),
 		revealer,
 		chainStateGetter,
 		&mockHealth{},

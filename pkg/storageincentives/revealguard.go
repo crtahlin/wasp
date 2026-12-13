@@ -16,10 +16,12 @@ import (
 // A reveal owed behind a blocked nonce (#819). See
 // docs/experiments/send-everywhere/spec.md, part 6.
 const (
-	// cancelAtRemainingBlocks: the node cancels a blocker in front of an
-	// owed reveal only when at most this many blocks of the reveal phase
-	// are left. Before that, the blocker may still be mined, or the
-	// operator may cancel it.
+	// cancelAtRemainingBlocks is the default of the reveal guard's
+	// threshold (Revealer.cancelAtRemaining, the setting
+	// storage-incentives.reveal-guard.cancel-at-remaining-blocks, #903):
+	// the node cancels a blocker in front of an owed reveal only when at
+	// most this many blocks of the reveal phase are left. Before that, the
+	// blocker may still be mined, or the operator may cancel it.
 	cancelAtRemainingBlocks = 20
 	// minCancelMarginBlocks: with fewer blocks left, a cancellation would
 	// most likely not save the reveal, and the node does not cancel.
@@ -45,7 +47,7 @@ type cancelBackend interface {
 // guardOwedReveal runs after each reveal step that did not finish the
 // round. When the round's listed reveal waits behind a blocked pending
 // transaction of the node, it escalates at once (an error line and the
-// gauge), and, as a last resort, with at most cancelAtRemainingBlocks and
+// gauge), and, as a last resort, with at most cancelAtRemaining and
 // at least minCancelMarginBlocks blocks of the phase left, cancels every
 // blocker when none of them is a lottery transaction and the native balance
 // covers the cancellations, the transactions between and the reveal. The
@@ -94,7 +96,7 @@ func (r *Revealer) guardOwedReveal(ctx context.Context, round uint64) {
 	r.logOwed(round, first, notCancellingNoReveal)
 
 	left := claimStart - block
-	if left > cancelAtRemainingBlocks {
+	if left > r.cancelAtRemaining {
 		return
 	}
 	var toCancel []transaction.BlockedTransaction

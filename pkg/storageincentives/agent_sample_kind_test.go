@@ -71,7 +71,7 @@ func TestAgentMarksTheLotterySample(t *testing.T) {
 			reserve,
 			func() bool { return true },
 			func() time.Duration { return 100 * time.Millisecond },
-			blocksPerRound,
+			storageincentives.StatedRoundTracker(blocksPerRound, nil),
 			revealer, &postage.NoOpBatchStore{},
 			&mockHealth{}, log.Noop, storer.ReserveProofModeClassic,
 		)

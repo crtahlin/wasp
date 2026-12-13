@@ -132,6 +132,9 @@ func NewRoundTracker(o RoundTrackerOptions) *RoundTracker {
 	if o.LearnEveryBlocks == 0 || o.LearnEveryBlocks > 10 {
 		o.LearnEveryBlocks = 10
 	}
+	if o.PhaseCheckBlocks == 0 {
+		o.PhaseCheckBlocks = DefaultPhaseCheckBlocks
+	}
 	t := &RoundTracker{
 		o:             o,
 		logger:        o.Logger.WithName(loggerName).Register(),
@@ -148,11 +151,14 @@ func NewRoundTracker(o RoundTrackerOptions) *RoundTracker {
 	return t
 }
 
-// StatedRoundTracker is a tracker of a stated length with every check off,
-// as the node played before #903.
-func StatedRoundTracker(length uint64) *RoundTracker {
-	return NewRoundTracker(RoundTrackerOptions{Length: length})
+// StatedRoundTracker is a tracker of a stated length with every check off
+// and the default phase-check interval, as the node played before #903.
+func StatedRoundTracker(length uint64, blockTime func() time.Duration) *RoundTracker {
+	return NewRoundTracker(RoundTrackerOptions{Length: length, BlockTime: blockTime})
 }
+
+// PhaseCheckBlocks is storage-incentives.phase-check-blocks.
+func (t *RoundTracker) PhaseCheckBlocks() uint64 { return t.o.PhaseCheckBlocks }
 
 // Length is the round length in use, 0 while auto has not learned one.
 func (t *RoundTracker) Length() uint64 {

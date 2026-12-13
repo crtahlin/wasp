@@ -1812,7 +1812,7 @@ func NewBee(
 				localStore,
 				isFullySynced,
 				blockTime,
-				storageincentives.DefaultBlocksPerRound,
+				storageincentives.StatedRoundTracker(storageincentives.DefaultBlocksPerRound, blockTime),
 				revealer,
 				batchStore,
 				saludService,

@@ -488,6 +488,25 @@ func createServiceWithBlockTime(
 	reserveOpts ...resMock.Option,
 ) (*storageincentives.Agent, error) {
 	t.Helper()
+	return createServiceWithTracker(t, addr, backend, contract, blockTime, storageincentives.StatedRoundTracker(blocksPerRound, blockTime),
+		radius, doubling, reserveProofMode, reserveOpts...)
+}
+
+// createServiceWithTracker is createServiceWithBlockTime with the given
+// round tracker.
+func createServiceWithTracker(
+	t *testing.T,
+	addr swarm.Address,
+	backend storageincentives.ChainBackend,
+	contract redistribution.Contract,
+	blockTime func() time.Duration,
+	rounds *storageincentives.RoundTracker,
+	radius uint8,
+	doubling uint8,
+	reserveProofMode string,
+	reserveOpts ...resMock.Option,
+) (*storageincentives.Agent, error) {
+	t.Helper()
 
 	postageContract := contractMock.New(contractMock.WithExpiresBatchesFunc(func(context.Context) error {
 		return nil
@@ -504,7 +523,7 @@ func createServiceWithBlockTime(
 	}, reserveOpts...)
 	reserve := resMock.NewReserve(reserveOpts...)
 
-	revealer, err := newRevealer(statestore.NewStateStore(), contract, transactionmock.New(), revealBackend{backend}, blockTime, blocksPerRound)
+	revealer, err := newRevealer(statestore.NewStateStore(), contract, transactionmock.New(), revealBackend{backend}, blockTime, rounds.Length())
 	if err != nil {
 		return nil, err
 	}
@@ -518,7 +537,7 @@ func createServiceWithBlockTime(
 		reserve,
 		func() bool { return true },
 		blockTime,
-		blocksPerRound,
+		rounds,
 		revealer,
 		&postage.NoOpBatchStore{},
 		&mockHealth{},
@@ -571,6 +590,13 @@ func (m *mockchainBackend) BlockNumber(context.Context) (uint64, error) {
 	}
 
 	return ret, nil
+}
+
+// head is the block the next BlockNumber returns, without moving it.
+func (m *mockchainBackend) head(context.Context) (uint64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.block, nil
 }
 
 func (m *mockchainBackend) HeaderByNumber(context.Context, *big.Int) (*types.Header, error) {

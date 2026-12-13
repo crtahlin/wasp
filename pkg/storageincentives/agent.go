@@ -77,7 +77,7 @@ type Agent struct {
 	metrics                metrics
 	backend                ChainBackend
 	blockTime              func() time.Duration
-	blocksPerRound         uint64
+	rounds                 *RoundTracker
 	contract               redistribution.Contract
 	batchExpirer           postagecontract.PostageBatchExpirer
 	redistributionStatuser staking.RedistributionStatuser
@@ -110,7 +110,7 @@ func New(overlay swarm.Address,
 	store storer.Reserve,
 	fullSyncedFunc func() bool,
 	blockTime func() time.Duration,
-	blocksPerRound uint64,
+	rounds *RoundTracker,
 	revealer *Revealer,
 	chainStateGetter postage.ChainStateGetter,
 	health Health,
@@ -128,7 +128,7 @@ func New(overlay swarm.Address,
 		store:                  store,
 		reserveProofMode:       reserveProofMode,
 		fullSyncedFunc:         fullSyncedFunc,
-		blocksPerRound:         blocksPerRound,
+		rounds:                 rounds,
 		quit:                   make(chan struct{}),
 		redistributionStatuser: redistributionStatuser,
 		health:                 health,
@@ -138,16 +138,19 @@ func New(overlay swarm.Address,
 	}
 	a.setStopCounts()
 	a.metrics.Enabled.Set(1)
+	// the revealer and the agent play with the same round length
+	revealer.UseRoundTracker(rounds)
 
 	a.wg.Add(1)
-	go a.start(blockTime, a.blocksPerRound)
+	go a.start(blockTime)
 
 	return a, nil
 }
 
 // start polls the current block number, calculates, and publishes only once the current phase.
-// Each round is blocksPerRound long and is divided into three phases, commit, reveal and claim, where the contract
-// divides it (phaseOf).
+// Each round is the round tracker's length long and is divided into three phases, commit, reveal and claim, where
+// the contract divides it (phaseOf). While the length is not known (auto), the agent only helps the tracker learn
+// it and publishes no phase.
 // The sample phase is triggered upon entering the claim phase and may run until the end of the commit phase.
 // If our neighborhood is selected to participate, a sample is created during the sample phase. In the commit phase,
 // the sample is submitted, and in the reveal phase, the obfuscation key from the commit phase is submitted.
@@ -163,7 +166,7 @@ func New(overlay swarm.Address,
 // floor for a shared deadline.
 const lotteryAttemptTimeout = 10 * time.Second
 
-func (a *Agent) start(blockTime func() time.Duration, blocksPerRound uint64) {
+func (a *Agent) start(blockTime func() time.Duration) {
 	defer a.wg.Done()
 
 	phaseEvents := newEvents()
@@ -219,9 +222,35 @@ func (a *Agent) start(blockTime func() time.Duration, blocksPerRound uint64) {
 	var (
 		prevPhase    PhaseType = -1
 		currentPhase PhaseType
+		prevRound    uint64
+		haveRound    bool
 	)
 
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		<-a.quit
+		cancel()
+	}()
+
+	// check runs a round check next to the phases, never in front of them;
+	// it ends with the agent and within its own phase.
+	check := func(f func(ctx context.Context)) {
+		a.wg.Add(1)
+		go func() {
+			defer a.wg.Done()
+			f(ctx)
+		}()
+	}
+
 	phaseCheck := func(ctx context.Context) {
+		blocksPerRound := a.rounds.Length()
+		if blocksPerRound == 0 {
+			// auto, not learned yet: no phase can be computed
+			lctx, cancel := context.WithTimeout(ctx, 10*a.rounds.LearnInterval())
+			defer cancel()
+			a.rounds.LearnTick(lctx)
+			return
+		}
 		ctx, cancel := context.WithTimeout(ctx, blockTime()*time.Duration(blocksPerRound))
 		defer cancel()
 
@@ -241,13 +270,27 @@ func (a *Agent) start(blockTime func() time.Duration, blocksPerRound uint64) {
 
 		a.metrics.Round.Set(float64(round))
 
+		// a new round: pin its first block (spec section 5.2); not at
+		// start, where the boundary can be far behind
+		if haveRound && round != prevRound {
+			check(func(ctx context.Context) { a.rounds.Pin(ctx, round) })
+		}
+		prevRound, haveRound = round, true
+
 		// write the current phase only once
 		if currentPhase == prevPhase {
 			return
 		}
 
+		first := prevPhase == -1
 		prevPhase = currentPhase
 		a.metrics.CurrentPhase.Set(float64(currentPhase))
+
+		// the phase split of a reveal or claim phase the node saw start
+		if !first && (currentPhase == reveal || currentPhase == claim) {
+			phase := currentPhase
+			check(func(ctx context.Context) { a.rounds.PhaseSplit(ctx, round, phase) })
+		}
 
 		a.logger.Info("entered new phase", "phase", currentPhase.String(), "round", round, "block", block)
 
@@ -270,18 +313,15 @@ func (a *Agent) start(blockTime func() time.Duration, blocksPerRound uint64) {
 		phaseEvents.Publish(currentPhase)
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	go func() {
-		<-a.quit
-		cancel()
-	}()
-
 	// manually invoke phaseCheck initially in order to set initial data asap
 	phaseCheck(ctx)
 
 	for {
 		// optimization, we do not need to check the phase change at every new block
-		interval := phaseCheckInterval(blocksPerRound, DefaultPhaseCheckBlocks, blockTime())
+		interval := a.rounds.LearnInterval()
+		if l := a.rounds.Length(); l != 0 {
+			interval = phaseCheckInterval(l, a.rounds.PhaseCheckBlocks(), blockTime())
+		}
 
 		select {
 		case <-ctx.Done():
@@ -312,6 +352,13 @@ func (a *Agent) handleCommit(ctx context.Context, round uint64) error {
 	sample, exists := a.state.SampleData(round - 1)
 	if !exists {
 		// In absence of sample, phase is skipped
+		return nil
+	}
+
+	// A round check that answered and disagreed (#903) stops new commits
+	// in that round, or for the run once confirmed; the tracker logs why.
+	if !a.rounds.MayPlay(round) {
+		a.logger.Debug("not committing: the round structure check disagrees", "round", round)
 		return nil
 	}
 
@@ -478,6 +525,13 @@ func (a *Agent) handleClaim(ctx context.Context, round uint64) error {
 		return nil
 	}
 
+	// not played after a round check disagreed (#903); the reveal was
+	// already sent, which is what protects the stake
+	if !a.rounds.MayPlay(round) {
+		a.logger.Debug("not claiming: the round structure check disagrees", "round", round)
+		return nil
+	}
+
 	a.metrics.ClaimPhase.Inc()
 
 	isWinner, err := a.isWinner(ctx)
@@ -527,6 +581,14 @@ func (a *Agent) handleClaim(ctx context.Context, round uint64) error {
 	proofs, err := makeInclusionProofs(sampleData.ReserveSampleItems, sampleData.Anchor1, anchor2)
 	if err != nil {
 		return fmt.Errorf("making inclusion proofs: %w", err)
+	}
+
+	// The phase-split read before the claim runs next to the preparation
+	// above; it holds the claim back only if it has answered and disagrees
+	// (spec section 5.2).
+	if !a.rounds.ClaimAllowed(round) {
+		a.logger.Debug("not claiming: the round structure check disagrees", "round", round)
+		return nil
 	}
 
 	txHash, err := a.claim(ctx, round, proofs)
@@ -667,6 +729,13 @@ func (a *Agent) handleSample(ctx context.Context, round uint64) (bool, error) {
 	// committed still reveals and claims.
 	if !a.IsEnabled() {
 		a.logger.Info("skipping sample because redistribution is disabled", "round", round)
+		return false, nil
+	}
+
+	// a confirmed round-structure disagreement stops play for the run
+	// (#903): a sample it could never commit is not taken
+	if a.rounds.Stopped() {
+		a.logger.Info("skipping sample: the contracts' round structure disagrees with the node's", "round", round)
 		return false, nil
 	}
 
@@ -816,7 +885,8 @@ func (a *Agent) makeSample(ctx context.Context, committedDepth uint8) (SampleDat
 
 func (a *Agent) minBatchBalance() *big.Int {
 	cs := a.chainStateGetter.GetChainState()
-	nextRoundBlockNumber := ((a.state.currentBlock() / a.blocksPerRound) + 2) * a.blocksPerRound
+	l := a.rounds.Length()
+	nextRoundBlockNumber := ((a.state.currentBlock() / l) + 2) * l
 	difference := nextRoundBlockNumber - cs.Block
 	minBalance := new(big.Int).Add(cs.TotalAmount, new(big.Int).Mul(cs.CurrentPrice, big.NewInt(int64(difference))))
 
@@ -824,7 +894,8 @@ func (a *Agent) minBatchBalance() *big.Int {
 }
 
 func (a *Agent) getPreviousRoundTime(ctx context.Context) (time.Duration, error) {
-	previousRoundBlockNumber := ((a.state.currentBlock() / a.blocksPerRound) - 1) * a.blocksPerRound
+	l := a.rounds.Length()
+	previousRoundBlockNumber := ((a.state.currentBlock() / l) - 1) * l
 
 	a.metrics.BackendCalls.Inc()
 	timeLimiterBlock, err := a.backend.HeaderByNumber(ctx, new(big.Int).SetUint64(previousRoundBlockNumber))
@@ -853,7 +924,7 @@ func (a *Agent) commit(ctx context.Context, sample SampleData, round uint64) err
 	// The key is stored, with a synced write, before the commit is sent:
 	// a mined commit without its key can never be revealed.
 	if err := a.revealer.beginCommit(round, key); err != nil {
-		if errors.Is(err, errCommitRefused) || errors.Is(err, errAlreadyCommitted) {
+		if errors.Is(err, errCommitRefused) || errors.Is(err, errAlreadyCommitted) || errors.Is(err, errRoundLengthUnknown) {
 			a.logger.Info("not committing", "round", round, "reason", err)
 			return errSkipCommit
 		}
