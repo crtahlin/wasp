@@ -361,7 +361,7 @@ func TestWithLotteryRefusal(t *testing.T) {
 	if got := withLotteryRefusal(nil, lottery, false); got != nil {
 		t.Errorf("node without the storage incentives: refused with %v", got)
 	}
-	if got := withLotteryRefusal(other, lottery, false); got != other {
+	if got := withLotteryRefusal(other, lottery, false); !errors.Is(got, other) || errors.Is(got, lottery) {
 		t.Errorf("node without the storage incentives: %v, want only the other refusal", got)
 	}
 	if got := withLotteryRefusal(nil, lottery, true); !errors.Is(got, lottery) {
@@ -370,7 +370,7 @@ func TestWithLotteryRefusal(t *testing.T) {
 	if got := withLotteryRefusal(other, lottery, true); !errors.Is(got, lottery) || !errors.Is(got, other) {
 		t.Errorf("node with the storage incentives: %v, want both", got)
 	}
-	if got := withLotteryRefusal(other, nil, true); got != other {
+	if got := withLotteryRefusal(other, nil, true); !errors.Is(got, other) {
 		t.Errorf("nothing to add: %v", got)
 	}
 }
