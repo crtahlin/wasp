@@ -95,12 +95,7 @@ func ValidateRoundCounts(l, phaseCheckBlocks, cancelAt uint64) error {
 		errs = append(errs, fmt.Errorf("commitRoundAttempts %d: its %d waits must end before the last block a commit succeeds in, L/4-%d, for %d-block rounds", commitRoundAttempts, commitRoundAttempts-1, lastCommitBlockOffset, l))
 	}
 	below("storage-incentives.reveal-guard.cancel-at-remaining-blocks", cancelAt, quarter, "L/4")
-	if cancelAt <= minCancelMarginBlocks {
-		errs = append(errs, fmt.Errorf("storage-incentives.reveal-guard.cancel-at-remaining-blocks %d must be above %d (minCancelMarginBlocks)", cancelAt, minCancelMarginBlocks))
-	}
-	if phaseCheckBlocks == 0 {
-		errs = append(errs, errors.New("storage-incentives.phase-check-blocks must be at least 1"))
-	}
+	errs = append(errs, fixedCountErrors(phaseCheckBlocks, cancelAt)...)
 	if limit, ok := phaseCheckBound(l); ok && phaseCheckBlocks > limit {
 		errs = append(errs, fmt.Errorf("storage-incentives.phase-check-blocks %d must be at most L/4-%d (%d) for %d-block rounds, or the reveal phase could be missed", phaseCheckBlocks, revealLastChanceBlocks+revealStepBlocks, limit, l))
 	}
@@ -108,6 +103,30 @@ func ValidateRoundCounts(l, phaseCheckBlocks, cancelAt uint64) error {
 		return nil
 	}
 	return fmt.Errorf("%w: %w", ErrRoundCounts, errors.Join(errs...))
+}
+
+// ValidateFixedCounts checks the bounds of the two configured counts that
+// do not depend on the round length: cancelAt must be above
+// minCancelMarginBlocks, and phaseCheckBlocks at least 1. A node checks
+// them at start whether its round length is stated or learned (auto);
+// ValidateRoundCounts checks them too.
+func ValidateFixedCounts(phaseCheckBlocks, cancelAt uint64) error {
+	errs := fixedCountErrors(phaseCheckBlocks, cancelAt)
+	if len(errs) == 0 {
+		return nil
+	}
+	return fmt.Errorf("%w: %w", ErrRoundCounts, errors.Join(errs...))
+}
+
+func fixedCountErrors(phaseCheckBlocks, cancelAt uint64) []error {
+	var errs []error
+	if cancelAt <= minCancelMarginBlocks {
+		errs = append(errs, fmt.Errorf("storage-incentives.reveal-guard.cancel-at-remaining-blocks %d must be above %d (minCancelMarginBlocks)", cancelAt, minCancelMarginBlocks))
+	}
+	if phaseCheckBlocks == 0 {
+		errs = append(errs, errors.New("storage-incentives.phase-check-blocks must be at least 1"))
+	}
+	return errs
 }
 
 // phaseCheckBound is the largest phase-check interval in blocks that still

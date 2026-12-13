@@ -2409,17 +2409,22 @@ func planLottery(in lotteryInputs) lotteryPlan {
 	p := lotteryPlan{refusal: in.pending, startEarlyReveal: true}
 	p.startupLength = startupRoundLength(in.persisted, in.havePersisted)
 	si := in.profile.StorageIncentives
-	if !si.Auto {
+	// The block counts inside a phase must fit a stated length (spec
+	// sections 5.1 and 5.5). A learned length is checked against them when
+	// it is learned; the bounds that do not depend on the length are
+	// checked at start in either case.
+	var countsErr error
+	if si.Auto {
+		countsErr = storageincentives.ValidateFixedCounts(si.PhaseCheckBlocks, si.CancelAtRemainingBlocks)
+	} else {
 		p.roundLength = si.BlocksPerRound
-		// The block counts inside a phase must fit a stated length (spec
-		// sections 5.1 and 5.5). A learned length is checked when it is
-		// learned.
-		if err := storageincentives.ValidateRoundCounts(si.BlocksPerRound, si.PhaseCheckBlocks, si.CancelAtRemainingBlocks); err != nil {
-			if in.owed {
-				err = fmt.Errorf("%w; a reveal is owed for round %d and must be mined by block %d", err, in.owedRound, storageincentives.LastRevealBlock(in.owedRound, p.startupLength))
-			}
-			p.refusal = errors.Join(p.refusal, fmt.Errorf("chain profile: %w", err))
+		countsErr = storageincentives.ValidateRoundCounts(si.BlocksPerRound, si.PhaseCheckBlocks, si.CancelAtRemainingBlocks)
+	}
+	if countsErr != nil {
+		if in.owed {
+			countsErr = fmt.Errorf("%w; a reveal is owed for round %d and must be mined by block %d", countsErr, in.owedRound, storageincentives.LastRevealBlock(in.owedRound, p.startupLength))
 		}
+		p.refusal = errors.Join(p.refusal, fmt.Errorf("chain profile: %w", countsErr))
 	}
 	refused := p.refusal != nil
 

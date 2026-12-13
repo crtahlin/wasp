@@ -308,11 +308,17 @@
 ## gnosis-eez and ethereum. Raising it notices a new phase later, losing up to
 ## that many blocks of each phase and of the sampling window; above L/4 - 7
 ## (31 at 152, 12 at 76) the reveal phase could be missed and the stake
-## frozen, so such a value is refused. Lowering it checks more often; with
-## block-sync-interval below it, each check can fetch a header, which costs
-## the RPC provider. The profile key
-## storage-incentives.reveal-guard.cancel-at-remaining-blocks (20) must be
+## frozen. Lowering it checks more often; with block-sync-interval below it,
+## each check can fetch a header, which costs the RPC provider. The profile
+## key storage-incentives.reveal-guard.cancel-at-remaining-blocks (20) must be
 ## above 4 and below L/4; 76-block rounds need a smaller value, such as 10.
+## On a node that runs the storage incentives, the bounds that do not depend
+## on L (phase-check-blocks at least 1, cancel-at-remaining-blocks above 4)
+## are refused at start whether the length is stated or auto; the bounds
+## that depend on L (phase-check-blocks at most L/4 - 7, cancel-at-remaining-
+## blocks below L/4) are refused at start for a stated length, and stop the
+## node playing when auto learns a length they do not fit. A refusal is
+## raised after any owed reveal has been sent.
 # storage-incentives-phase-check-blocks: 5
 
 ## wait, on a stop, for a pending storage-lottery reveal (default true).

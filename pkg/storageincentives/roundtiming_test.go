@@ -182,3 +182,28 @@ func TestLastRevealBlock(t *testing.T) {
 		}
 	}
 }
+
+// TestValidateFixedCounts: the bounds that do not depend on the round
+// length, checked at start also with auto.
+func TestValidateFixedCounts(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		check, cancelAt uint64
+		wantIn          string
+	}{
+		{5, 20, ""},
+		{1, 5, ""},
+		{40, 300, ""}, // the L-dependent bounds are not checked here
+		{5, 4, "must be above 4"},
+		{0, 20, "at least 1"},
+	} {
+		err := ValidateFixedCounts(tc.check, tc.cancelAt)
+		switch {
+		case tc.wantIn == "" && err != nil:
+			t.Errorf("%d, %d: %v", tc.check, tc.cancelAt, err)
+		case tc.wantIn != "" && (err == nil || !strings.Contains(err.Error(), tc.wantIn) || !errors.Is(err, ErrRoundCounts)):
+			t.Errorf("%d, %d: %v, want %q", tc.check, tc.cancelAt, err, tc.wantIn)
+		}
+	}
+}

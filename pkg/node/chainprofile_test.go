@@ -223,6 +223,13 @@ func TestPlanLottery(t *testing.T) {
 	shortFits.StorageIncentives.CancelAtRemainingBlocks = 10
 	shortSlowCheck := shortFits
 	shortSlowCheck.StorageIncentives.PhaseCheckBlocks = 13
+	autoNoMargin := auto
+	autoNoMargin.StorageIncentives.CancelAtRemainingBlocks = 4
+	autoNoCheck := auto
+	autoNoCheck.StorageIncentives.PhaseCheckBlocks = 0
+	autoLargeCounts := auto
+	autoLargeCounts.StorageIncentives.CancelAtRemainingBlocks = 30
+	autoLargeCounts.StorageIncentives.PhaseCheckBlocks = 40
 	fallback := chainprofile.ForNetworkID(1, 0)
 	persistedAddr := common.HexToAddress("0x8000000000000000000000000000000000000002")
 	persisted := storageincentives.ChainState{RoundLength: 76, ChainID: 777, RedistributionAddress: persistedAddr}
@@ -264,6 +271,29 @@ func TestPlanLottery(t *testing.T) {
 			in:            lotteryInputs{profile: auto, fallback: &fallback, chainID: 12345, persisted: persisted, havePersisted: true},
 			contract:      local.Contracts.Redistribution,
 			startupLength: 76,
+			start:         true,
+		},
+		{
+			name:          "auto with cancel-at 4 refuses: a bound that does not depend on the length",
+			in:            lotteryInputs{profile: autoNoMargin, fallback: &fallback, chainID: 12345},
+			contract:      config.Mainnet.RedistributionAddress,
+			startupLength: 152,
+			start:         true,
+			refusal:       []string{"cancel-at-remaining-blocks 4 must be above 4"},
+		},
+		{
+			name:          "auto with a phase check of 0 blocks refuses",
+			in:            lotteryInputs{profile: autoNoCheck, fallback: &fallback, chainID: 12345},
+			contract:      config.Mainnet.RedistributionAddress,
+			startupLength: 152,
+			start:         true,
+			refusal:       []string{"phase-check-blocks must be at least 1"},
+		},
+		{
+			name:          "auto with counts only a short round would refuse starts: they are checked when the length is learned",
+			in:            lotteryInputs{profile: autoLargeCounts, fallback: &fallback, chainID: 12345},
+			contract:      local.Contracts.Redistribution,
+			startupLength: 152,
 			start:         true,
 		},
 		{
