@@ -52,6 +52,7 @@ func runStartChecks(ctx context.Context, logger log.Logger, backend chaincheck.B
 		BlockTime:         explicitBlockTime,
 		BlockTimeExplicit: explicit,
 		RefuseFactor:      profile.BlockTime.RefuseFactor,
+		MaxHeadAge:        maxDelay,
 		Logger:            logger,
 		Failures:          failures,
 	})
@@ -130,6 +131,16 @@ func (s *overlayCheckedStaking) WithdrawStake(ctx context.Context) (common.Hash,
 	h, err := s.Contract.WithdrawStake(ctx)
 	s.changed(err)
 	return h, err
+}
+
+// UpdateHeight sends manageStake with the node's overlay nonce when the
+// height changed, so it is a stake change too.
+func (s *overlayCheckedStaking) UpdateHeight(ctx context.Context) (common.Hash, bool, error) {
+	h, updated, err := s.Contract.UpdateHeight(ctx)
+	if updated {
+		s.changed(err)
+	}
+	return h, updated, err
 }
 
 func (s *overlayCheckedStaking) MigrateStake(ctx context.Context) (common.Hash, error) {

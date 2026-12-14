@@ -533,12 +533,7 @@ func NewBee(
 	// the chain checks' shared counter, registered once with the API's
 	// metrics (#907)
 	checkFailures := chaincheck.NewFailures()
-	var (
-		startChecks startCheckReport
-		// measuredBlockTime is check 12's measurement, 0 when it did not
-		// run; it bounds the reveal wait of a refused start
-		measuredBlockTime time.Duration
-	)
+	var startChecks startCheckReport
 
 	if err := validatePublicAddress(o.NATAddr); err != nil {
 		return nil, fmt.Errorf("invalid NAT address %s: %w", o.NATAddr, err)
@@ -914,25 +909,13 @@ func NewBee(
 		}
 	}
 
-	// Checks 9, 12, 2 and 3 at start (spec section 12), after the early
-	// reveal has started, as every start refusal. Skipped when the start
-	// is refused already, as checks 4 and 6 are.
-	if pending == nil && chainEnabled {
-		cctx, cancel := context.WithTimeout(ctx, startChecksTimeout)
-		res, err := runStartChecks(cctx, logger, chainBackend, chainCfg, *profile, o.BlockTime, o.BlockTimeSet, runsLottery, checkFailures)
-		cancel()
-		startChecks.add(res)
-		measuredBlockTime = res.MeasuredBlockTime
-		pending = err
-	}
-
 	// A refused start is raised here, after the early reveal has started;
 	// the build error's shutdown waits for the reveal. The wait is bounded
 	// with at least the network's default block time, since the configured
 	// one may be what was refused (spec section 12).
 	if pending != nil {
 		if revealer != nil {
-			revealer.SetMinWaitBlockTime(refusalWaitBlockTime(o.BlockTime, chainprofile.NetworkBlockTime(networkID), measuredBlockTime))
+			revealer.SetMinWaitBlockTime(max(o.BlockTime, chainprofile.NetworkBlockTime(networkID)))
 		}
 		return nil, pending
 	}
@@ -1030,6 +1013,25 @@ func NewBee(
 			if err != nil {
 				return nil, fmt.Errorf("waiting backend sync: %w", err)
 			}
+		}
+	}
+
+	// Checks 9, 12, 2 and 3 at start (spec section 12). They run after the
+	// early reveal has started, as every start refusal, and after the wait
+	// for a syncing endpoint, so that a head still below the EIP-1559 fork
+	// or the contracts' deployment is not taken for a wrong profile. A
+	// refusal goes through the build error's shutdown, which waits for an
+	// owed reveal, bounded as above.
+	if chainEnabled {
+		cctx, cancel := context.WithTimeout(ctx, startChecksTimeout)
+		res, err := runStartChecks(cctx, logger, chainBackend, chainCfg, *profile, o.BlockTime, o.BlockTimeSet, runsLottery, checkFailures)
+		cancel()
+		startChecks.add(res)
+		if err != nil {
+			if revealer != nil {
+				revealer.SetMinWaitBlockTime(refusalWaitBlockTime(o.BlockTime, chainprofile.NetworkBlockTime(networkID), res.MeasuredBlockTime))
+			}
+			return nil, err
 		}
 	}
 

@@ -33,10 +33,12 @@ import (
 type codeRecorder struct {
 	mu    sync.Mutex
 	asked []common.Address
+	// headAge is how old the latest header is
+	headAge time.Duration
 }
 
 func (c *codeRecorder) HeaderByNumber(context.Context, *big.Int) (*types.Header, error) {
-	return &types.Header{Number: big.NewInt(1000), Time: 5000, BaseFee: big.NewInt(1)}, nil
+	return &types.Header{Number: big.NewInt(1000), Time: uint64(time.Now().Add(-c.headAge).Unix()), BaseFee: big.NewInt(1)}, nil
 }
 
 func (c *codeRecorder) CodeAt(_ context.Context, a common.Address, _ *big.Int) ([]byte, error) {
@@ -136,6 +138,10 @@ func TestOverlayCheckedStaking(t *testing.T) {
 
 	overlay := common.HexToHash("0xabc")
 	failDeposit := false
+	var (
+		heightUpdated bool
+		heightErr     error
+	)
 	inner := stakingmock.New(
 		stakingmock.WithDepositStake(func(context.Context, *big.Int) (common.Hash, error) {
 			if failDeposit {
@@ -145,6 +151,9 @@ func TestOverlayCheckedStaking(t *testing.T) {
 		}),
 		stakingmock.WithWithdrawStake(func(context.Context) (common.Hash, error) { return common.Hash{2}, nil }),
 		stakingmock.WithMigrateStake(func(context.Context) (common.Hash, error) { return common.Hash{3}, nil }),
+		stakingmock.WithUpdateHeight(func(context.Context) (common.Hash, bool, error) {
+			return common.Hash{4}, heightUpdated, heightErr
+		}),
 	)
 	reads := &overlayReads{value: overlay}
 	check := chaincheck.NewOverlayCheck(reads, common.HexToAddress("0x5"), abiutil.MustParseABI(config.Mainnet.StakingABI), common.HexToAddress("0x6"), overlay.Bytes(), log.Noop, nil)
@@ -169,6 +178,23 @@ func TestOverlayCheckedStaking(t *testing.T) {
 		{"overlay change", func() error { _, err := s.ChangeStakeOverlay(ctx, common.Hash{9}); return err }, true},
 		{"withdraw", func() error { _, err := s.WithdrawStake(ctx); return err }, true},
 		{"migrate", func() error { _, err := s.MigrateStake(ctx); return err }, true},
+		{"height unchanged", func() error {
+			heightUpdated, heightErr = false, nil
+			_, _, err := s.UpdateHeight(ctx)
+			return err
+		}, false},
+		{"height update failed", func() error {
+			heightUpdated, heightErr = true, errors.New("reverted")
+			if _, _, err := s.UpdateHeight(ctx); err == nil {
+				return errors.New("the height update did not fail")
+			}
+			return nil
+		}, false},
+		{"height updated", func() error {
+			heightUpdated, heightErr = true, nil
+			_, _, err := s.UpdateHeight(ctx)
+			return err
+		}, true},
 	}
 	for _, st := range steps {
 		before := reads.count()
@@ -288,7 +314,6 @@ func TestNewBeeWiresChainChecks(t *testing.T) {
 		"Failures: checkFailures,",
 		"listener.WithCheckFailures(checkFailures)",
 		"runStartChecks(cctx, logger, chainBackend, chainCfg, *profile, o.BlockTime, o.BlockTimeSet, runsLottery, checkFailures)",
-		"measuredBlockTime = res.MeasuredBlockTime",
 		"if errors.Is(err, ErrWrongNetwork) || chainRefusal != nil { checkFailures.Fail(chaincheck.ChainID) }",
 		"agent.SetSampleBudgetWarning(profile.StorageIncentives.SampleBudgetWarning)",
 	} {
@@ -339,5 +364,69 @@ func TestWrongNetworkError(t *testing.T) {
 	_, err := AcceptedChains{Profile: 100, NetworkPreset: 100}.classify(5)
 	if !errors.Is(err, ErrWrongNetwork) || err.Error() != "connected to wrong network: expected chain id 100, got 5" {
 		t.Fatalf("got %v", err)
+	}
+}
+
+// The start checks run after the early reveal has started and after the
+// wait for a syncing endpoint, so that a head below the EIP-1559 fork or
+// the contracts' deployment is not refused as a wrong profile; a refusal
+// is returned from their own block, with the reveal wait bounded by the
+// measured block time too. A source-order check: a node build needs a
+// chain endpoint and is not run in unit tests.
+func TestStartChecksAfterSyncWait(t *testing.T) {
+	t.Parallel()
+
+	body, render := newBeeBody(t)
+	index := func(pred func(ast.Stmt) bool) int {
+		for i, st := range body {
+			if pred(st) {
+				return i
+			}
+		}
+		return -1
+	}
+	reveal := index(func(st ast.Stmt) bool {
+		ifs, ok := st.(*ast.IfStmt)
+		return ok && render(ifs.Cond) == "runsLottery" && strings.Contains(render(ifs.Body), "b.startRevealer")
+	})
+	synced := index(func(st ast.Stmt) bool {
+		return strings.Contains(render(st), "transaction.WaitSynced(")
+	})
+	checks := index(func(st ast.Stmt) bool {
+		return strings.Contains(render(st), "runStartChecks(")
+	})
+	if reveal < 0 || synced < 0 || checks < 0 {
+		t.Fatalf("statements not found: reveal %d, sync wait %d, start checks %d", reveal, synced, checks)
+	}
+	if reveal >= synced || synced >= checks {
+		t.Fatalf("order: early reveal %d, sync wait %d, start checks %d; want the start checks after both", reveal, synced, checks)
+	}
+	b := strings.Join(strings.Fields(render(body[checks])), " ")
+	for _, want := range []string{
+		"revealer.SetMinWaitBlockTime(refusalWaitBlockTime(o.BlockTime, chainprofile.NetworkBlockTime(networkID), res.MeasuredBlockTime))",
+		"return nil, err",
+	} {
+		if !strings.Contains(b, want) {
+			t.Errorf("the start checks block does not contain %q:\n%s", want, render(body[checks]))
+		}
+	}
+}
+
+// An endpoint whose head is older than the sync bound (maxDelay) is still
+// syncing: its head can be below the contracts' deployment, so the
+// missing code there refuses nothing, and every check is not read.
+func TestRunStartChecksOnSyncingEndpoint(t *testing.T) {
+	t.Parallel()
+
+	b := &codeRecorder{headAge: 2 * maxDelay}
+	res, err := runStartChecks(t.Context(), log.Noop, b, config.Mainnet, chainprofile.Gnosis(), 0, false, true, chaincheck.NewFailures())
+	if err != nil {
+		t.Fatalf("a syncing endpoint refused the start: %v", err)
+	}
+	if len(res.Passed) != 0 || strings.Join(res.NotRead, ",") != "contracts,contract-links,fee-model" {
+		t.Fatalf("passed %v, not read %v", res.Passed, res.NotRead)
+	}
+	if len(b.asked) != 0 {
+		t.Fatalf("code read at %v on a syncing endpoint", b.asked)
 	}
 }
