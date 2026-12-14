@@ -835,6 +835,7 @@ func NewBee(
 	)
 	runsLottery := o.FullNodeMode && !o.BootnodeMode && o.EnableStorageIncentives
 	pending = withLotteryRefusal(pending, o.ChainProfileLotteryRefusal, runsLottery)
+	clearHighestHeadOnResync(logger, stateStore, o.Resync)
 	if runsLottery {
 		// the token service comes after the chain sync wait; the agent
 		// sets it on the state
@@ -868,6 +869,12 @@ func NewBee(
 		roundTracker = newRoundTracker(logger, profile.StorageIncentives, plan.roundLength, chainBackend, blockTime, o.BlockSyncInterval, revealer,
 			redistribution.NewRoundReader(transactionService, redistributionContractAddress, abiutil.MustParseABI(chainCfg.RedistributionABI), profile.Contracts.StoragePriceOracle))
 		revealer.UseRoundTracker(roundTracker)
+		revealer.UseBlockOrder(storageincentives.NewBlockOrder(storageincentives.BlockOrderOptions{
+			Store:     stateStore,
+			BlockTime: blockTime,
+			Length:    roundTracker.Length,
+			Logger:    logger,
+		}))
 		if plan.startEarlyReveal {
 			b.startRevealer(revealer, o.StopWaitForReveal)
 		} else {
@@ -1408,13 +1415,7 @@ func NewBee(
 			case blockErr != nil:
 				logger.Warning("could not verify block height against stored chainstate", "error", blockErr)
 			case cs.Block > blockHeight:
-				return nil, fmt.Errorf(
-					"blockchain-rpc-endpoint reports block %d after %d checks, but the local batch store has already synced past it to block %d. "+
-						"This means the RPC endpoint is now serving a different chain than it was on a previous run. "+
-						"Confirm that blockchain-rpc-endpoint points to the correct network (compare its eth_chainId and current block height against a second, trusted endpoint). "+
-						"Once the RPC is correct, restart with --resync to rebuild the batch store from the right chain",
-					blockHeight, startupBlockHeightChecks, cs.Block,
-				)
+				return nil, postageAheadOfHeadError(blockHeight, startupBlockHeightChecks, cs.Block)
 			}
 		}
 
@@ -2382,6 +2383,34 @@ type lotteryInputs struct {
 	owed      bool
 }
 
+// postageAheadOfHeadError is the start-up refusal when the stored postage
+// block is ahead of the chain head: a wrong endpoint or a renumbering of
+// the chain (spec section 7).
+func postageAheadOfHeadError(blockHeight uint64, checks int, stored uint64) error {
+	return fmt.Errorf(
+		"blockchain-rpc-endpoint reports block %d after %d checks, but the local batch store has already synced past it to block %d. "+
+			"Either the RPC endpoint is now serving a different chain than it was on a previous run, or the chain's block numbers were renumbered (they restarted or stepped back). "+
+			"Confirm that blockchain-rpc-endpoint points to the correct network (compare its eth_chainId and current block height against a second, trusted endpoint). "+
+			"Once the RPC is correct, or after a renumbering, restart with --resync to rebuild the batch store from the chain as it is now; --resync also clears the highest block the storage lottery has seen, and keeps its round data",
+		blockHeight, checks, stored,
+	)
+}
+
+// clearHighestHeadOnResync clears the storage lottery's record of the
+// highest head seen when the node starts with --resync, and nothing else
+// of its state: the round data holds the commit keys an owed reveal needs
+// (spec section 7, "Recovery after a confirmed renumbering"). A failure is
+// logged: the record then stays, and the node does not play until the
+// heads are back at it.
+func clearHighestHeadOnResync(logger log.Logger, store storage.StateStorer, resync bool) {
+	if !resync {
+		return
+	}
+	if err := storageincentives.ClearHighestHead(store); err != nil {
+		logger.Error(err, "resync: the storage lottery's highest head seen was not cleared")
+	}
+}
+
 // lotteryPlan is how NewBee sets up the storage lottery.
 type lotteryPlan struct {
 	// roundLength is the stated round length, 0 with auto.
@@ -2488,6 +2517,7 @@ func newRoundTracker(logger log.Logger, si chainprofile.StorageIncentives, state
 			if h == nil || h.Number == nil {
 				return 0, errors.New("latest block header unavailable")
 			}
+			revealer.ObserveHead(h.Number.Uint64())
 			return h.Number.Uint64(), nil
 		},
 		BlockTime:        blockTime,

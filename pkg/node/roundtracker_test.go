@@ -132,3 +132,36 @@ func TestNewRoundTrackerWiring(t *testing.T) {
 		}
 	})
 }
+
+// TestRoundTrackerHeadsReachBlockOrder: every real head the round tracker
+// reads goes to the block order check (#912), which raises its record
+// from a confirmed head.
+func TestRoundTrackerHeadsReachBlockOrder(t *testing.T) {
+	t.Parallel()
+
+	blockTime := func() time.Duration { return time.Second }
+	var head atomic.Uint64
+	backend := backendmock.New(backendmock.WithHeaderbyNumberFunc(func(context.Context, *big.Int) (*types.Header, error) {
+		return &types.Header{Number: new(big.Int).SetUint64(head.Load())}, nil
+	}))
+	store := mock.NewStateStore()
+	state, err := storageincentives.NewRedistributionState(log.Noop, common.Address{}, store, nil, transactionmock.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := storageincentives.NewRevealer(state, nil, transactionmock.New(), backend, blockTime, 152, log.Noop)
+	bo := storageincentives.NewBlockOrder(storageincentives.BlockOrderOptions{Store: store, BlockTime: blockTime})
+	r.UseBlockOrder(bo)
+	si := chainprofile.StorageIncentives{BlocksPerRound: 152, PhaseCheckBlocks: 5, CancelAtRemainingBlocks: 20}
+	tr := newRoundTracker(log.Noop, si, 152, backend, blockTime, 10, r, contractsOfLength(152))
+
+	for _, h := range []uint64{1520, 1525} {
+		head.Store(h)
+		if err := tr.CheckAtStart(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if rec, ok := bo.Highest(); !ok || rec != 1520 {
+		t.Fatalf("record %d %v, want 1520 from the tracker's heads", rec, ok)
+	}
+}
