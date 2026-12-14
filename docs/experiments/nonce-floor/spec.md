@@ -29,50 +29,64 @@ One run. The cause below is read from the code; the run shows its effect.
 
 Nothing else remembers that nonce N is used. Upstream `v2.8.3` has the same shape (`pkg/transaction/transaction.go:386-400`: `PendingNonceAt`, then the filtered pending list); not checked by running it.
 
-**How often:** whenever the active endpoint lags behind the node's own last mined transaction at the moment of a send. With several endpoints, failover reduces how long a lagging endpoint stays active (`rpc.max-block-lag`, 8 blocks), but the nonce is read from whichever endpoint is active, and a lag of fewer than 8 blocks is enough when the last transaction is that recent.
+**How often:** whenever the active endpoint lags behind the node's own last mined transaction at the moment of a send. With several endpoints, failover drops an endpoint that lags more than `rpc.max-block-lag` blocks (8 by default, `pkg/transaction/failover/failover.go:53`; 20 in the `gnosis-eez` preset and 4 in `ethereum`, `pkg/chainprofile/presets.go`), but the nonce is read from whichever endpoint is active, and a smaller lag is enough when the node's last transaction is that recent.
+
+**`nextNonce` is the only place a new nonce is chosen.** Every other send reuses the nonce of a stored transaction: `ReplaceTransaction` (`transaction.go:889`), `CancelTransaction` (`transaction.go:1005`, at the stored transaction's nonce), `cancelAtNonce` (`pkg/transaction/cancelreveal.go:155`), the watchdog's `replaceWithin` (`watchdog.go:352`), and resends of stored signed bytes. So a floor applied in `nextNonce` covers every new send.
 
 ## Hypothesis
 
-If the node keeps, in its own state, the lowest nonce it may still use (the **nonce floor**: one above the highest nonce of its own transactions that it saw mined and settled), and never signs below it, then a lagging endpoint cannot make it reuse a nonce. An owed reveal sent while the endpoint lags then gets the next free nonce. Whether it is mined still depends on the endpoint passing it on: on the local test chain the lagging endpoint is a proxy in front of the real chain, so it does; a real client that is behind may hold a transaction whose nonce is ahead of its own view as not yet executable and not pass it on (depends on the client, not checked). With several endpoints the send also goes to the others (`docs/experiments/send-everywhere/spec.md`). This change removes the certain failure (a reused nonce is refused everywhere); it does not make one lagging endpoint enough.
+If the node keeps, in its own state, the lowest nonce it may still use (the **nonce floor**: one above the highest nonce it knows is used by its own transactions), and never signs a new transaction below it, then a lagging endpoint cannot make it reuse a nonce. An owed reveal sent while the endpoint lags then gets the next free nonce. Whether it is mined still depends on the endpoint passing it on: on the local test chain the lagging endpoint is a proxy in front of the real chain, so it does; a real client that is behind may hold a transaction whose nonce is ahead of its own view as not yet executable and not pass it on (depends on the client, not checked). With several endpoints the send also goes to the others (`docs/experiments/send-everywhere/spec.md`). This change removes the certain failure (a reused nonce is refused everywhere); it does not make one lagging endpoint enough.
 
 ## Design
 
 ### 1. The nonce floor
 
-A new state-store key, `transaction_nonce_floor`, holds one number. It only ever rises.
+A new state-store key, `transaction_nonce_floor`, holds one number. It only ever rises, except through the explicit reset of section 4.
 
-It is raised at the two places that delete a settled pending entry, `keptPending` and the watchdog check. When an entry is deleted because its nonce is below the chain nonce **and** the entry is marked `Mined`, the floor becomes `max(floor, entry nonce + 1)`. The write is a synced write (`PutSync`) done before the entry is deleted, so a crash between the two cannot lose the nonce.
+It is raised to `max(floor, N + 1)` for a transaction at nonce N in **every place where the node learns that N is used**:
 
-Both conditions are required. `Mined` is the node's own evidence: it received the transaction's receipt. The chain nonce past the entry is the endpoint's agreement. An entry deleted without `Mined` (a transaction replaced at its nonce, or mined while the node was stopped) does not raise the floor; the chain nonce covered it at that moment, and the case below does not need it.
+1. **Its own receipt.** In `waitForPendingTx` (`transaction.go:567-577`), when `WaitForReceipt` returns without error (the transaction, or a replacement at its nonce, was mined), whether or not the pending entry still exists. This is the node's own evidence and the primary source.
+2. **A settled entry is deleted.** At both places that delete a pending entry because its nonce is below the chain nonce, `keptPending` (`pkg/transaction/pending.go:89-94`) and the watchdog check (`pkg/transaction/watchdog.go:161-169`), **whether or not the entry is marked `Mined`**. Deleting the entry already relies on the endpoint's statement that N is used; the floor records that same statement instead of forgetting it.
+
+Source 2 is what covers the two paths where source 1 comes too late or not at all:
+
+- **A restart.** `waitForAllPendingTx` calls `keptPending` before any wait is started (`transaction.go:427-438`), so a commit mined while the node was stopped, or one whose `Mined` mark was not yet written, is deleted at start. Without source 2 nothing would remember its nonce, and a lagging endpoint after the restart would cause the #934 failure in exactly the restart-then-reveal path that `docs/experiments/reveal-owed/spec.md` exists for.
+- **A race.** The monitor delivers receipts on its own polling loop (`pkg/transaction/monitor.go:159-171`), and `keptPending` or the watchdog can see the chain nonce past N and delete the entry first.
+
+The write is a synced write (`PutSync`). At the deletion sites it is done before the entry is deleted, so a crash between the two leaves the entry with the floor already raised, which is harmless.
+
+**One lock.** Raising the floor is a read, a maximum and a write, and its callers run concurrently: `keptPending` under the service lock (`t.lock`, from `nextNonce`), the watchdog without it (it never holds `t.lock` while it sends), and `waitForPendingTx` on its own goroutine. A dedicated mutex guards the read, the maximum and the write, and `nextNonce` reads the floor under it, so a lower value can never overwrite a higher one.
 
 ### 2. `nextNonce`
 
 `nextNonce` returns `max(PendingNonceAt, floor, every kept pending nonce + 1)`.
 
-When `PendingNonceAt` is below the floor, the node logs one warning per episode naming the endpoint, its pending nonce and the floor ("the active endpoint's pending nonce is below a nonce this node saw mined; the endpoint is probably behind the chain"), and counts it in `bee_transaction_nonce_below_floor_total`. The episode ends when the endpoint's pending nonce is at or above the floor again.
+While `PendingNonceAt` is below the floor, the node logs a warning naming the endpoint, its pending nonce and the floor ("the active endpoint's pending nonce is below a nonce this node knows is used; the endpoint is probably behind the chain"): once when it starts, and again at most every 10 minutes while it lasts, so a lasting gap (section 4) stays visible. Every send in that state counts in `bee_transaction_nonce_below_floor_total`.
 
 ### 3. What does not change
 
 - With an endpoint that is not behind, `PendingNonceAt` is at or above the floor, so every nonce is the same as today.
-- `keptPending`'s deletion rule, the watchdog, cancellations (`CancelTransaction` reads `NonceAt` directly, `transaction.go:954`) and replacements (they reuse the stored nonce) are unchanged.
+- `keptPending`'s deletion rule, the watchdog, replacements and cancellations are unchanged; they reuse stored nonces (see Problem).
 - No new RPC call: the floor is read from the state store.
 
-### 4. Remaining risk: a reorganisation deeper than the settle point
+### 4. Remaining risk: a reorganisation that drops a used nonce
 
-If a transaction that raised the floor is later removed by a reorganisation **and** dropped from every pool, the floor is one above a nonce that is free again. The node's next transaction then waits behind the missing nonce until something fills it. Spec choice: accept it and make it visible, because the alternative (forgetting a mined nonce) is the defect this spec removes:
+Both sources of the floor happen at zero confirmations: a receipt can come from the newest block, and the chain nonce is read at `latest`. So if the block holding a transaction is replaced by a reorganisation **and** the transaction is then dropped from every pool, the floor is one above a nonce that is free again. The node's next transaction then waits behind the missing nonce until something fills it. Spec choice: accept it and make it visible, because the alternative (forgetting a used nonce) is the defect this spec removes. On the chains in scope a transaction removed by a reorganisation normally returns to the pools and is mined again; one that is dropped everywhere is rarer than the lag this fixes (not measured).
 
-- The entry is deleted only once the chain nonce is past it, which already needs the endpoint to have seen it mined; a reorganisation that later drops it from every pool is rarer than the lag this fixes.
-- The warning of section 2 then fires on every send, with both numbers, and the watchdog reports the stuck transaction as today.
-- Recovery: the floor is cleared by `--resync`, next to what that flag already resets, after which `PendingNonceAt` decides as before. `bee db` has no key-delete command today (its subcommands are `info`, `compact`, `validate-pin`, `repair-reserve`, `validate`, `export`, `import`, `nuke`), so no new command is added for one rare case. The DIFFERENCES row says so.
+- It is visible: the warning of section 2 repeats every 10 minutes with both numbers, the counter grows with every send, and the watchdog reports the stuck transaction as today.
+- Recovery: a one-time start setting, `transaction-reset-nonce-floor` (default `false`). When set, the node deletes the floor at start, logs one line with the value it deleted, and continues; the operator removes the setting afterwards. Not `--resync`: the node itself tells operators to use `--resync` after a wrong or renumbered RPC endpoint (`postageAheadOfHeadError`, `pkg/node/node.go`), which is when an endpoint is most likely to be behind, so a postage resync must not silently remove this protection. `bee db` has no key-delete command (its subcommands are `info`, `compact`, `validate-pin`, `repair-reserve`, `validate`, `export`, `import`, `nuke`).
 
 ### 5. Tests (written first; each must fail on `main` where marked)
 
-- A fake backend whose `PendingNonceAt` and `NonceAt` follow the chain, then lag: a transaction mined and settled at nonce N; the endpoint then answers N; the next send uses N+1. **Fails on `main`.**
-- The floor is raised only for an entry that is both below the chain nonce and `Mined`, at both deletion sites (`keptPending`, watchdog). Mutation: raise it for every deleted entry, or for none; a test fails.
-- The floor survives a restart (read from the state store at start) and only rises (a lower value never overwrites it); `--resync` clears it.
-- The synced write happens before the delete (a recording store asserts the order).
+- A fake backend whose `PendingNonceAt` and `NonceAt` follow the chain, then lag: a transaction mined at nonce N, its entry deleted while the endpoint was current; the endpoint then answers N; the next send uses N+1. **Fails on `main`.**
+- **Restart:** a stored pending entry at nonce N, not marked `Mined`, with the chain nonce past N at start; the service starts (the entry is deleted by `waitForAllPendingTx`), the endpoint then lags; the next send uses N+1. **Fails on `main`.**
+- **Race:** the entry is deleted by `keptPending` (and, separately, by the watchdog) before the receipt arrives; the next send with a lagging endpoint uses N+1. **Fails on `main`.**
+- The floor is raised by each source alone (receipt; `keptPending` deletion; watchdog deletion). Mutation: remove any one source; a test fails.
+- Concurrent raises from all three callers never lower the floor (run under `-race`). Mutation: remove the mutex; the test fails or races.
+- The floor survives a restart, only rises, and is deleted at start only with `transaction-reset-nonce-floor`; `--resync` leaves it.
+- The synced write happens before the delete at both deletion sites (a recording store asserts the order).
 - With an endpoint that is not behind, every nonce equals today's (a table over sends, replacements and cancellations).
-- The warning fires once per episode and the counter counts episodes.
+- The warning repeats at most every 10 minutes while the gap lasts; the counter counts sends below the floor.
 
 ## Protocol impact
 
@@ -80,7 +94,7 @@ None. Nonces are between the node and the chain; no message format, protocol ID,
 
 ## Measurement
 
-**The defect, before and after.** The run above, repeated on the local test chain with the change, three runs (rule 7): node committed, its only endpoint made to lag 160 blocks after the commit was settled, the owed reveal must be mined in its reveal phase and the node must not be frozen. On a build without the change the same steps reproduce `nonce too low` (expected in every run; record if not).
+**The defect, before and after.** The run above, repeated on the local test chain with the change, three runs (rule 7): node committed, its only endpoint made to lag 160 blocks after the commit was mined. The lag is longer than a 152-block round, so the reveal reaches its phase through #912's step-back estimate (`pkg/storageincentives/revealer.go`) and goes out through the last-chance send (`revealLastChanceBlocks`), because its estimate at the lagged head reverts; the pass therefore also depends on those two paths. Each run records the reveal's nonce (expected N+1) and whether it was mined in its reveal phase and the node not frozen. On a build without the change the same steps reproduce `nonce too low` (expected in every run; record if not). One further run restarts the node between the commit's mining and the lag, for the restart path.
 
 **Unchanged behaviour.** The bench-1 testnet node, no profile, three rounds against `origin/main` (as the operator decided for the chain-profile pull requests): no `nonce below floor` warning and no difference in sends.
 
@@ -88,14 +102,18 @@ A negative result would be any nonce different from today's with a current endpo
 
 ## Rollout and rollback
 
-Nothing to turn on. A node that runs an earlier release afterwards ignores the key; its nonces are today's.
+Nothing to turn on. A node that runs an earlier release afterwards ignores the key; its nonces are today's. `transaction-reset-nonce-floor` deletes the key on demand.
 
 ## Upstream portability
 
-Bee's `nextNonce` has the same `PendingNonceAt` base and the same deletion of settled entries, so the change ports as is: one state-store key, raised where Bee drops a settled pending transaction. Not tagged `affects-upstream` until the run is repeated with a stock Bee v2.8.3 node (rule 11).
+Bee `v2.8.3` chooses the nonce the same way (`pkg/transaction/transaction.go:386-400`: `PendingNonceAt`, then the filtered pending list) but keeps its pending list differently: it deletes a pending entry when its receipt arrives (`transaction.go:240`) and in `filterPendingTransactions` when `TransactionByHash` says it is no longer pending or not found (`transaction.go:481`). The not-found case includes transactions that were dropped and never mined, so raising the floor there would be wrong. A port to Bee raises the floor at the receipt only (source 1) and reads it in `nextNonce`; Bee's restart path then needs its own look. Not tagged `affects-upstream` until the run is repeated with a stock Bee v2.8.3 node (rule 11).
 
 ## Configuration
 
-No new setting. The floor is state, not a tuning value. The only operator action is the recovery step of section 4 (`--resync`, which already exists).
+One new setting, `transaction-reset-nonce-floor`, a one-time start action, not a tuning value; default `false`, which is today's behaviour plus the floor.
+
+- **Setting it** deletes the floor once at start. Cost: until the node's next transaction is mined, a lagging endpoint can again make it reuse a nonce, as on `main` today. Use it only to clear the gap of section 4.
+- **Leaving it set** across restarts deletes the floor at every start, which removes the protection after every restart; the start line names the setting so the operator removes it.
+- It costs other nodes nothing.
 
 Generated with help of AI.
