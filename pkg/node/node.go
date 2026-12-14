@@ -268,6 +268,7 @@ type Options struct {
 	TracingSamplingRatio            float64
 	TracingServiceName              string
 	TrxDebugMode                    bool
+	TransactionResetNonceFloor      bool
 	WarmupTime                      time.Duration
 	WelcomeMessage                  string
 	SamplerReadConcurrency          int
@@ -793,6 +794,7 @@ func NewBee(
 			Keepalive:   o.BlockchainRpcKeepalive,
 		},
 		o.BlockSyncInterval,
+		transaction.WithResetNonceFloor(o.TransactionResetNonceFloor),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("init chain: %w", err)
@@ -2391,7 +2393,8 @@ func postageAheadOfHeadError(blockHeight uint64, checks int, stored uint64) erro
 		"blockchain-rpc-endpoint reports block %d after %d checks, but the local batch store has already synced past it to block %d. "+
 			"Either the RPC endpoint is now serving a different chain than it was on a previous run, or the chain's block numbers were renumbered (they restarted or stepped back). "+
 			"Confirm that blockchain-rpc-endpoint points to the correct network (compare its eth_chainId and current block height against a second, trusted endpoint). "+
-			"Once the RPC is correct, or after a renumbering, restart with --resync to rebuild the batch store from the chain as it is now; --resync also clears the highest block the storage lottery has seen, and keeps its round data",
+			"Once the RPC is correct, or after a renumbering, restart with --resync to rebuild the batch store from the chain as it is now; --resync also clears the highest block the storage lottery has seen, and keeps its round data. "+
+			"--resync does not reset the transaction nonce floor: after a renumbering, also start once with transaction-reset-nonce-floor, then remove that setting",
 		blockHeight, checks, stored,
 	)
 }
