@@ -410,6 +410,7 @@ func buildBeeNode(ctx context.Context, c *command, cmd *cobra.Command, logger lo
 		TracingSamplingRatio:            c.config.GetFloat64(configKeyTracingSamplingRatio),
 		TracingServiceName:              c.config.GetString(configKeyTracingServiceName),
 		TrxDebugMode:                    c.config.GetBool(optionNameTransactionDebugMode),
+		TransactionResetNonceFloor:      c.config.GetBool(optionNameTransactionResetNonceFloor),
 		WarmupTime:                      c.config.GetDuration(optionWarmUpTime),
 		WelcomeMessage:                  c.config.GetString(optionWelcomeMessage),
 		SamplerReadConcurrency:          c.config.GetInt(optionNameSamplerReadConcurrency),

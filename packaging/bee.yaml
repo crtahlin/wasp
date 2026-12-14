@@ -293,6 +293,21 @@ password-file: "/var/lib/bee/password"
 # gas-limit-fallback: 900000
 ## skips the gas estimate step for contract transactions
 # transaction-debug-mode: false
+## a one-time start action, not a tuning value (default false): delete the
+## transaction nonce floor at start, log the deleted value, and seed the
+## floor again from the active endpoint's chain nonce.
+##
+## The floor is the lowest nonce the node may still sign with, one above the
+## highest nonce it knows its own transactions used; it keeps a lagging
+## endpoint from making the node reuse a used nonce. Set this only when the
+## chain was reset or renumbered under the same chain ID and the node keeps
+## warning that the endpoint's pending nonce is below the floor; --resync
+## does not reset the floor. Setting it costs this: if the endpoint lags at
+## that start, the floor is seeded too low, and until the node's next
+## transaction is mined a lagging endpoint can again make it reuse a nonce.
+## Leaving it set repeats the reset at every start; remove it after one
+## start. It costs other nodes nothing.
+# transaction-reset-nonce-floor: false
 ## log verbosity level 0=silent, 1=error, 2=warn, 3=info, 4=debug, 5=trace
 # verbosity: info
 ## maximum node warmup duration; proceeds when stable or after this time

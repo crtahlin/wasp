@@ -359,6 +359,14 @@ type transactionService struct {
 	noWatchdog      bool
 	// history is the fee history read, at most once per block (#796).
 	history *feeHistoryCache
+
+	// floorMu makes a raise of the nonce floor one step (#934).
+	floorMu         sync.Mutex
+	resetNonceFloor bool
+	// floorGap and floorWarnedAt throttle the below-floor warning; they
+	// are guarded by lock.
+	floorGap      bool
+	floorWarnedAt time.Time
 }
 
 // Option configures a transaction service.
@@ -411,6 +419,10 @@ func NewService(logger log.Logger, overlayEthAddress common.Address, backend Bac
 	t.blockTime = ObservedBlockTime(backend, DefaultBlockTime)
 	for _, opt := range opts {
 		opt(t)
+	}
+
+	if err = t.prepareFloor(t.ctx); err != nil {
+		return nil, err
 	}
 
 	if err = t.waitForAllPendingTx(); err != nil {
@@ -570,6 +582,13 @@ func (t *transactionService) waitForPendingTx(txHash common.Hash) {
 			switch _, err := t.WaitForReceipt(t.ctx, txHash); err {
 			case nil:
 				t.logger.Info("pending transaction confirmed", "tx", txHash)
+				// The nonce is used, whatever happens to the entry: the
+				// floor keeps it when an endpoint lags (#934).
+				if stored, err := t.StoredTransaction(txHash); err != nil {
+					t.logger.Error(err, "reading a confirmed transaction's nonce failed", "tx", txHash)
+				} else if err := t.raiseFloor(stored.Nonce + 1); err != nil {
+					t.logger.Error(err, "raising the nonce floor failed", "tx", txHash)
+				}
 				// The entry is removed once the chain nonce is above its
 				// nonce (#819); until then it shows as mined.
 				if err := t.updatePending(txHash, func(p *pendingTransaction) { p.Mined = true }); err != nil && !errors.Is(err, storage.ErrNotFound) {
@@ -769,13 +788,24 @@ func (t *transactionService) nextNonce(ctx context.Context) (uint64, error) {
 		return 0, err
 	}
 
-	// The next nonce is above every kept entry's. Counting from
-	// onchainNonce-1 wrapped around at nonce 0, so the first transaction
-	// of a new account had its nonce used again.
-	next := onchainNonce
+	// The floor is read after the listing: every removal of an entry
+	// raises the floor first, so an entry missing from the listing is
+	// covered by this read (#934).
+	floor, _, err := t.readFloor()
+	if err != nil {
+		return 0, fmt.Errorf("read nonce floor: %w", err)
+	}
+
+	// The next nonce is above every kept entry's and at least the floor.
+	// Counting from onchainNonce-1 wrapped around at nonce 0, so the first
+	// transaction of a new account had its nonce used again.
+	next := max(onchainNonce, floor)
 	for _, nonce := range pending {
 		next = max(next, nonce+1)
 	}
+
+	t.noteBelowFloor(onchainNonce, floor, onchainNonce < floor)
+	t.logger.Debug("next nonce", "pending_nonce", onchainNonce, "floor", floor, "kept_pending", len(pending), "nonce", next)
 
 	return next, nil
 }

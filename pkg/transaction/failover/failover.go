@@ -427,6 +427,16 @@ func (b *Backend) Active() string {
 	return ep.name
 }
 
+// ActivePublicName names the endpoint currently serving by its position,
+// scheme and host only, without the user information, path or query a
+// configured URL can carry as a secret. See transaction.ActiveEndpointNamer.
+func (b *Backend) ActivePublicName() string {
+	i, ep, _ := b.current()
+	return publicName(i, ep.name)
+}
+
+var _ transaction.ActiveEndpointNamer = (*Backend)(nil)
+
 // Recover periodically re-checks endpoints ahead of the active one and moves
 // back when a better one is healthy again. It blocks until ctx is done.
 //

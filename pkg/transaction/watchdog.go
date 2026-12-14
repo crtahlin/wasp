@@ -162,6 +162,13 @@ func (t *transactionService) checkPending(ctx context.Context) {
 	live := entries[:0:0]
 	for _, e := range entries {
 		if e.stored.Nonce < chainNonce {
+			// The floor keeps the used nonce before the entry goes; an
+			// entry whose floor write failed stays until the next check
+			// (#934).
+			if err := t.raiseFloor(e.stored.Nonce + 1); err != nil {
+				t.logger.Error(err, "watchdog: raising the nonce floor failed; keeping the pending transaction", "tx", e.hash)
+				continue
+			}
 			if err := t.deletePending(e.hash); err != nil {
 				t.logger.Error(err, "error while unregistering transaction as pending", "tx", e.hash)
 			}

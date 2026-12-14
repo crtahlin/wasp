@@ -106,6 +106,7 @@ func (a AcceptedChains) classify(got int64) (refusal, err error) {
 //
 // The last result is a refusal found by the chain-ID check that the caller
 // raises after its early reveal has started; see AcceptedChains.classify.
+// txOpts are passed to the transaction service.
 func InitChain(
 	ctx context.Context,
 	logger log.Logger,
@@ -118,6 +119,7 @@ func InitChain(
 	fallbackGasLimit uint64,
 	rpcCfg BlockchainRPCConfig,
 	blockSyncInterval uint64,
+	txOpts ...transaction.Option,
 ) (transaction.Backend, common.Address, int64, transaction.Monitor, transaction.Service, error, error) {
 	chainID := accepted.Profile
 	// The chain the endpoints are checked against: the profile's, as before
@@ -248,7 +250,8 @@ func InitChain(
 
 	transactionMonitor := transaction.NewMonitor(logger, backend, overlayEthAddress, pollingInterval, cancellationDepth)
 
-	transactionService, err := transaction.NewService(logger, overlayEthAddress, backend, signer, stateStore, backendChainID, transactionMonitor, fallbackGasLimit, transaction.WithBlockTime(pollingInterval))
+	txOpts = append([]transaction.Option{transaction.WithBlockTime(pollingInterval)}, txOpts...)
+	transactionService, err := transaction.NewService(logger, overlayEthAddress, backend, signer, stateStore, backendChainID, transactionMonitor, fallbackGasLimit, txOpts...)
 	if err != nil {
 		return nil, common.Address{}, 0, nil, nil, nil, fmt.Errorf("transaction service: %w", err)
 	}

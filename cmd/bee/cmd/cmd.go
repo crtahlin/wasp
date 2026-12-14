@@ -129,6 +129,7 @@ const (
 	optionNameNeighborhoodSuggester        = "neighborhood-suggester"
 	optionNameWhitelistedWithdrawalAddress = "withdrawal-addresses-whitelist"
 	optionNameTransactionDebugMode         = "transaction-debug-mode"
+	optionNameTransactionResetNonceFloor   = "transaction-reset-nonce-floor"
 	optionMinimumStorageRadius             = "minimum-storage-radius"
 	optionReserveCapacityDoubling          = "reserve-capacity-doubling"
 	optionMaxReserveCapacityDoubling       = "max-reserve-capacity-doubling"
@@ -502,6 +503,7 @@ func (c *command) setAllFlags(cmd *cobra.Command) {
 	cmd.Flags().String(optionNameNeighborhoodSuggester, "https://api.swarmscan.io/v1/network/neighborhoods/suggestion", "suggester for target neighborhood")
 	cmd.Flags().StringSlice(optionNameWhitelistedWithdrawalAddress, []string{}, "withdrawal target addresses")
 	cmd.Flags().Bool(optionNameTransactionDebugMode, false, "skips the gas estimate step for contract transactions")
+	cmd.Flags().Bool(optionNameTransactionResetNonceFloor, false, "a one-time start action, not a tuning value: delete the transaction nonce floor at start, log the deleted value, and seed the floor again from the active endpoint's chain nonce. The floor is the lowest nonce the node may still sign with, one above the highest nonce it knows its own transactions used; it keeps a lagging endpoint from making the node reuse a used nonce. Use it only when the chain was reset or renumbered under the same chain ID and the node warns that the endpoint's pending nonce stays below the floor; --resync does not reset the floor. Setting it costs this: if the endpoint lags at that start, the floor is seeded too low, and until the node's next transaction is mined a lagging endpoint can again make it reuse a nonce, as before the floor existed. Leaving it set repeats the reset at every start, so the floor then holds only what the endpoint reports at each start; the start line names the setting so it can be removed. It costs other nodes nothing")
 	cmd.Flags().Uint(optionMinimumStorageRadius, 0, "minimum radius storage threshold")
 	cmd.Flags().Int(optionReserveCapacityDoubling, 0, "reserve capacity doubling")
 	cmd.Flags().Int(optionMaxReserveCapacityDoubling, 1, "maximum allowed value for reserve-capacity-doubling. Raising it lets a node hold a larger reserve if it has the disk and the sync-rate headroom to fill and sample it in time; set too high the reserve cannot be sampled within a redistribution round and the node is frozen. Lowering it below 1 has no effect. See the reserve-capacity-doubling operator guide.")
