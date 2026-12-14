@@ -125,8 +125,8 @@ chain the endpoint is always synced, so the move does not change which
 start is refused or with what message (reasoned from the code, not run
 again). The one run whose path the move changes is L9: the refusal now
 comes after the API server has started, and still goes through the build
-error's shutdown, which waits for the owed reveal. L9 has not been run
-again after the move.
+error's shutdown, which waits for the owed reveal. L9 was run again
+after the move; the next paragraph reports it.
 
 **L9 again, after the move (2026-12-14, `37e146d31`).** Same steps on a new
 chain, default port, with a binary built from `37e146d31`; another agent's
