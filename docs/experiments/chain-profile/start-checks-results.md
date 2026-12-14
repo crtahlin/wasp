@@ -114,5 +114,16 @@ address settings left out:
 | postage stamp | refused: `no known postage stamp addresses for this network` | refused: `chain check contracts: there is no contract code at 0x0000…0000, the postage-stamp address of contracts.postage-stamp (postage-stamp-address)` |
 
 Both are refused either way; what changes is the message, and that the
-refusal now comes before the wait for the endpoint to be synced. This is
-recorded in `docs/DIFFERENCES.md`.
+refusal comes earlier in the start. This is recorded in
+`docs/DIFFERENCES.md`.
+
+**These runs were made with `0fc7f5c1c`, in which the start checks ran
+before NewBee's wait for a synced endpoint.** Review round 1 of the pull
+request moved them after that wait (a syncing endpoint can have a head
+below the EIP-1559 fork or the contracts' deployment). On the local test
+chain the endpoint is always synced, so the move does not change which
+start is refused or with what message (reasoned from the code, not run
+again). The one run whose path the move changes is L9: the refusal now
+comes after the API server has started, and still goes through the build
+error's shutdown, which waits for the owed reveal. L9 has not been run
+again after the move.
