@@ -87,6 +87,13 @@ func (t *transactionService) keptPending(ctx context.Context) (map[common.Hash]u
 			continue
 		}
 		if nonceErr == nil && stored.Nonce < chainNonce {
+			// The floor keeps the used nonce before the entry goes; an
+			// entry whose floor write failed stays and counts (#934).
+			if err := t.raiseFloor(stored.Nonce + 1); err != nil {
+				t.logger.Error(err, "raising the nonce floor failed; keeping the pending transaction", "tx", txHash)
+				kept[txHash] = stored.Nonce
+				continue
+			}
 			if err := t.deletePending(txHash); err != nil {
 				t.logger.Error(err, "error while unregistering transaction as pending", "tx", txHash)
 			}

@@ -118,6 +118,8 @@ type harness struct {
 	logger  log.Logger
 	monitor transaction.Monitor
 	svc     transaction.Service
+	// opts are added to the service's options at every start.
+	opts []transaction.Option
 }
 
 type harnessConfig struct {
@@ -125,6 +127,8 @@ type harnessConfig struct {
 	healthy   int  // healthy endpoints that share the chain
 	// backend, when set, replaces the failover backend; it gets the chain.
 	backend func(*backendsimulation.Chain) transaction.Backend
+	// store, when set, wraps the harness's state store.
+	store func(storage.StateStorer) storage.StateStorer
 }
 
 func newHarness(t *testing.T, cfg harnessConfig) *harness {
@@ -148,6 +152,9 @@ func newHarness(t *testing.T, cfg harnessConfig) *harness {
 		logs:   &logBuffer{},
 	}
 	h.logger = log.NewLogger(t.Name(), log.WithSink(h.logs), log.WithVerbosity(log.VerbosityAll)).Build()
+	if cfg.store != nil {
+		h.store = cfg.store(h.store)
+	}
 
 	if cfg.backend != nil {
 		h.backend = cfg.backend(h.chain)
@@ -176,8 +183,8 @@ func newHarness(t *testing.T, cfg harnessConfig) *harness {
 func (h *harness) start() {
 	h.t.Helper()
 	h.monitor = transaction.NewMonitor(h.logger, h.backend, h.sender, 5*time.Millisecond, 1)
-	svc, err := transaction.NewService(h.logger, h.sender, h.backend, crypto.NewDefaultSigner(h.key), h.store, everywhereChainID, h.monitor, 0,
-		transaction.WithBlockTime(everywhereBlockTime), transaction.WithClock(h.clock.Now), transaction.WithoutWatchdog())
+	opts := append([]transaction.Option{transaction.WithBlockTime(everywhereBlockTime), transaction.WithClock(h.clock.Now), transaction.WithoutWatchdog()}, h.opts...)
+	svc, err := transaction.NewService(h.logger, h.sender, h.backend, crypto.NewDefaultSigner(h.key), h.store, everywhereChainID, h.monitor, 0, opts...)
 	if err != nil {
 		h.t.Fatal(err)
 	}

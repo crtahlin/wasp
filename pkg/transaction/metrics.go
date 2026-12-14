@@ -23,6 +23,9 @@ type metrics struct {
 	// CancelledForReveal counts the transactions the node cancelled to
 	// protect a reveal.
 	CancelledForReveal prometheus.Counter
+	// NonceBelowFloor counts the nonces chosen while the active endpoint's
+	// pending nonce was below the nonce floor (#934).
+	NonceBelowFloor prometheus.Counter
 }
 
 func newMetrics() metrics {
@@ -57,6 +60,12 @@ func newMetrics() metrics {
 			Subsystem: subsystem,
 			Name:      "cancelled_for_reveal_total",
 			Help:      "Blocked transactions the node cancelled to protect a storage-lottery reveal.",
+		}),
+		NonceBelowFloor: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: m.Namespace,
+			Subsystem: subsystem,
+			Name:      "nonce_below_floor_total",
+			Help:      "Transaction nonces chosen while the active endpoint's pending nonce was below a nonce the node knows is used; the nonce floor was used instead.",
 		}),
 	}
 }

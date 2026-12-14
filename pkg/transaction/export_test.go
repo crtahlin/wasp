@@ -8,6 +8,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/prometheus/client_golang/prometheus"
 )
 
@@ -66,3 +67,31 @@ func WatchdogMetrics(s Service) WatchdogMetricSet {
 const StoredTransactionPrefix = storedTransactionPrefix
 
 var PendingTransactionKey = pendingTransactionKey
+
+// NonceFloorKey is the state store key of the nonce floor (#934).
+const NonceFloorKey = nonceFloorKey
+
+// NonceFloorWarnRepeat is how often the below-floor warning repeats.
+const NonceFloorWarnRepeat = nonceFloorWarnRepeat
+
+// RaiseFloor raises the service's nonce floor.
+func RaiseFloor(s Service, next uint64) error { return s.(*transactionService).raiseFloor(next) }
+
+// SettleLikeWatchdog removes a pending entry as the watchdog's settled
+// branch does: the floor is raised above its nonce, then the entry goes.
+func SettleLikeWatchdog(s Service, txHash common.Hash) error {
+	t := s.(*transactionService)
+	stored, err := t.StoredTransaction(txHash)
+	if err != nil {
+		return err
+	}
+	if err := t.raiseFloor(stored.Nonce + 1); err != nil {
+		return err
+	}
+	return t.deletePending(txHash)
+}
+
+// NonceBelowFloorMetric is the service's below-floor counter.
+func NonceBelowFloorMetric(s Service) prometheus.Counter {
+	return s.(*transactionService).metrics.NonceBelowFloor
+}
