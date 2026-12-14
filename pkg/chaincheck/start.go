@@ -1,0 +1,395 @@
+// Copyright 2026 The Wasp Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package chaincheck
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math/big"
+	"strings"
+	"time"
+
+	"github.com/ethereum/go-ethereum"
+	"github.com/ethereum/go-ethereum/accounts/abi"
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethersphere/bee/v2/pkg/log"
+)
+
+// HeaderSpan is how many blocks apart check 12 reads its two headers.
+const HeaderSpan = 100
+
+// Backend is what the start checks read from the chain.
+type Backend interface {
+	HeaderByNumber(ctx context.Context, number *big.Int) (*types.Header, error)
+	CodeAt(ctx context.Context, account common.Address, blockNumber *big.Int) ([]byte, error)
+	CallContract(ctx context.Context, call ethereum.CallMsg, blockNumber *big.Int) ([]byte, error)
+}
+
+// Addresses are the contract and token addresses the node uses.
+type Addresses struct {
+	PostageStamp   common.Address
+	Redistribution common.Address
+	Staking        common.Address
+	// Token is the BZZ token. A zero address is not compared: the node
+	// refuses it later, as before these checks, with its own message.
+	Token common.Address
+	// StoragePriceOracle is contracts.storage-price-oracle, nil when not
+	// set; the storage PriceOracle is then the one
+	// Redistribution.OracleContract() names.
+	StoragePriceOracle *common.Address
+}
+
+// ABIs are the contract ABIs the node uses.
+type ABIs struct {
+	PostageStamp   abi.ABI
+	Redistribution abi.ABI
+	Staking        abi.ABI
+	PriceOracle    abi.ABI
+}
+
+// StartOptions configure the start checks.
+type StartOptions struct {
+	Backend   Backend
+	Addresses Addresses
+	ABIs      ABIs
+	// BytecodeHashes is contracts.bytecode-hashes: the keccak256 of a
+	// contract's runtime code, by the names of ScannedContracts.
+	BytecodeHashes map[string][32]byte
+	// Lottery is set on a full node that runs the storage incentives: it
+	// checks all four contracts and makes all seven reads of check 3.
+	// Other nodes check PostageStamp and Staking and read only the two
+	// bzzToken() answers.
+	Lottery bool
+	// BlockTime is the configured block time; check 12 runs only when it
+	// is explicit and RefuseFactor is not 0.
+	BlockTime         time.Duration
+	BlockTimeExplicit bool
+	RefuseFactor      float64
+	// MaxHeadAge, when not 0, is how old the latest header may be: with an
+	// older one the endpoint is still syncing, its head can be below the
+	// EIP-1559 fork or the contracts' deployment, and every check is
+	// reported as not read instead of refusing a correct profile. The node
+	// waits for a synced endpoint before the checks, so this only guards
+	// against an endpoint that falls behind again in between.
+	MaxHeadAge time.Duration
+	// Now is the clock for MaxHeadAge; nil is time.Now.
+	Now      func() time.Time
+	Logger   log.Logger
+	Failures *Failures
+}
+
+// Result is what the start checks found.
+type Result struct {
+	// Passed lists the checks that ran and passed, NotRead those whose
+	// reads failed, in the order of spec section 12.
+	Passed  []string
+	NotRead []string
+	// MeasuredBlockTime is the mean block time check 12 measured, 0 when
+	// it did not measure.
+	MeasuredBlockTime time.Duration
+}
+
+// RefusalError is a start refusal of one check.
+type RefusalError struct {
+	Check string
+	Msg   string
+}
+
+func (e *RefusalError) Error() string { return "chain check " + e.Check + ": " + e.Msg }
+
+type outcome int
+
+const (
+	passed outcome = iota + 1
+	notRead
+	disagreed
+)
+
+type run struct {
+	o        StartOptions
+	state    map[string]outcome
+	refusals []error
+}
+
+func (r *run) set(check string, o outcome) {
+	if o > r.state[check] {
+		r.state[check] = o
+	}
+}
+
+func (r *run) pass(check string) { r.set(check, passed) }
+
+func (r *run) refusef(check, format string, args ...any) {
+	r.set(check, disagreed)
+	r.o.Failures.Fail(check)
+	r.refusals = append(r.refusals, &RefusalError{Check: check, Msg: fmt.Sprintf(format, args...)})
+}
+
+// unreadf records a failed read: today's behaviour is kept, so the node
+// starts, with an error logged (spec section 12, "When a read fails").
+func (r *run) unreadf(check, format string, args ...any) {
+	r.set(check, notRead)
+	r.o.Logger.Error(nil, "chain check could not be read; the node starts as it did before this check", "check", check, "reason", fmt.Sprintf(format, args...))
+}
+
+// Start runs checks 9, 12, 2 and 3 of spec section 12 at start. The error
+// joins one *RefusalError per disagreement; a read that fails refuses
+// nothing.
+func Start(ctx context.Context, o StartOptions) (Result, error) {
+	if o.Logger == nil {
+		o.Logger = log.Noop
+	}
+	r := &run{o: o, state: make(map[string]outcome)}
+
+	if o.Now == nil {
+		o.Now = time.Now
+	}
+	r.o = o
+	head, err := o.Backend.HeaderByNumber(ctx, nil)
+	if err == nil && head != nil && o.MaxHeadAge > 0 && o.Now().Sub(time.Unix(int64(head.Time), 0)) > o.MaxHeadAge {
+		return r.syncing(head), nil
+	}
+	head = r.feeModel(head, err)
+	measured := r.blockTime(ctx, head)
+
+	codeOK := r.contract(ctx, ContractPostageStamp, o.Addresses.PostageStamp, o.ABIs.PostageStamp)
+	if o.Lottery {
+		codeOK = r.contract(ctx, ContractRedistribution, o.Addresses.Redistribution, o.ABIs.Redistribution) && codeOK
+	}
+	codeOK = r.contract(ctx, ContractStaking, o.Addresses.Staking, o.ABIs.Staking) && codeOK
+	// Reads of a contract without its code would only repeat check 2. When
+	// a code read failed, check 3 did not run either: it is not read.
+	switch {
+	case codeOK:
+		r.links(ctx)
+	case r.state[Contracts] != disagreed:
+		r.set(ContractLinks, notRead)
+	}
+
+	res := Result{MeasuredBlockTime: measured}
+	for _, n := range Names() {
+		switch r.state[n] {
+		case passed:
+			res.Passed = append(res.Passed, n)
+		case notRead:
+			res.NotRead = append(res.NotRead, n)
+		}
+	}
+	return res, errors.Join(r.refusals...)
+}
+
+// feeModel is check 9 on the latest header and its read error: the
+// header carries a base fee. fees.model has one value until #905,
+// eip1559, so the check always runs. It returns the header for check 12.
+func (r *run) feeModel(head *types.Header, err error) *types.Header {
+	switch {
+	case err != nil:
+		r.unreadf(FeeModel, "latest block header: %v", err)
+		return nil
+	case head == nil || head.Number == nil:
+		r.unreadf(FeeModel, "latest block header unavailable")
+		return nil
+	case head.BaseFee == nil:
+		r.refusef(FeeModel, "the latest block header (block %d) carries no base fee, but this node sends only EIP-1559 transactions (fees.model eip1559); it could send none on this chain", head.Number)
+	default:
+		r.pass(FeeModel)
+	}
+	return head
+}
+
+// syncing reports every check that would have run as not read: the
+// endpoint's head is too old to judge the profile by.
+func (r *run) syncing(head *types.Header) Result {
+	notRead := []string{Contracts, ContractLinks, FeeModel}
+	if r.o.BlockTimeExplicit && r.o.RefuseFactor != 0 && r.o.BlockTime > 0 {
+		notRead = append(notRead, BlockTime)
+	}
+	r.o.Logger.Error(nil, "chain checks could not be read: the blockchain rpc endpoint is still syncing; the node starts as it did before these checks",
+		"head", head.Number, "head_time", time.Unix(int64(head.Time), 0).UTC(), "max_age", r.o.MaxHeadAge)
+	return Result{NotRead: Order(notRead)}
+}
+
+// blockTime is check 12: an explicit block-time within refuse-factor of
+// the chain's mean over the last HeaderSpan blocks. A header that cannot
+// be read, or a chain shorter than HeaderSpan, skips it with a debug line
+// (spec section 4).
+func (r *run) blockTime(ctx context.Context, head *types.Header) time.Duration {
+	f := r.o.RefuseFactor
+	if !r.o.BlockTimeExplicit || f == 0 || r.o.BlockTime <= 0 {
+		return 0
+	}
+	skip := func(why string, args ...any) time.Duration {
+		r.o.Logger.Debug("block time check skipped", "reason", fmt.Sprintf(why, args...))
+		return 0
+	}
+	if head == nil || head.Number == nil {
+		return skip("no latest block header")
+	}
+	h := head.Number.Uint64()
+	if h < HeaderSpan {
+		return skip("the chain has %d blocks, fewer than %d", h, HeaderSpan)
+	}
+	old, err := r.o.Backend.HeaderByNumber(ctx, new(big.Int).SetUint64(h-HeaderSpan))
+	if err != nil || old == nil {
+		return skip("header of block %d: %v", h-HeaderSpan, err)
+	}
+	if head.Time <= old.Time {
+		return skip("headers %d and %d do not advance in time", h-HeaderSpan, h)
+	}
+	mean := time.Duration(head.Time-old.Time) * time.Second / HeaderSpan
+	ratio := float64(r.o.BlockTime) / float64(mean)
+	if ratio > f || ratio < 1/f {
+		r.refusef(BlockTime, "block-time is set to %s, but the chain's mean block time over blocks %d to %d is %s, more than block-time.refuse-factor %g times off; remove block-time to use the measured block time, or correct it",
+			r.o.BlockTime, h-HeaderSpan, h, mean, f)
+	} else {
+		r.pass(BlockTime)
+	}
+	return mean
+}
+
+// settingOf names the settings an address comes from, for the messages.
+func settingOf(contract string) string {
+	switch contract {
+	case ContractPostageStamp:
+		return "contracts.postage-stamp (postage-stamp-address)"
+	case ContractRedistribution:
+		return "contracts.redistribution (redistribution-address)"
+	case ContractStaking:
+		return "contracts.staking (staking-address)"
+	default:
+		return "contracts.storage-price-oracle, or Redistribution.OracleContract()"
+	}
+}
+
+// contract is check 2 for one contract: code at the address, every
+// selector the node calls in it, and the bytecode hash when one is set.
+// It reports whether the code was read and passed.
+func (r *run) contract(ctx context.Context, name string, addr common.Address, a abi.ABI) bool {
+	code, err := r.o.Backend.CodeAt(ctx, addr, nil)
+	if err != nil {
+		r.unreadf(Contracts, "code of %s at %s: %v", name, addr, err)
+		return false
+	}
+	if len(code) == 0 {
+		r.refusef(Contracts, "there is no contract code at %s, the %s address of %s; set the address of the deployed contract", addr, name, settingOf(name))
+		return false
+	}
+	ok := true
+	if want, set := r.o.BytecodeHashes[name]; set {
+		if got := crypto.Keccak256Hash(code); got != common.Hash(want) {
+			r.refusef(Contracts, "the code at the %s address %s has hash %s, but contracts.bytecode-hashes.%s is %s", name, addr, got, name, common.Hash(want))
+			ok = false
+		}
+	}
+	sels, err := selectorsOf(a, calledFunctions[name])
+	if err != nil {
+		r.refusef(Contracts, "%s: %v", name, err)
+		return false
+	}
+	if missing := MissingSelectors(code, sels); len(missing) > 0 {
+		r.refusef(Contracts, "the code at the %s address %s (%s) lacks the function selectors of %s; it is not the %s contract this node calls",
+			name, addr, settingOf(name), strings.Join(missing, ", "), name)
+		ok = false
+	}
+	if ok {
+		r.pass(Contracts)
+	}
+	return ok
+}
+
+// readAddress calls a getter that returns one address, at the latest
+// block.
+func (r *run) readAddress(ctx context.Context, to common.Address, a abi.ABI, method string) (common.Address, error) {
+	data, err := a.Pack(method)
+	if err != nil {
+		return common.Address{}, err
+	}
+	res, err := r.o.Backend.CallContract(ctx, ethereum.CallMsg{To: &to, Data: data}, nil)
+	if err != nil {
+		return common.Address{}, err
+	}
+	out, err := a.Unpack(method, res)
+	if err != nil {
+		return common.Address{}, err
+	}
+	if len(out) != 1 {
+		return common.Address{}, fmt.Errorf("unexpected result %v", out)
+	}
+	addr, ok := out[0].(common.Address)
+	if !ok {
+		return common.Address{}, fmt.Errorf("unexpected result %v", out[0])
+	}
+	return addr, nil
+}
+
+// links is check 3, and check 2 for the storage PriceOracle, whose address
+// one of its reads gives.
+func (r *run) links(ctx context.Context) {
+	a, abis := r.o.Addresses, r.o.ABIs
+	read := func(what string, to common.Address, ab abi.ABI, method string) (common.Address, bool) {
+		got, err := r.readAddress(ctx, to, ab, method)
+		if err != nil {
+			r.unreadf(ContractLinks, "%s at %s: %v", what, to, err)
+			return common.Address{}, false
+		}
+		return got, true
+	}
+	expect := func(what string, got, want common.Address, setting string) {
+		if got != want {
+			r.refusef(ContractLinks, "%s answered %s, but %s is %s", what, got, setting, want)
+			return
+		}
+		r.pass(ContractLinks)
+	}
+
+	if a.Token != (common.Address{}) {
+		if got, ok := read("PostageStamp.bzzToken()", a.PostageStamp, abis.PostageStamp, "bzzToken"); ok {
+			expect("PostageStamp.bzzToken()", got, a.Token, "tokens.swarm.address (bzz-token-address)")
+		}
+		if got, ok := read("Staking.bzzToken()", a.Staking, abis.Staking, "bzzToken"); ok {
+			expect("Staking.bzzToken()", got, a.Token, "tokens.swarm.address (bzz-token-address)")
+		}
+	}
+	if !r.o.Lottery {
+		return
+	}
+	if got, ok := read("Redistribution.PostageContract()", a.Redistribution, abis.Redistribution, "PostageContract"); ok {
+		expect("Redistribution.PostageContract()", got, a.PostageStamp, settingOf(ContractPostageStamp))
+	}
+	if got, ok := read("Redistribution.Stakes()", a.Redistribution, abis.Redistribution, "Stakes"); ok {
+		expect("Redistribution.Stakes()", got, a.Staking, settingOf(ContractStaking))
+	}
+	rOracle, rOK := read("Redistribution.OracleContract()", a.Redistribution, abis.Redistribution, "OracleContract")
+	sOracle, sOK := read("Staking.OracleContract()", a.Staking, abis.Staking, "OracleContract")
+	if rOK && sOK {
+		if rOracle != sOracle {
+			r.refusef(ContractLinks, "Redistribution.OracleContract() answered %s, but Staking.OracleContract() answered %s; the two contracts use different price oracles", rOracle, sOracle)
+		} else {
+			r.pass(ContractLinks)
+		}
+	}
+	var oracle common.Address
+	switch {
+	case a.StoragePriceOracle != nil:
+		oracle = *a.StoragePriceOracle
+		if rOK {
+			expect("Redistribution.OracleContract()", rOracle, oracle, "contracts.storage-price-oracle")
+		}
+	case rOK:
+		oracle = rOracle
+	default:
+		r.unreadf(Contracts, "the storage PriceOracle's address: Redistribution.OracleContract() could not be read")
+		return
+	}
+	if !r.contract(ctx, ContractStoragePriceOracle, oracle, abis.PriceOracle) {
+		return
+	}
+	if got, ok := read("PriceOracle.postageStamp()", oracle, abis.PriceOracle, "postageStamp"); ok {
+		expect("PriceOracle.postageStamp()", got, a.PostageStamp, settingOf(ContractPostageStamp))
+	}
+}

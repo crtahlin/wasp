@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ethersphere/bee/v2/pkg/chaincheck"
 	"github.com/ethersphere/bee/v2/pkg/log"
 	"github.com/ethersphere/bee/v2/pkg/postage"
 	"github.com/ethersphere/bee/v2/pkg/postage/listener"
@@ -17,7 +18,7 @@ import (
 )
 
 // startFrom starts a listener on f that has synced up to block stored.
-func startFrom(t *testing.T, f listener.BlockHeightContractFilterer, logger log.Logger, stored uint64) postage.Listener {
+func startFrom(t *testing.T, f listener.BlockHeightContractFilterer, logger log.Logger, stored uint64, opts ...listener.Option) postage.Listener {
 	t.Helper()
 	done := make(chan struct{})
 	t.Cleanup(func() { close(done) })
@@ -31,6 +32,7 @@ func startFrom(t *testing.T, f listener.BlockHeightContractFilterer, logger log.
 		listener.DefaultConfirmationDepth,
 		time.Hour,
 		time.Millisecond,
+		opts...,
 	)
 	testutil.CleanupCloser(t, l)
 	synced := l.Listen(context.Background(), stored+1, quietUpdater{})
@@ -59,7 +61,8 @@ func TestListenerReportsStepBackOnce(t *testing.T) {
 	logger := log.NewLogger("stepback-test", log.WithSink(buf), log.WithVerbosity(log.VerbosityAll))
 	f := &switchFilterer{}
 	f.head.Store(stored - 64)
-	l := startFrom(t, f, logger, stored)
+	fails := chaincheck.NewFailures()
+	l := startFrom(t, f, logger, stored, listener.WithCheckFailures(fails))
 
 	// the ordinary wait: many passes, nothing said
 	time.Sleep(30 * time.Millisecond)
@@ -70,8 +73,8 @@ func TestListenerReportsStepBackOnce(t *testing.T) {
 	f.head.Store(stored - 65)
 	waitFor(t, "the step back to be logged", func() bool { return buf.count(line) == 1 })
 	time.Sleep(30 * time.Millisecond) // many more passes
-	if n := buf.count(line); n != 1 || listener.BlockOrderErrors(l) != 1 {
-		t.Fatalf("%d lines, %v counted while the step back lasts; want 1", n, listener.BlockOrderErrors(l))
+	if n := buf.count(line); n != 1 || listener.BlockOrderErrors(l) != 1 || fails.Count(chaincheck.BlockContinuity) != 1 {
+		t.Fatalf("%d lines, %v counted (%v as block-continuity) while the step back lasts; want 1", n, listener.BlockOrderErrors(l), fails.Count(chaincheck.BlockContinuity))
 	}
 
 	// back at the stored block, then a new step back
@@ -79,7 +82,7 @@ func TestListenerReportsStepBackOnce(t *testing.T) {
 	time.Sleep(30 * time.Millisecond)
 	f.head.Store(stored - 200)
 	waitFor(t, "the second step back to be logged", func() bool { return buf.count(line) == 2 })
-	if got := listener.BlockOrderErrors(l); got != 2 {
-		t.Fatalf("%v counted, want 2", got)
+	if got := listener.BlockOrderErrors(l); got != 2 || fails.Count(chaincheck.BlockContinuity) != 2 {
+		t.Fatalf("%v counted (%v as block-continuity), want 2", got, fails.Count(chaincheck.BlockContinuity))
 	}
 }
