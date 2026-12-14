@@ -351,7 +351,8 @@ func TestStartFailedReadsStart(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if strings.Join(res.NotRead, ",") != chaincheck.Contracts {
+		// check 3 did not run, so it is not read either
+		if strings.Join(res.NotRead, ",") != chaincheck.Contracts+","+chaincheck.ContractLinks || c.calls != 0 {
 			t.Fatalf("not read %v", res.NotRead)
 		}
 	})
@@ -502,5 +503,50 @@ func TestStartZeroTokenNotCompared(t *testing.T) {
 	}
 	if c.calls != 0 {
 		t.Fatalf("%d calls, want 0", c.calls)
+	}
+}
+
+// With MaxHeadAge set, a latest header older than it means the endpoint
+// is still syncing: a head below the fork and the deployment (no base
+// fee, no code) refuses nothing, every check that would run is not read,
+// and nothing more is read. A header within the bound is checked.
+func TestStartOnSyncingEndpoint(t *testing.T) {
+	t.Parallel()
+
+	now := time.Unix(10_000, 0)
+	for _, tc := range []struct {
+		name   string
+		age    time.Duration
+		refuse bool
+	}{
+		{"syncing", 2 * time.Minute, false},
+		{"synced", 30 * time.Second, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			c := newChain(t)
+			c.head.Time = uint64(now.Add(-tc.age).Unix())
+			c.head.BaseFee = nil
+			c.code = map[common.Address][]byte{}
+			o := options(c, true)
+			o.MaxHeadAge, o.Now = time.Minute, func() time.Time { return now }
+			o.BlockTime, o.BlockTimeExplicit, o.RefuseFactor = 5*time.Second, true, 2
+			res, err := chaincheck.Start(t.Context(), o)
+			if tc.refuse {
+				if err == nil {
+					t.Fatal("a synced endpoint without base fee and code was not refused")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("refused on a syncing endpoint: %v", err)
+			}
+			if strings.Join(res.NotRead, ",") != "contracts,contract-links,fee-model,block-time" || len(res.Passed) != 0 {
+				t.Fatalf("passed %v, not read %v", res.Passed, res.NotRead)
+			}
+			if c.codeReads != 0 || c.calls != 0 || c.headReads != 1 {
+				t.Fatalf("%d code reads, %d calls, %d header reads on a syncing endpoint", c.codeReads, c.calls, c.headReads)
+			}
+		})
 	}
 }

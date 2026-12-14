@@ -8,7 +8,9 @@ import (
 	"bytes"
 	"go/ast"
 	"go/parser"
+	"go/printer"
 	"go/token"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -108,7 +110,10 @@ func TestV094BytecodeHasEverySelector(t *testing.T) {
 
 // Every contract function the node calls through Pack (or the postage
 // contract's getProperty) is in the table check 2 scans for, so a new call
-// cannot be added without it. A source check.
+// cannot be added without it. Every non-test file of the contract
+// packages is parsed, so a call in a new file is seen too, and a Pack
+// whose function name is not a literal fails unless it is listed below
+// with the reason its names are covered. A source check.
 func TestCalledFunctionsCoverTheCode(t *testing.T) {
 	t.Parallel()
 
@@ -126,12 +131,25 @@ func TestCalledFunctionsCoverTheCode(t *testing.T) {
 	}
 	// calls on the BZZ token, which is not scanned (a proxy on Gnosis)
 	tokenCalls := map[string]bool{"approve": true, "balanceOf": true}
+	// Pack calls whose function name is not a literal, each with why its
+	// names are covered
+	nonLiteral := map[string]string{
+		"postage/postagecontract/contract.go: c.postageStampContractABI.Pack(propertyName)": "getProperty: its callers pass literal names, which this test reads from the getProperty calls",
+		"storageincentives/redistribution/roundreads.go: r.redistABI.Pack(phase.method())":  "the three phase functions, currentPhaseCommit, currentPhaseReveal and currentPhaseClaim, are listed for Redistribution",
+	}
+	nonLiteralSeen := map[string]bool{}
 
-	files := []string{
-		"postage/postagecontract/contract.go",
-		"storageincentives/redistribution/redistribution.go",
-		"storageincentives/redistribution/roundreads.go",
-		"storageincentives/staking/contract.go",
+	var files []string
+	for _, dir := range []string{"postage/postagecontract", "storageincentives/redistribution", "storageincentives/staking"} {
+		entries, err := os.ReadDir(filepath.Join(root, dir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			if n := e.Name(); strings.HasSuffix(n, ".go") && !strings.HasSuffix(n, "_test.go") {
+				files = append(files, dir+"/"+n)
+			}
+		}
 	}
 	seen := 0
 	for _, f := range files {
@@ -139,6 +157,13 @@ func TestCalledFunctionsCoverTheCode(t *testing.T) {
 		file, err := parser.ParseFile(fset, filepath.Join(root, f), nil, 0)
 		if err != nil {
 			t.Fatal(err)
+		}
+		render := func(n ast.Node) string {
+			var b strings.Builder
+			if err := printer.Fprint(&b, fset, n); err != nil {
+				t.Fatal(err)
+			}
+			return b.String()
 		}
 		ast.Inspect(file, func(n ast.Node) bool {
 			call, ok := n.(*ast.CallExpr)
@@ -155,6 +180,11 @@ func TestCalledFunctionsCoverTheCode(t *testing.T) {
 			case "Pack":
 				lit, ok := call.Args[0].(*ast.BasicLit)
 				if !ok || lit.Kind != token.STRING {
+					key := f + ": " + render(call)
+					if _, listed := nonLiteral[key]; !listed {
+						t.Errorf("%s: %s packs a function name that is not a literal; list it in this test with why its names are scanned", fset.Position(call.Pos()), render(call))
+					}
+					nonLiteralSeen[key] = true
 					return true
 				}
 				name, _ = strconv.Unquote(lit.Value)
@@ -180,6 +210,7 @@ func TestCalledFunctionsCoverTheCode(t *testing.T) {
 				}
 				lit, ok := call.Args[1].(*ast.BasicLit)
 				if !ok || lit.Kind != token.STRING {
+					t.Errorf("%s: getProperty with a name that is not a literal", fset.Position(call.Pos()))
 					return true
 				}
 				name, _ = strconv.Unquote(lit.Value)
@@ -199,6 +230,16 @@ func TestCalledFunctionsCoverTheCode(t *testing.T) {
 	}
 	if seen < 20 {
 		t.Fatalf("found only %d contract calls; the source check no longer sees them", seen)
+	}
+	for key := range nonLiteral {
+		if !nonLiteralSeen[key] {
+			t.Errorf("the listed call %q is no longer in the code; remove it from the list", key)
+		}
+	}
+	for _, phase := range []string{"currentPhaseCommit", "currentPhaseReveal", "currentPhaseClaim"} {
+		if !slices.Contains(chaincheck.CalledFunctions(chaincheck.ContractRedistribution), phase) {
+			t.Errorf("%s is read through phase.method() but is not scanned for", phase)
+		}
 	}
 }
 

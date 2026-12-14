@@ -59,6 +59,9 @@ type OverlayCheck struct {
 	mu      sync.Mutex
 	stale   bool
 	mayPlay bool
+	// gen counts Invalidate calls; a read clears stale only when no
+	// Invalidate came while it was in flight
+	gen uint64
 }
 
 // NewOverlayCheck returns a check that lets the node play until it has
@@ -81,10 +84,17 @@ func NewOverlayCheck(caller Caller, staking common.Address, stakingABI abi.ABI, 
 
 // Check reads the staked overlay now.
 func (c *OverlayCheck) Check(ctx context.Context) OverlayOutcome {
+	c.mu.Lock()
+	gen := c.gen
+	c.mu.Unlock()
 	got, err := c.read(ctx)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.stale = false
+	// A stake change sent while the read was in flight may not be in its
+	// answer: the next MayPlay reads again.
+	if c.gen == gen {
+		c.stale = false
+	}
 	switch {
 	case err != nil:
 		c.logger.Error(err, "chain check could not be read; playing as before this check", "check", Overlay)
@@ -108,6 +118,7 @@ func (c *OverlayCheck) Check(ctx context.Context) OverlayOutcome {
 func (c *OverlayCheck) Invalidate() {
 	c.mu.Lock()
 	c.stale = true
+	c.gen++
 	c.mu.Unlock()
 }
 

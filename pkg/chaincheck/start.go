@@ -70,8 +70,17 @@ type StartOptions struct {
 	BlockTime         time.Duration
 	BlockTimeExplicit bool
 	RefuseFactor      float64
-	Logger            log.Logger
-	Failures          *Failures
+	// MaxHeadAge, when not 0, is how old the latest header may be: with an
+	// older one the endpoint is still syncing, its head can be below the
+	// EIP-1559 fork or the contracts' deployment, and every check is
+	// reported as not read instead of refusing a correct profile. The node
+	// waits for a synced endpoint before the checks, so this only guards
+	// against an endpoint that falls behind again in between.
+	MaxHeadAge time.Duration
+	// Now is the clock for MaxHeadAge; nil is time.Now.
+	Now      func() time.Time
+	Logger   log.Logger
+	Failures *Failures
 }
 
 // Result is what the start checks found.
@@ -137,7 +146,15 @@ func Start(ctx context.Context, o StartOptions) (Result, error) {
 	}
 	r := &run{o: o, state: make(map[string]outcome)}
 
-	head := r.feeModel(ctx)
+	if o.Now == nil {
+		o.Now = time.Now
+	}
+	r.o = o
+	head, err := o.Backend.HeaderByNumber(ctx, nil)
+	if err == nil && head != nil && o.MaxHeadAge > 0 && o.Now().Sub(time.Unix(int64(head.Time), 0)) > o.MaxHeadAge {
+		return r.syncing(head), nil
+	}
+	head = r.feeModel(head, err)
 	measured := r.blockTime(ctx, head)
 
 	codeOK := r.contract(ctx, ContractPostageStamp, o.Addresses.PostageStamp, o.ABIs.PostageStamp)
@@ -145,9 +162,13 @@ func Start(ctx context.Context, o StartOptions) (Result, error) {
 		codeOK = r.contract(ctx, ContractRedistribution, o.Addresses.Redistribution, o.ABIs.Redistribution) && codeOK
 	}
 	codeOK = r.contract(ctx, ContractStaking, o.Addresses.Staking, o.ABIs.Staking) && codeOK
-	// Reads of a contract without its code would only repeat check 2.
-	if codeOK {
+	// Reads of a contract without its code would only repeat check 2. When
+	// a code read failed, check 3 did not run either: it is not read.
+	switch {
+	case codeOK:
 		r.links(ctx)
+	case r.state[Contracts] != disagreed:
+		r.set(ContractLinks, notRead)
 	}
 
 	res := Result{MeasuredBlockTime: measured}
@@ -162,11 +183,10 @@ func Start(ctx context.Context, o StartOptions) (Result, error) {
 	return res, errors.Join(r.refusals...)
 }
 
-// feeModel is check 9: the latest header carries a base fee. fees.model
-// has one value until #905, eip1559, so the check always runs. It returns
-// the header for check 12.
-func (r *run) feeModel(ctx context.Context) *types.Header {
-	head, err := r.o.Backend.HeaderByNumber(ctx, nil)
+// feeModel is check 9 on the latest header and its read error: the
+// header carries a base fee. fees.model has one value until #905,
+// eip1559, so the check always runs. It returns the header for check 12.
+func (r *run) feeModel(head *types.Header, err error) *types.Header {
 	switch {
 	case err != nil:
 		r.unreadf(FeeModel, "latest block header: %v", err)
@@ -180,6 +200,18 @@ func (r *run) feeModel(ctx context.Context) *types.Header {
 		r.pass(FeeModel)
 	}
 	return head
+}
+
+// syncing reports every check that would have run as not read: the
+// endpoint's head is too old to judge the profile by.
+func (r *run) syncing(head *types.Header) Result {
+	notRead := []string{Contracts, ContractLinks, FeeModel}
+	if r.o.BlockTimeExplicit && r.o.RefuseFactor != 0 && r.o.BlockTime > 0 {
+		notRead = append(notRead, BlockTime)
+	}
+	r.o.Logger.Error(nil, "chain checks could not be read: the blockchain rpc endpoint is still syncing; the node starts as it did before these checks",
+		"head", head.Number, "head_time", time.Unix(int64(head.Time), 0).UTC(), "max_age", r.o.MaxHeadAge)
+	return Result{NotRead: Order(notRead)}
 }
 
 // blockTime is check 12: an explicit block-time within refuse-factor of

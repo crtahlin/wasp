@@ -112,3 +112,51 @@ func TestOverlayCheck(t *testing.T) {
 		}
 	})
 }
+
+// heldOverlay holds each read until released, so a test can act while a
+// read is in flight.
+type heldOverlay struct {
+	stakedOverlay
+	started chan struct{}
+	release chan struct{}
+}
+
+func (h *heldOverlay) CallContract(ctx context.Context, call ethereum.CallMsg, n *big.Int) ([]byte, error) {
+	// the answer is read first: it is what the chain said when the read
+	// was made
+	res, err := h.stakedOverlay.CallContract(ctx, call, n)
+	h.started <- struct{}{}
+	<-h.release
+	return res, err
+}
+
+// An Invalidate that comes while a read is in flight is not lost: that
+// read's answer may predate the stake change, so the next MayPlay reads
+// again.
+func TestOverlayInvalidateDuringRead(t *testing.T) {
+	t.Parallel()
+
+	mine := common.HexToHash("0xabc")
+	h := &heldOverlay{started: make(chan struct{}, 2), release: make(chan struct{}, 2)}
+	h.set(mine, nil)
+	c := chaincheck.NewOverlayCheck(h, addrST, abis.Staking, common.HexToAddress("0x77"), mine.Bytes(), log.Noop, nil)
+	ctx := context.Background()
+
+	done := make(chan chaincheck.OverlayOutcome)
+	go func() { done <- c.Check(ctx) }()
+	<-h.started
+	c.Invalidate() // a stake change lands while the read is in flight
+	h.set(common.HexToHash("0xdef"), nil)
+	h.release <- struct{}{}
+	if got := <-done; got != chaincheck.OverlayAgrees {
+		t.Fatalf("the in-flight read answered %v", got)
+	}
+
+	h.release <- struct{}{} // let the next read through
+	if c.MayPlay(ctx) {
+		t.Fatal("plays on the changed overlay: the Invalidate during the read was lost")
+	}
+	if h.reads != 2 {
+		t.Fatalf("%d reads, want 2", h.reads)
+	}
+}
