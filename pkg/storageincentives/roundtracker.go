@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ethersphere/bee/v2/pkg/chaincheck"
 	"github.com/ethersphere/bee/v2/pkg/log"
 	m "github.com/ethersphere/bee/v2/pkg/metrics"
 	"github.com/ethersphere/bee/v2/pkg/storageincentives/redistribution"
@@ -85,7 +86,11 @@ type RoundTrackerOptions struct {
 	// OwedAtStart reports a reveal owed from before the start, for the
 	// start refusal's error. Nil: none.
 	OwedAtStart func() (round, lastBlock uint64, ok bool)
-	Logger      log.Logger
+	// Failures is the chain checks' shared counter: each disagreement is
+	// also counted there, as round-length or phase-split (#907). Nil
+	// counts nothing.
+	Failures *chaincheck.Failures
+	Logger   log.Logger
 }
 
 // splitResult is the state of one phase-split read.
@@ -431,6 +436,7 @@ func (t *RoundTracker) failed(kind string, round uint64, why string) {
 // run.
 func (t *RoundTracker) disagreed(kind string, round uint64, why string, confirmedElsewhere, agreedElsewhere bool) {
 	t.metrics.RoundStructureMismatch.Inc()
+	t.o.Failures.Fail(checkName(kind))
 
 	t.mu.Lock()
 	t.noPlay[round] = struct{}{}
@@ -461,6 +467,17 @@ func (t *RoundTracker) disagreed(kind string, round uint64, why string, confirme
 		"check", kind, "round", round, "length", length, "reason", why, "another_endpoint_agrees", agreedElsewhere)
 }
 
+// checkName is the chain check a round check of kind reports to: the
+// phase-split reads are check 5; the start read, the pins and learning
+// read currentRound(), which is check 4 and, in the same read, check 6
+// (spec section 12).
+func checkName(kind string) string {
+	if strings.HasPrefix(kind, "phase-split") {
+		return chaincheck.PhaseSplit
+	}
+	return chaincheck.RoundLength
+}
+
 // CheckAtStart confirms a stated length at start (checks 4 and 6, spec
 // section 5.3): currentRound() at a real head h must equal h / L. A read
 // that disagrees is read again, on another endpoint when there is one,
@@ -487,6 +504,7 @@ func (t *RoundTracker) CheckAtStart(ctx context.Context) error {
 		return nil
 	}
 	t.metrics.RoundStructureMismatch.Inc()
+	t.o.Failures.Fail(chaincheck.RoundLength)
 	t.logger.Warning("the contract's round disagrees with the configured round length; reading again", "length", l, "head", h, "contract_round", got, "expected_round", h/l)
 
 	// the second read: another endpoint, or the same at the next head
@@ -510,6 +528,7 @@ func (t *RoundTracker) CheckAtStart(ctx context.Context) error {
 		return nil
 	}
 	t.metrics.RoundStructureMismatch.Inc()
+	t.o.Failures.Fail(chaincheck.RoundLength)
 	msg := fmt.Sprintf("with %d-block rounds the head %d is in round %d, but Redistribution.currentRound() answered %d (and %d at block %d on a second read); set redistribution-blocks-per-round (storage-incentives.blocks-per-round) to the deployment's round length, or to auto",
 		l, h, h/l, got, got2, h2)
 	if t.o.OwedAtStart != nil {
@@ -743,6 +762,7 @@ func (t *RoundTracker) LearnTick(ctx context.Context) {
 	if t.o.Validate != nil {
 		if err := t.o.Validate(l); err != nil {
 			t.metrics.RoundStructureMismatch.Inc()
+			t.o.Failures.Fail(chaincheck.RoundLength)
 			t.mu.Lock()
 			t.stopped = true
 			t.mu.Unlock()
@@ -763,6 +783,7 @@ func (t *RoundTracker) LearnTick(ctx context.Context) {
 
 func (t *RoundTracker) learnDisagreed(round uint64, why string) {
 	t.metrics.RoundStructureMismatch.Inc()
+	t.o.Failures.Fail(chaincheck.RoundLength)
 	t.mu.Lock()
 	t.firstPin.ok = false
 	t.mu.Unlock()

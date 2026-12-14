@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ethersphere/bee/v2/pkg/chaincheck"
 	"github.com/ethersphere/bee/v2/pkg/log"
 	m "github.com/ethersphere/bee/v2/pkg/metrics"
 	"github.com/ethersphere/bee/v2/pkg/storage"
@@ -79,6 +80,11 @@ type BlockOrderOptions struct {
 	Logger log.Logger
 	// Now is the clock; nil is time.Now.
 	Now func() time.Time
+	// Failures is the chain checks' shared counter: a step back, a
+	// forward jump and a postage block past the next round's start are
+	// also counted there as block-continuity (check 8, #907). Nil counts
+	// nothing.
+	Failures *chaincheck.Failures
 }
 
 // BlockOrder is the block order check. A BlockOrder without a store
@@ -220,6 +226,7 @@ func (b *BlockOrder) Observe(head uint64) {
 		switch {
 		case started:
 			b.metrics.BlockOrderErrors.Inc()
+			b.o.Failures.Fail(chaincheck.BlockContinuity)
 			b.logger.Error(nil, "the chain head is more than 64 blocks below the highest head seen; not playing until it is back (an owed reveal is still sent). A lagging blockchain rpc endpoint, or a renumbering of the chain, causes this; after a renumbering, restart with --resync",
 				"head", head, "highest_seen", record)
 			if onStepBack != nil {
@@ -276,6 +283,7 @@ func (b *BlockOrder) logJump(jumped bool, from, head, threshold uint64) {
 		return
 	}
 	b.metrics.BlockForwardJumps.Inc()
+	b.o.Failures.Fail(chaincheck.BlockContinuity)
 	b.logger.Warning("the chain head jumped forward by more than expected; rounds in between are not played", "from", from, "head", head, "blocks", head-from, "threshold", threshold)
 }
 
@@ -350,6 +358,7 @@ func (b *BlockOrder) EstimatedBlock() (uint64, bool) {
 // cut-off).
 func (b *BlockOrder) countBlockOrderError() {
 	b.metrics.BlockOrderErrors.Inc()
+	b.o.Failures.Fail(chaincheck.BlockContinuity)
 }
 
 type blockOrderMetrics struct {
