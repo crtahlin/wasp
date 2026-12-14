@@ -7,6 +7,8 @@ package chainprofile
 import (
 	"errors"
 	"fmt"
+	"math"
+	"slices"
 	"strings"
 	"time"
 
@@ -212,7 +214,23 @@ func validate(p Profile) []error {
 	if p.ChainID <= 0 {
 		add(fmt.Errorf("chain-id %d: must be a positive chain ID", p.ChainID))
 	}
+	// A factor of 1 or less would refuse a node whose block time is
+	// exactly right as soon as the chain's mean moves at all (#907).
+	if f := p.BlockTime.RefuseFactor; f < 0 || (f > 0 && f <= 1) || math.IsNaN(f) || math.IsInf(f, 0) {
+		add(fmt.Errorf("block-time.refuse-factor %g: must be 0, which turns the check off, or above 1", f))
+	}
+	for name := range p.Contracts.BytecodeHashes {
+		if !slices.Contains(BytecodeHashNames(), name) {
+			add(fmt.Errorf("contracts.bytecode-hashes.%s: not a contract the start check reads; use %s", name, strings.Join(BytecodeHashNames(), ", ")))
+		}
+	}
 	return errs
+}
+
+// BytecodeHashNames are the contract names contracts.bytecode-hashes
+// takes: the contracts the start check scans (#907, spec section 12).
+func BytecodeHashNames() []string {
+	return []string{"postage-stamp", "redistribution", "staking", "storage-price-oracle"}
 }
 
 // applyFlags applies the existing settings to a profile. With log set, it
@@ -357,12 +375,9 @@ func notApplied(p Profile) []string {
 			out = append(out, fmt.Sprintf("%s=%v (#%s)", key, value, issue))
 		}
 	}
-	check(p.BlockTime.RefuseFactor != g.BlockTime.RefuseFactor, "block-time.refuse-factor", p.BlockTime.RefuseFactor, "907")
 	check(p.BlockProduction != g.BlockProduction, "block-production", p.BlockProduction, "906")
 	check(p.Randomness != g.Randomness, "randomness", p.Randomness, "906")
 	check(p.L1DataFee != g.L1DataFee, "l1-data-fee", p.L1DataFee, "906")
-	check(len(p.Contracts.BytecodeHashes) > 0, "contracts.bytecode-hashes", len(p.Contracts.BytecodeHashes), "907")
-	check(p.StorageIncentives.SampleBudgetWarning != g.StorageIncentives.SampleBudgetWarning, "storage-incentives.sample-budget-warning", p.StorageIncentives.SampleBudgetWarning, "907")
 	check(p.Postage.BatchUsableBlocks != g.Postage.BatchUsableBlocks, "postage.batch-usable-blocks", p.Postage.BatchUsableBlocks, "904")
 	check(p.RPC.MaxBlockLag != g.RPC.MaxBlockLag, "rpc.max-block-lag", p.RPC.MaxBlockLag, "904")
 	check(p.Transactions.CancellationDepth != g.Transactions.CancellationDepth, "transactions.cancellation-depth", p.Transactions.CancellationDepth, "904")

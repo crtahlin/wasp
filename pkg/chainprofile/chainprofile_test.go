@@ -376,6 +376,10 @@ func TestFileRefusals(t *testing.T) {
 		{"not yaml", "base: [gnosis\n", "parse"},
 		{"postage address without deploy block", "base: gnosis\ncontracts:\n  postage-stamp: {address: \"0x1000000000000000000000000000000000000001\"}\n", "deploy-block: required when"},
 		{"drift warning zero", "base: gnosis\nblock-time:\n  drift-warning: 0%\n", "drift-warning"},
+		{"refuse factor negative", "base: gnosis\nblock-time:\n  refuse-factor: -1\n", "refuse-factor -1"},
+		{"refuse factor one", "base: gnosis\nblock-time:\n  refuse-factor: 1\n", "refuse-factor 1"},
+		{"refuse factor half", "base: gnosis\nblock-time:\n  refuse-factor: 0.5\n", "refuse-factor 0.5"},
+		{"bytecode hash name", "base: gnosis\ncontracts:\n  bytecode-hashes: {token: \"0x1111111111111111111111111111111111111111111111111111111111111111\"}\n", "contracts.bytecode-hashes.token"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -590,13 +594,14 @@ func TestWarnings(t *testing.T) {
 	}
 
 	_, logs = load(t, "gnosis-eez", 1, chainprofile.Flags{})
-	for _, want := range []string{"proposals", "transactions.cancellation-depth=30 (#904)", "block-time.refuse-factor=2 (#907)", "randomness=sequencer (#906)"} {
+	for _, want := range []string{"proposals", "transactions.cancellation-depth=30 (#904)", "randomness=sequencer (#906)"} {
 		if !strings.Contains(logs, want) {
 			t.Errorf("gnosis-eez: want %q in:\n%s", want, logs)
 		}
 	}
-	// applied since #903: the round keys and the storage PriceOracle
-	for _, applied := range []string{"postage.confirmation-depth", "phase-check-blocks", "cancel-at-remaining-blocks", "storage-price-oracle"} {
+	// applied since #903: the round keys and the storage PriceOracle;
+	// since #907: the block-time refusal factor
+	for _, applied := range []string{"postage.confirmation-depth", "phase-check-blocks", "cancel-at-remaining-blocks", "storage-price-oracle", "refuse-factor"} {
 		if strings.Contains(logs, applied) {
 			t.Errorf("an applied key %s was listed as not applied:\n%s", applied, logs)
 		}
@@ -757,5 +762,27 @@ func TestPercentagesNeedTheirSign(t *testing.T) {
 	res, _ := load(t, writeFile(t, "base: gnosis\nblock-time:\n  drift-warning: 20\n"), 1, chainprofile.Flags{})
 	if res.Pending == nil || !strings.Contains(res.Pending.Error(), "with a % sign") {
 		t.Errorf("plain number: pending %v, want it to say to write it with %%", res.Pending)
+	}
+}
+
+// The keys #907 applies are accepted in their range and no longer listed
+// as not applied: block-time.refuse-factor 0 or above 1, a bytecode hash
+// of a scanned contract, and the sample budget share.
+func TestStartCheckKeysApplied(t *testing.T) {
+	t.Parallel()
+
+	for _, body := range []string{
+		"base: gnosis\nblock-time:\n  refuse-factor: 0\n",
+		"base: gnosis\nblock-time:\n  refuse-factor: 1.25\n",
+		"base: gnosis\ncontracts:\n  bytecode-hashes: {staking: \"0x1111111111111111111111111111111111111111111111111111111111111111\", storage-price-oracle: \"0x2222222222222222222222222222222222222222222222222222222222222222\"}\n",
+		"base: gnosis\nstorage-incentives:\n  sample-budget-warning: 50%\n",
+	} {
+		res, logs := load(t, writeFile(t, body), 1, chainprofile.Flags{})
+		if res.Pending != nil {
+			t.Errorf("%q refused: %v", body, res.Pending)
+		}
+		if strings.Contains(logs, "not applied") {
+			t.Errorf("%q listed as not applied:\n%s", body, logs)
+		}
 	}
 }

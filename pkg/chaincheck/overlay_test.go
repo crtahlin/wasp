@@ -1,0 +1,114 @@
+// Copyright 2026 The Wasp Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package chaincheck_test
+
+import (
+	"context"
+	"errors"
+	"math/big"
+	"sync"
+	"testing"
+
+	"github.com/ethereum/go-ethereum"
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethersphere/bee/v2/pkg/chaincheck"
+	"github.com/ethersphere/bee/v2/pkg/log"
+)
+
+// stakedOverlay answers Staking.overlayOfAddress().
+type stakedOverlay struct {
+	mu      sync.Mutex
+	overlay [32]byte
+	err     error
+	reads   int
+}
+
+func (s *stakedOverlay) set(o [32]byte, err error) {
+	s.mu.Lock()
+	s.overlay, s.err = o, err
+	s.mu.Unlock()
+}
+
+func (s *stakedOverlay) CallContract(_ context.Context, call ethereum.CallMsg, _ *big.Int) ([]byte, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.reads++
+	if s.err != nil {
+		return nil, s.err
+	}
+	if *call.To != addrST {
+		return nil, errors.New("wrong contract")
+	}
+	return abis.Staking.Methods["overlayOfAddress"].Outputs.Pack(s.overlay)
+}
+
+// Check 7: a staked overlay that is not the node's stops play and is
+// counted; the node's own overlay, no stake, and a failed read let it
+// play. The overlay is read again only after Invalidate.
+func TestOverlayCheck(t *testing.T) {
+	t.Parallel()
+
+	mine := common.HexToHash("0xabc")
+	other := common.HexToHash("0xdef")
+	ctx := context.Background()
+
+	for _, tc := range []struct {
+		name    string
+		staked  [32]byte
+		err     error
+		outcome chaincheck.OverlayOutcome
+		play    bool
+	}{
+		{"agrees", mine, nil, chaincheck.OverlayAgrees, true},
+		{"not staked", [32]byte{}, nil, chaincheck.OverlayNotStaked, true},
+		{"disagrees", other, nil, chaincheck.OverlayDisagrees, false},
+		{"read fails", [32]byte{}, errors.New("timeout"), chaincheck.OverlayNotRead, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			s := &stakedOverlay{}
+			s.set(tc.staked, tc.err)
+			f := chaincheck.NewFailures()
+			c := chaincheck.NewOverlayCheck(s, addrST, abis.Staking, common.HexToAddress("0x77"), mine.Bytes(), log.Noop, f)
+			if got := c.Check(ctx); got != tc.outcome {
+				t.Fatalf("outcome %v, want %v", got, tc.outcome)
+			}
+			if got := c.MayPlay(ctx); got != tc.play {
+				t.Fatalf("may play %v, want %v", got, tc.play)
+			}
+			want := 0.0
+			if tc.outcome == chaincheck.OverlayDisagrees {
+				want = 1
+			}
+			if got := f.Count(chaincheck.Overlay); got != want {
+				t.Fatalf("failures{check=overlay} = %v, want %v", got, want)
+			}
+		})
+	}
+
+	t.Run("invalidate", func(t *testing.T) {
+		t.Parallel()
+		s := &stakedOverlay{}
+		s.set(mine, nil)
+		c := chaincheck.NewOverlayCheck(s, addrST, abis.Staking, common.HexToAddress("0x77"), mine.Bytes(), log.Noop, nil)
+		c.Check(ctx)
+		s.set(other, nil) // the stake changed elsewhere
+		if !c.MayPlay(ctx) || s.reads != 1 {
+			t.Fatalf("read again without Invalidate (%d reads)", s.reads)
+		}
+		c.Invalidate()
+		if c.MayPlay(ctx) {
+			t.Fatal("plays on a changed overlay after Invalidate")
+		}
+		if c.MayPlay(ctx); s.reads != 2 {
+			t.Fatalf("%d reads, want 2: read once after Invalidate", s.reads)
+		}
+		s.set(mine, nil)
+		c.Invalidate()
+		if !c.MayPlay(ctx) {
+			t.Fatal("does not play after the overlay was changed back")
+		}
+	})
+}
