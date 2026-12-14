@@ -201,7 +201,10 @@ with `make binary REACHABILITY_OVERRIDE_PUBLIC=true`; a frozen copy of
 `scripts/localchain/` at `acefa4151`; 2 s blocks, 152-block rounds, 2 nodes,
 anvil 1.5.1-stable. Run directories are under
 `~/.cache/wasp-localchain/runs/` with the names given below. Times in node
-logs are local time (UTC+1).
+logs are local time (UTC+1). Log lines are quoted as that build wrote
+them; later commits on the branch reworded the listener's line (it names
+the backend's block number) and the line logged when a step back ends (one
+wording per case), without changing what the node does.
 
 ### Rounds 0 and 1 not played (runs 912-c1a-2s, 912-c1b-2s, 912-c1c-2s)
 
