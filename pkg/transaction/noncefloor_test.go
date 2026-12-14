@@ -630,6 +630,21 @@ func TestNonceFloorRestartAndReset(t *testing.T) {
 		t.Fatalf("the reset did not log the deleted floor once: %s", h.logs.buf.String())
 	}
 
+	// the reset option with no floor stored: nothing to delete, and the
+	// operator is told so
+	_ = h.svc.Close()
+	_ = h.monitor.Close()
+	if err := h.store.Delete(transaction.NonceFloorKey); err != nil {
+		t.Fatal(err)
+	}
+	h.start()
+	if h.logs.count("there is no transaction nonce floor to delete") != 1 {
+		t.Fatalf("the reset with no floor was not logged once: %s", h.logs.buf.String())
+	}
+	if h.logs.count("deleted the transaction nonce floor") != 1 {
+		t.Fatal("the reset with no floor logged a deletion")
+	}
+
 	// the reset option off: nothing is deleted
 	if err := transaction.RaiseFloor(h.svc, 60); err != nil {
 		t.Fatal(err)
@@ -638,6 +653,9 @@ func TestNonceFloorRestartAndReset(t *testing.T) {
 	h.restart()
 	if v, _ := readFloor(t, h.store); v != 60 {
 		t.Fatalf("floor %d without the reset, want 60", v)
+	}
+	if h.logs.count("there is no transaction nonce floor to delete") != 1 {
+		t.Fatal("a start without the reset logged that there was no floor to delete")
 	}
 }
 

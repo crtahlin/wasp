@@ -89,6 +89,8 @@ func (t *transactionService) prepareFloor(ctx context.Context) error {
 		}
 		t.logger.Info("deleted the transaction nonce floor (transaction-reset-nonce-floor); remove the setting before the next start", "deleted_floor", floor)
 		ok = false
+	} else if t.resetNonceFloor {
+		t.logger.Info("transaction-reset-nonce-floor is set, but there is no transaction nonce floor to delete; remove the setting before the next start")
 	}
 	if ok {
 		return nil
