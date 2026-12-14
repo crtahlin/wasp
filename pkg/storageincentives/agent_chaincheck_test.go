@@ -11,6 +11,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/ethersphere/bee/v2/pkg/storer"
 	mockstorer "github.com/ethersphere/bee/v2/pkg/storer/mock"
 )
 
@@ -134,6 +135,12 @@ func TestSampleBudgetWarning(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			f, _, _, logs := sampleFixture(t, 0)
+			// The sample takes at least 1 ms: a mock sample can measure
+			// 0 on a coarse clock (Windows), which no budget is below.
+			f.agent.store = mockstorer.NewReserve(
+				mockstorer.WithSample(storer.RandSample(t, nil)),
+				mockstorer.WithSampleHook(func() { time.Sleep(time.Millisecond) }),
+			)
 			f.agent.blockTime = func() time.Duration { return tc.bt }
 			f.agent.SetSampleBudgetWarning(tc.share)
 			f.state().SetCurrentBlock(testBlocksPerRound + 9) // round 1, claim
