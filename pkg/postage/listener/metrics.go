@@ -34,12 +34,22 @@ type metrics struct {
 	SecondsSinceProgress prometheus.Gauge
 	BlocksBehind         prometheus.Gauge
 	PageBlocks           prometheus.Gauge
+
+	// BlockOrderErrors counts the times the head was more than 64 blocks
+	// below the block the batch store has synced to (#912).
+	BlockOrderErrors prometheus.Counter
 }
 
 func newMetrics() metrics {
 	subsystem := "postage_listener"
 
 	return metrics{
+		BlockOrderErrors: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: m.Namespace,
+			Subsystem: subsystem,
+			Name:      "block_order_errors_total",
+			Help:      "Times the chain head was more than 64 blocks below the block the batch store has synced to: a lagging endpoint or a renumbered chain (wasp #912).",
+		}),
 		// aggregate events handled
 		EventsProcessed: prometheus.NewCounter(prometheus.CounterOpts{
 			Namespace: m.Namespace,

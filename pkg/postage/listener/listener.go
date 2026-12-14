@@ -38,6 +38,12 @@ const loggerName = "listener"
 // catch-up makes a fifth of the log queries it would make with 1000.
 const DefaultBlockPage = uint64(5000)
 
+// stepBackBlocks is how far the head may be below the stored block before
+// the listener reports a step back: the storage incentives' read window
+// (pkg/storageincentives, readWindow), deeper than any reorganisation the
+// chains in scope have (#912).
+const stepBackBlocks = 64
+
 const (
 	blockPageSnapshot  = 50000     // how many blocks to sync every time from snapshot
 	defaultBatchFactor = uint64(5) // minimal number of blocks to sync at once
@@ -497,6 +503,9 @@ func (l *listener) Listen(ctx context.Context, from uint64, updater postage.Even
 	l.caughtUpOnce.Store(false)
 	l.listening.Store(true)
 	lastConfirmedBlock := uint64(0)
+	// stepBackLogged: the head being far below the stored block has been
+	// logged since the head was last at or above it (#912)
+	stepBackLogged := false
 
 	// The snapshot listener's caller waits for the snapshot to be applied
 	// and treats the synced signal as success, so a stale snapshot load
@@ -570,6 +579,25 @@ func (l *listener) Listen(ctx context.Context, from uint64, updater postage.Even
 				continue
 			}
 			l.headOkAt.Store(time.Now().UnixNano())
+
+			// A head far below the block already synced is a step back in
+			// block numbers: a lagging endpoint or a renumbered chain. The
+			// listener still waits for the head, as below, but says so once
+			// instead of waiting silently (spec section 7).
+			if !isSnapshot && from > 0 {
+				stored := from - 1
+				switch {
+				case to+stepBackBlocks < stored:
+					if !stepBackLogged {
+						stepBackLogged = true
+						l.metrics.BlockOrderErrors.Inc()
+						l.logger.Error(nil, "the chain head is more than 64 blocks below the block the batch store has synced to; waiting for the head. A lagging blockchain rpc endpoint, or a renumbering of the chain, causes this; after a renumbering, restart with --resync",
+							"stored_block", stored, "head", to)
+					}
+				case to >= stored:
+					stepBackLogged = false
+				}
+			}
 
 			if to < l.confirmationDepth {
 				// in a test blockchain there might be not be enough blocks yet
