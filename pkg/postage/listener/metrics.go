@@ -35,8 +35,9 @@ type metrics struct {
 	BlocksBehind         prometheus.Gauge
 	PageBlocks           prometheus.Gauge
 
-	// BlockOrderErrors counts the times the head was more than 64 blocks
-	// below the block the batch store has synced to (#912).
+	// BlockOrderErrors counts the times the block number the backend
+	// reports was more than 64 blocks below the block the batch store has
+	// synced to (#912).
 	BlockOrderErrors prometheus.Counter
 }
 
@@ -48,7 +49,7 @@ func newMetrics() metrics {
 			Namespace: m.Namespace,
 			Subsystem: subsystem,
 			Name:      "block_order_errors_total",
-			Help:      "Times the chain head was more than 64 blocks below the block the batch store has synced to: a lagging endpoint or a renumbered chain (wasp #912).",
+			Help:      "Times the block number the blockchain backend reports was more than 64 blocks below the block the batch store has synced to: a lagging endpoint or a renumbered chain (wasp #912).",
 		}),
 		// aggregate events handled
 		EventsProcessed: prometheus.NewCounter(prometheus.CounterOpts{

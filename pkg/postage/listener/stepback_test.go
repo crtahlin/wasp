@@ -53,7 +53,7 @@ func TestListenerReportsStepBackOnce(t *testing.T) {
 	t.Parallel()
 
 	const stored = 10_000
-	const line = "more than 64 blocks below the block the batch store has synced to"
+	const line = "the block number the blockchain backend reports is more than 64 blocks below the block the batch store has synced to"
 
 	buf := &syncBuffer{}
 	logger := log.NewLogger("stepback-test", log.WithSink(buf), log.WithVerbosity(log.VerbosityAll))

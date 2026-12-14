@@ -580,10 +580,12 @@ func (l *listener) Listen(ctx context.Context, from uint64, updater postage.Even
 			}
 			l.headOkAt.Store(time.Now().UnixNano())
 
-			// A head far below the block already synced is a step back in
-			// block numbers: a lagging endpoint or a renumbered chain. The
-			// listener still waits for the head, as below, but says so once
-			// instead of waiting silently (spec section 7).
+			// A block number far below the block already synced is a step
+			// back in block numbers: a lagging endpoint or a renumbered
+			// chain. The listener still waits for it, as below, but says so
+			// once instead of waiting silently (spec section 7). The block
+			// number is the backend's: between header reads, the wrapped
+			// backend estimates it from the last header and the time since.
 			if !isSnapshot && from > 0 {
 				stored := from - 1
 				switch {
@@ -591,8 +593,8 @@ func (l *listener) Listen(ctx context.Context, from uint64, updater postage.Even
 					if !stepBackLogged {
 						stepBackLogged = true
 						l.metrics.BlockOrderErrors.Inc()
-						l.logger.Error(nil, "the chain head is more than 64 blocks below the block the batch store has synced to; waiting for the head. A lagging blockchain rpc endpoint, or a renumbering of the chain, causes this; after a renumbering, restart with --resync",
-							"stored_block", stored, "head", to)
+						l.logger.Error(nil, "the block number the blockchain backend reports is more than 64 blocks below the block the batch store has synced to; waiting for it. A lagging blockchain rpc endpoint, or a renumbering of the chain, causes this; after a renumbering, restart with --resync",
+							"stored_block", stored, "backend_block_number", to)
 					}
 				case to >= stored:
 					stepBackLogged = false
