@@ -231,9 +231,11 @@ func (b *BlockOrder) Observe(head uint64) {
 		return
 	}
 
-	var resumed bool
+	// An unconfirmed step back ends at the first head within 64 blocks of
+	// the record; a confirmed one only at a head at or above it.
+	var resumed, wasConfirmed bool
 	if b.state != stepNone && (b.state == stepUnconfirmed || head >= b.record.Block) {
-		resumed = true
+		resumed, wasConfirmed = true, b.state == stepConfirmed
 		b.state = stepNone
 		if l != 0 {
 			b.skipThrough, b.haveSkip = head/l, true
@@ -256,8 +258,11 @@ func (b *BlockOrder) Observe(head uint64) {
 	b.mu.Unlock()
 
 	b.logJump(jumped, jumpFrom, head, jumpThreshold)
-	if resumed {
-		b.logger.Info("the chain head is back within 64 blocks of the highest head seen; playing again from the next round", "head", head)
+	switch {
+	case resumed && wasConfirmed:
+		b.logger.Info("the chain head is back at the highest head seen; playing again from the next round", "head", head)
+	case resumed:
+		b.logger.Info("the step back was not confirmed: the next chain head is within 64 blocks of the highest head seen; playing again from the next round", "head", head)
 	}
 	if save != nil {
 		if err := b.o.Store.Put(highestHeadKey, save); err != nil {
@@ -363,7 +368,7 @@ func newBlockOrderMetrics() blockOrderMetrics {
 			Namespace: m.Namespace,
 			Subsystem: "storageincentives",
 			Name:      "block_order_errors_total",
-			Help:      "Times block numbers were out of order: a real head more than 64 blocks below the highest head seen, or a postage block past the next round's start; the node does not play then, an owed reveal is still sent (wasp #912).",
+			Help:      "Times block numbers were out of order: a real head more than 64 blocks below the highest head seen, or, for a lottery sample, a postage block past the next round's start (an /rchash call in that state is refused and not counted); the node does not play then, an owed reveal is still sent (wasp #912).",
 		}),
 		BlockForwardJumps: prometheus.NewCounter(prometheus.CounterOpts{
 			Namespace: m.Namespace,

@@ -907,7 +907,7 @@ func (a *Agent) reserveSampleAndHash(ctx context.Context, anchor []byte, depth u
 		if err != nil {
 			return sampleResult{}, err
 		}
-		minBalance, err := a.minBatchBalance()
+		minBalance, err := a.minBatchBalance(storer.IsLotterySample(ctx))
 		if err != nil {
 			return sampleResult{}, err
 		}
@@ -962,16 +962,20 @@ func (a *Agent) makeSample(ctx context.Context, committedDepth uint8) (SampleDat
 // minBatchBalance is the batch-balance cut-off of the sample: a batch
 // must still have a balance at the start of the round after next. When
 // the stored postage block is past that start, as after a step back in
-// block numbers, the cut-off cannot be computed: one error is logged and
-// counted, and errBlockOrder returned, so the round is not played (spec
-// section 7).
-func (a *Agent) minBatchBalance() (*big.Int, error) {
+// block numbers, the cut-off cannot be computed and errBlockOrder is
+// returned. For the lottery's sample (lottery) one error is logged and
+// counted, and the round is not played (spec section 7); an /rchash call
+// gets the error only, as it plays no round.
+func (a *Agent) minBatchBalance(lottery bool) (*big.Int, error) {
 	cs := a.chainStateGetter.GetChainState()
 	l := a.rounds.Length()
 	if l == 0 {
 		return nil, errRoundLengthUnknown
 	}
 	nextRoundBlockNumber := ((a.state.currentBlock() / l) + 2) * l
+	if cs.Block > nextRoundBlockNumber && !lottery {
+		return nil, fmt.Errorf("%w: postage block %d, next round start %d", errBlockOrder, cs.Block, nextRoundBlockNumber)
+	}
 	if cs.Block > nextRoundBlockNumber {
 		a.order().countBlockOrderError()
 		a.logger.Error(nil, "the postage chain state is ahead of the next round's start; not playing this round. A lagging blockchain rpc endpoint, or a renumbering of the chain, causes this",

@@ -157,7 +157,7 @@ func TestMinBatchBalanceBlockOrder(t *testing.T) {
 			t.Parallel()
 			f, _, _, logs := sampleFixture(t, tc.postage)
 			f.state().SetCurrentBlock(testBlocksPerRound + 4)
-			got, err := f.agent.minBatchBalance()
+			got, err := f.agent.minBatchBalance(true)
 			errs := counter(t, f.revealer.order.metrics.BlockOrderErrors)
 			if tc.want < 0 {
 				if !errors.Is(err, errBlockOrder) || errs != 1 || logs.count("postage chain state is ahead") != 1 {
@@ -188,6 +188,28 @@ func TestSampleNotTakenWhenPostageAhead(t *testing.T) {
 	}
 	if n := logs.count("postage chain state is ahead"); n != 1 {
 		t.Fatalf("%d error lines, want 1", n)
+	}
+	if n := counter(t, f.revealer.order.metrics.BlockOrderErrors); n != 1 {
+		t.Fatalf("%v block order errors counted, want 1", n)
+	}
+}
+
+// An /rchash call with the postage block ahead is refused, and neither
+// logged nor counted as a round not played: it plays no round.
+func TestRchashWhenPostageAheadNotCounted(t *testing.T) {
+	t.Parallel()
+
+	f, _, _, logs := sampleFixture(t, 1000)
+	f.state().SetCurrentBlock(2*testBlocksPerRound + 9)
+	anchor := make([]byte, 32)
+	if _, err := f.agent.SampleWithProofs(context.Background(), anchor, anchor, 0); !errors.Is(err, errBlockOrder) {
+		t.Fatalf("SampleWithProofs: %v, want the block order error", err)
+	}
+	if n := counter(t, f.revealer.order.metrics.BlockOrderErrors); n != 0 {
+		t.Fatalf("%v block order errors counted for /rchash", n)
+	}
+	if n := logs.count("postage chain state is ahead"); n != 0 {
+		t.Fatalf("%d error lines for /rchash", n)
 	}
 }
 

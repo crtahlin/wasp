@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ethersphere/bee/v2/pkg/log"
 	"github.com/ethersphere/bee/v2/pkg/statestore/mock"
 	"github.com/ethersphere/bee/v2/pkg/storage"
 )
@@ -45,6 +46,22 @@ func newTestBlockOrder(store storage.StateStorer, clock *fakeClock) *BlockOrder 
 		Now:       clock.Now,
 	})
 }
+
+// newLoggedBlockOrder is newTestBlockOrder logging into logs.
+func newLoggedBlockOrder(clock *fakeClock, logs *lockedBuffer) *BlockOrder {
+	return NewBlockOrder(BlockOrderOptions{
+		Store:     mock.NewStateStore(),
+		BlockTime: func() time.Duration { return 5 * time.Second },
+		Length:    func() uint64 { return boLength },
+		Now:       clock.Now,
+		Logger:    log.NewLogger("blockorder", log.WithSink(logs), log.WithVerbosity(log.VerbosityAll)).Build(),
+	})
+}
+
+const (
+	resumeUnconfirmed = "the step back was not confirmed: the next chain head is within 64 blocks of the highest head seen"
+	resumeConfirmed   = "the chain head is back at the highest head seen"
+)
 
 // heads observes each head 5 blocks (25 s) after the last.
 func observeHeads(b *BlockOrder, clock *fakeClock, heads ...uint64) {
@@ -111,12 +128,39 @@ func TestBlockOrderStepBackConfirmation(t *testing.T) {
 		}
 	})
 
+	// resolved by a head within 64 blocks of the record but below it: only
+	// the round of that head is skipped
+	t.Run("unconfirmed, next head below the record", func(t *testing.T) {
+		t.Parallel()
+		clock := newFakeClock()
+		logs := &lockedBuffer{}
+		b := newLoggedBlockOrder(clock, logs)
+		observeHeads(b, clock, 15_200, 15_205) // record 15,200
+		observeHeads(b, clock, 15_100)         // step back
+		observeHeads(b, clock, 15_180)         // 20 below the record: round 99
+		if logs.count(resumeUnconfirmed) != 1 || logs.count(resumeConfirmed) != 0 {
+			t.Fatal("the line logged when the step back ended does not say it was not confirmed")
+		}
+		if b.SteppedBack() {
+			t.Fatal("an unconfirmed step back did not end at a head within 64 blocks of the record")
+		}
+		if b.MayPlay(99) || !b.MayPlay(100) {
+			t.Fatalf("may play round 99 %v, round 100 %v; want only round 99 skipped", b.MayPlay(99), b.MayPlay(100))
+		}
+	})
+
 	t.Run("confirmed", func(t *testing.T) {
 		t.Parallel()
 		clock := newFakeClock()
-		b := newTestBlockOrder(mock.NewStateStore(), clock)
+		logs := &lockedBuffer{}
+		b := newLoggedBlockOrder(clock, logs)
 		hooks := 0
 		b.setOnStepBack(func() { hooks++ })
+		defer func() {
+			if logs.count(resumeConfirmed) != 1 || logs.count(resumeUnconfirmed) != 0 {
+				t.Error("the line logged when a confirmed step back ended does not say the head is back at the record")
+			}
+		}()
 		observeHeads(b, clock, 15_200, 15_205) // record 15,200
 		observeHeads(b, clock, 15_100, 15_110) // step back, confirmed
 		observeHeads(b, clock, 15_190)         // within 64, below the record
