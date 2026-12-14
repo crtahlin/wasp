@@ -322,5 +322,5 @@ func newRevealerMetrics() revealerMetrics {
 
 // Metrics returns the Revealer's collectors.
 func (r *Revealer) Metrics() []prometheus.Collector {
-	return m.PrometheusCollectorsFromFields(r.metrics)
+	return append(m.PrometheusCollectorsFromFields(r.metrics), r.order.Metrics()...)
 }

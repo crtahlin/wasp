@@ -20,6 +20,16 @@ func BlocksBehindGauge(l postage.Listener) float64 {
 	return m.GetGauge().GetValue()
 }
 
+// BlockOrderErrors reads the block_order_errors_total counter of a
+// listener.
+func BlockOrderErrors(l postage.Listener) float64 {
+	var m dto.Metric
+	if err := l.(*listener).metrics.BlockOrderErrors.Write(&m); err != nil {
+		return -2
+	}
+	return m.GetCounter().GetValue()
+}
+
 var (
 	TailSize          = DefaultConfirmationDepth
 	BatchFactor       = defaultBatchFactor

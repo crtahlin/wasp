@@ -218,7 +218,7 @@ func TestPurgeRoundData(t *testing.T) {
 	// currentRound - purgeDataOlderThenXRounds
 	for i := range uint64(roundsCount) {
 		state.SetCurrentEvent(0, i)
-		state.purgeStaleRoundData()
+		state.purgeStaleRoundData(nil)
 
 		if i <= purgeStaleDataThreshold {
 			assertHasDataAtRound(i, hasRoundData[i])
@@ -232,7 +232,7 @@ func TestPurgeRoundData(t *testing.T) {
 	// Purge remaining data in single go
 	round := uint64(roundsCount + purgeStaleDataThreshold)
 	state.SetCurrentEvent(0, round)
-	state.purgeStaleRoundData()
+	state.purgeStaleRoundData(nil)
 
 	// One more time assert that everything was purged
 	for i := range uint64(roundsCount) {
