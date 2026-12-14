@@ -67,7 +67,9 @@ func (r *Revealer) guardOwedReveal(ctx context.Context, round uint64) {
 	if err != nil {
 		return
 	}
-	block, err := r.backend.BlockNumber(ctx)
+	// across a step back, counted from the highest head seen, as the
+	// other reveal steps count (#912)
+	block, err := r.blockNumber(ctx)
 	if err != nil {
 		return
 	}

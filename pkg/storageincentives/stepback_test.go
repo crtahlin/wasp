@@ -6,15 +6,18 @@ package storageincentives
 
 import (
 	"context"
+	"errors"
 	"math/big"
 	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethersphere/bee/v2/pkg/statestore/mock"
 	"github.com/ethersphere/bee/v2/pkg/transaction"
+	transactionmock "github.com/ethersphere/bee/v2/pkg/transaction/mock"
 )
 
 // A step back in block numbers and the owed reveal (spec
@@ -67,10 +70,12 @@ const (
 // stepBackFixture has a commit for round 10 stored with commitStatus, the
 // chain at block 161 seen through a stepped chain, and a block order check
 // whose record is 161.
-func stepBackFixture(t *testing.T, commitStatus transaction.TxState) (*revealFixture, *steppedChain, *BlockOrder) {
+func stepBackFixture(t *testing.T, commitStatus transaction.TxState, extra ...transactionmock.Option) (*revealFixture, *steppedChain, *BlockOrder) {
 	t.Helper()
 	store := mock.NewStateStore()
-	f := newRevealFixture(t, store, newFakeChain(sbStart+1), newFakeTxs())
+	txs := newFakeTxs()
+	txs.extra = extra
+	f := newRevealFixture(t, store, newFakeChain(sbStart+1), txs)
 	f.setSample(sbRound)
 	if err := f.state().SetCommitKey(sbRound, []byte("key")); err != nil {
 		t.Fatal(err)
@@ -288,6 +293,135 @@ func TestPinsOnALaggingEndpoint(t *testing.T) {
 		}
 		if tr.Stopped() || !tr.MayPlay(sbRound+1) {
 			t.Fatal("pins on a lagging endpoint stopped play")
+		}
+	})
+}
+
+// revealsMined reports the reveals sent and whether round 10 is revealed.
+func revealsMined(f *revealFixture) (int, bool) {
+	_, reveals := f.contract.counts()
+	return reveals, f.state().HasRevealed(sbRound)
+}
+
+// The step back alone starts the reveal across it, with no reveal phase of
+// the agent's: (a) a step back seen by the early reveal or another read at
+// start, before any phase; (b) a step back that begins after the agent's
+// reveal-phase handler for the round has run and ended.
+func TestStepBackStartsTheRevealOnItsOwn(t *testing.T) {
+	t.Parallel()
+
+	for _, handlerRanFirst := range []bool{false, true} {
+		t.Run(map[bool]string{false: "no reveal phase handler", true: "after the reveal phase handler ended"}[handlerRanFirst], func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				f, stepped, bo := stepBackFixture(t, transaction.TxMined)
+				ctx := context.Background()
+				if handlerRanFirst {
+					// the handler of round 10's reveal phase, ended before
+					// the reveal phase opened (its phase context ended)
+					hctx, cancel := context.WithTimeout(ctx, testBlockTime)
+					_ = f.agent.handleReveal(hctx, sbRound)
+					cancel()
+					if n, _ := revealsMined(f); n != 0 {
+						t.Fatal("the handler revealed before the reveal phase")
+					}
+				}
+				stepped.setBack(100)
+				f.revealer.realHead(ctx)
+				if !bo.SteppedBack() {
+					t.Fatal("no step back")
+				}
+
+				time.Sleep(10 * testBlockTime)
+				synctest.Wait()
+				if n, revealed := revealsMined(f); n != 1 || !revealed {
+					t.Fatalf("%d reveals, revealed %v: the step back did not start the owed reveal", n, revealed)
+				}
+				if err := f.revealer.Close(); err != nil {
+					t.Fatal(err)
+				}
+			})
+		})
+	}
+}
+
+// The agent's reveal phase starts the reveal across a step back when the
+// step back's own start found nothing owed: the commit key was stored just
+// after the step back began (a commit decided before it, whose key was
+// written after it was seen).
+func TestRevealPhaseStartsTheRevealAcrossAStepBack(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		f, stepped, bo := stepBackFixture(t, transaction.TxMined)
+		ctx := context.Background()
+		if err := f.state().RemoveCommitKey(sbRound); err != nil {
+			t.Fatal(err)
+		}
+		stepped.setBack(100)
+		f.revealer.realHead(ctx) // the step back starts, nothing owed yet
+		synctest.Wait()
+		if !bo.SteppedBack() {
+			t.Fatal("no step back")
+		}
+		if err := f.state().SetCommitKey(sbRound, []byte("key")); err != nil {
+			t.Fatal(err)
+		}
+
+		// the agent's reveal phase of the stepped-back head's round
+		if err := f.agent.handleReveal(ctx, 3); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(10 * testBlockTime)
+		synctest.Wait()
+		if n, revealed := revealsMined(f); n != 1 || !revealed {
+			t.Fatalf("%d reveals, revealed %v: the reveal phase did not start the owed reveal", n, revealed)
+		}
+		if err := f.revealer.Close(); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+// The reveal guard counts blocks across a step back from the highest head
+// seen, as the reveal steps do: once that estimate is past the claim
+// start, the owed reveal behind a blocked nonce is no longer reported,
+// although the stepped-back block number is far below it.
+func TestRevealGuardAcrossStepBack(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		blocker := transaction.BlockedTransaction{Hash: common.Hash{0xbb}, Nonce: 0, Reason: "test"}
+		f, stepped, bo := stepBackFixture(t, transaction.TxMined,
+			transactionmock.WithBlockedBeforeFunc(func(uint64) []transaction.BlockedTransaction {
+				return []transaction.BlockedTransaction{blocker}
+			}))
+		ctx := context.Background()
+		// the reveal is listed and never broadcast
+		f.contract.revealPre = func(int) error { return errors.New("not sent") }
+		h := f.txs.newHash()
+		if err := f.state().AddRevealTx(sbRound, h, sbRevealFrom); err != nil {
+			t.Fatal(err)
+		}
+
+		stepped.setBack(100)
+		f.revealer.realHead(ctx)
+		if !bo.SteppedBack() {
+			t.Fatal("no step back")
+		}
+		time.Sleep(10 * testBlockTime) // the estimate is past 168
+		synctest.Wait()
+		if est, _ := bo.EstimatedBlock(); est < sbClaimFrom {
+			t.Fatalf("estimate %d", est)
+		}
+
+		f.revealer.metrics.RevealOwedBehindBlockedNonce.Set(1)
+		f.revealer.guardOwedReveal(ctx, sbRound)
+		if g := gaugeValue(t, f.revealer.metrics.RevealOwedBehindBlockedNonce); g != 0 {
+			t.Fatalf("owed-behind-blocked gauge %v past the estimated claim start; the guard counted from the stepped-back block", g)
+		}
+		if err := f.revealer.Close(); err != nil {
+			t.Fatal(err)
 		}
 	})
 }
