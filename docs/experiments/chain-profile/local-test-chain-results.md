@@ -140,7 +140,14 @@ upload finished at block 157 to 163. The spread is zero: all 14 nodes of the
 | c2 | 2 s, 152, 69e4cb4ea | 3 | 3 | 0 | play check reverted: arithmetic underflow (Panic 0x11) |
 | c3 | 2 s, 152, 69e4cb4ea | 3 | 3 | 0 | play check reverted: arithmetic underflow (Panic 0x11) |
 
-The column for a build with #912 is empty until #912 exists.
+Runs e1 to e3 below are the build with #912 (`135e782d6`); see the section
+on #912 at the end.
+
+| Run | Condition | First commit n1 | First commit n2 | Commits in rounds 0 to 2 | Round 2 reason (both nodes) |
+|---|---|---|---|---|---|
+| e1 | 2 s, 152, 135e782d6 | 3 | 3 | 0 | play check reverted: arithmetic underflow (Panic 0x11) |
+| e2 | 2 s, 152, 135e782d6 | 3 | 3 | 0 | play check reverted: arithmetic underflow (Panic 0x11) |
+| e3 | 2 s, 152, 135e782d6 | 3 | 3 | 0 | play check reverted: arithmetic underflow (Panic 0x11) |
 
 ### (c) Three rounds in a row at 2 s
 
@@ -184,3 +191,137 @@ that learns or is told 76 should commit, reveal and claim in every round.
 - The 380-block length with nodes; only the contract boundaries were
   checked.
 - Faults while nodes run; each fault was checked against the chain only.
+
+## Round 0 and a break in block numbers (#912)
+
+Runs made on 2026-12-14 on the same workstation, one run at a time, with at
+least 14 GB of memory free at each start. Build `135e782d6` (branch
+`fix/912-round-zero-block-break`), SHA-256 prefix `d80a182b651c0330`, made
+with `make binary REACHABILITY_OVERRIDE_PUBLIC=true`; a frozen copy of
+`scripts/localchain/` at `acefa4151`; 2 s blocks, 152-block rounds, 2 nodes,
+anvil 1.5.1-stable. Run directories are under
+`~/.cache/wasp-localchain/runs/` with the names given below. Times in node
+logs are local time (UTC+1).
+
+### Rounds 0 and 1 not played (runs 912-c1a-2s, 912-c1b-2s, 912-c1c-2s)
+
+The setup finished at block 158 to 163 each time; the nodes' APIs answered
+from block 36 to 38, in round 0. In all three runs, on both nodes, in this
+order:
+
+1. at the start of round 0's claim phase (block 76 to 78), one line `the
+   chain is too young to play: no commit can succeed before round 2`
+   (round 1), and no play check: the builds of section (b) logged a play
+   check reverting at that point, for round 1;
+2. at the start of round 1's claim phase, the play check for round 2
+   reverting with `Panic(0x11)` (the contract, as on `main`);
+3. samples for rounds 3, 4 and 5 and commits mined in round 3 (blocks 457
+   to 459) and round 4.
+
+No node logged a step back, a postage cut-off error or a forward jump.
+
+**`getPreviousRoundTime` in round 0.** `GET /rchash/0/<anchor>/<anchor>` on
+n1 at block 36 to 38 answered 500 with `make proofs: reserve sample items
+should have 16 elements` in all three runs. The reserve was still empty;
+that error comes from building the proofs, which runs after the stamp time
+cut-off and the batch-balance cut-off (`reserveSampleAndHash`), so both
+cut-offs returned without an error in round 0. This shows that the header
+read did not fail; that it read block 0 is shown by the unit test
+`TestPreviousRoundTimeInRoundZero`, not by this run.
+
+### A forward jump (run 912-c1c-2s, after round 5)
+
+`cast rpc anvil_mine 0x200` on the run's anvil at block 760 (the harness has
+no fault for this). Head 760 to 1272 at once. Each node logged one warning,
+`the chain head jumped forward by more than expected` (from 686, the last
+head it had read, to 1273, 587 blocks), at the first real head it read
+after the jump (the pin of the round). `bee_storageincentives_block_forward_jumps_total`
+was 1 and `bee_storageincentives_block_order_errors_total` 0 on both. The
+pin of round 9 agreed and the nodes kept playing.
+
+### A lagging endpoint with an owed reveal (run 912-c2-2s)
+
+**First attempt: not detected, and the reveal was lost.** `fault lag n1 160`
+at block 628, round 4, after n1's commit (block 612) was mined and the node
+had confirmed it. No step-back line was logged: the node's estimated block
+number stayed right, because the wrapped backend extrapolates from the
+lagging header's timestamp, and the highest head the check had confirmed
+(the record) trailed the real head by about one phase, so the lagging heads
+read at the phase checks were less than 64 blocks below it. The reveal's gas
+estimate reverted at every block (`NoMatchingCommit`, read at the lagging
+block); the last-chance reveal at 4 blocks before the claim phase was
+refused with `nonce too low`: the lagging endpoint's pending nonce did not
+count the commit, and the commit was no longer kept as pending. n1 was
+frozen in round 6 and its play check reverted with `MustStake2Rounds`
+until round 9's claim phase. Neither the nonce nor the estimate is #912's code; the
+same happens on `main` with one lagging endpoint (reasoned from the code,
+not run on `main`).
+
+**Second attempt: detected, and the reveal was mined.** `fault lag n1 300`
+at block 1673, round 11, 0.1 s after n1's commit was mined (block 1673) and
+before the node read its receipt. In order:
+
+1. 1712, round 11 reveal phase: the phase-split read fetched a real head:
+   `the chain head is more than 64 blocks below the highest head seen`
+   (head 1412, record 1597), then `block numbers stepped back;
+   revealing the owed round on the block estimated from the highest head
+   seen` (round 11, up to block 1748), and the agent's own reveal phase
+   left it to that path;
+2. the next real head confirmed the step back (head 1417);
+3. at 4 blocks before the claim phase, by the estimate, the reveal was sent
+   with the fallback gas limit; it was mined at block 1745, in round 11's
+   reveal phase (chain scan);
+4. 1752: `skipping sample: block numbers are out of order` (round 11);
+   no claim and no commit in round 12;
+5. `fault pass n1` at 1829; at 1832, `the chain head is back within 64
+   blocks of the highest head seen; playing again from the next round`;
+   round 12 not played, round 13 committed, revealed and claimed.
+
+### A renumbering and --resync (run 912-c2-2s)
+
+`fault save s1` at block 1069 (round 7), `fault stepback s1` at block 1520
+(round 10): the chain continued from 1069. Each node logged, in order: one
+`the chain head is more than 64 blocks below the highest head seen` error
+(record 1406), `step back confirmed by the next head`, one listener error
+`the chain head is more than 64 blocks below the block the batch store has
+synced to` (stored block 1515 and 1520), and from then on `not committing`,
+`not claiming` and `skipping sample: block numbers are out of order`.
+`bee_storageincentives_block_order_errors_total` and
+`bee_postage_listener_block_order_errors_total` were 1 on n2 at the end.
+
+n1 was then restarted without `--resync`: refused at start with the new
+message naming a renumbering. Restarted with `--resync`: the batch store was
+rebuilt, no step-back line was logged, and the play check ran again from
+round 7's claim phase (it reverted with `MustStake2Rounds` in rounds 7 and
+8, from the freeze of the first lag attempt); in round 9 it passed, n1
+sampled for round 10 and
+committed in rounds 10, 11 and 13. After the run, n1's state store held a
+new record (2052) and still held round 4's commit key and transactions,
+stored before the restart.
+
+n2 was not restarted. Its heads reached its record of 1406 at block 1410:
+`playing again from the next round`; round 9 was not played, and its sample
+for round 10 was skipped because the node was not yet fully synced after the
+step back. Its stored rounds 7 to 10 from before the step back were all
+still there at the end.
+
+### Pins on a lagging endpoint
+
+In the second lag attempt, n1's phase-split reads for round 11 found no head
+at or past their boundary while the endpoint lagged and counted as failed
+reads (`round check could not be read; playing on the node's own length`);
+no round-structure disagreement was logged, and play resumed after the heads
+came back. The unit test `TestPinsOnALaggingEndpoint` shows the same for
+pins: a pin of a stepped-back round agrees, one above the lagging head fails.
+
+### What these runs do not cover
+
+- One run each for the forward jump, the two lag attempts and the
+  renumbering; three runs only for rounds 0 and 1.
+- The check is fed only by the real heads the node reads at its round checks
+  and in the revealer, and the record trails the real head by up to one
+  phase; a lag shorter than about 64 blocks plus that is not detected, as
+  the first attempt shows.
+- With one endpoint that lags behind a mined commit the node has already
+  confirmed, the reveal fails on its nonce whatever this check does.
+- Round 2 of a renumbered chain at block 0.
