@@ -96,13 +96,29 @@ func TestChainRefusalsRaisedAfterEarlyReveal(t *testing.T) {
 	if revealerBlock < 0 || revealerBlock+1 >= len(body) {
 		t.Fatal("the block that starts the early reveal was not found")
 	}
-	raise, ok := body[revealerBlock+1].(*ast.IfStmt)
-	if !ok || render(raise.Cond) != "pending != nil" || !strings.Contains(render(raise.Body), "return nil, pending") {
-		t.Fatalf("the statement after the early reveal block is not the raise of the pending refusal:\n%s", render(body[revealerBlock+1]))
+	// Between the early reveal block and the raise there is only the
+	// block of the start checks of #907, which adds to the pending
+	// refusal and returns nothing.
+	checks, ok := body[revealerBlock+1].(*ast.IfStmt)
+	if !ok || render(checks.Cond) != "pending == nil && chainEnabled" || !strings.Contains(render(checks.Body), "runStartChecks(") {
+		t.Fatalf("the statement after the early reveal block is not the start checks:\n%s", render(body[revealerBlock+1]))
 	}
+	if revealerBlock+2 >= len(body) {
+		t.Fatal("no statement after the start checks")
+	}
+	raise, ok := body[revealerBlock+2].(*ast.IfStmt)
+	if !ok || render(raise.Cond) != "pending != nil" || !strings.Contains(render(raise.Body), "return nil, pending") {
+		t.Fatalf("the statement after the start checks is not the raise of the pending refusal:\n%s", render(body[revealerBlock+2]))
+	}
+	ast.Inspect(checks.Body, func(n ast.Node) bool {
+		if _, ok := n.(*ast.ReturnStmt); ok {
+			t.Errorf("the start checks return before the raise:\n%s", render(checks.Body))
+		}
+		return true
+	})
 
 	// Before the raise, no chain refusal is returned.
-	for _, st := range body[:revealerBlock+1] {
+	for _, st := range body[:revealerBlock+2] {
 		ast.Inspect(st, func(n ast.Node) bool {
 			ifs, ok := n.(*ast.IfStmt)
 			if !ok {
@@ -156,7 +172,7 @@ func TestNewBeeReadsProfileKeys(t *testing.T) {
 		"profile: *profile,",
 		"fallback: o.ChainProfileFallback,",
 		"Persisted:     persistedChain.ChainID",
-		"revealer.SetMinWaitBlockTime(max(o.BlockTime, chainprofile.NetworkBlockTime(networkID)))",
+		"revealer.SetMinWaitBlockTime(refusalWaitBlockTime(o.BlockTime, chainprofile.NetworkBlockTime(networkID), measuredBlockTime))",
 		// #903: the round tracker and its keys
 		"storageincentives.NewRevealer(redistributionState, redistributionContract, transactionService, chainBackend, blockTime, plan.roundLength, logger)",
 		"revealer.SetCancelAtRemainingBlocks(profile.StorageIncentives.CancelAtRemainingBlocks)",
