@@ -259,6 +259,13 @@ type Service interface {
 	TransactionStatus(ctx context.Context, txHash common.Hash) (TxState, error)
 	// Call simulate a transaction based on the request.
 	Call(ctx context.Context, request *TxRequest) (result []byte, err error)
+	// CallAt simulates the request at an explicit block, an eth_call with
+	// that block number rather than the latest (#903).
+	CallAt(ctx context.Context, request *TxRequest, block uint64) (result []byte, err error)
+	// CallAtElsewhere is CallAt on an endpoint other than the one in use,
+	// which stays in use. It returns ErrNoOtherEndpoint when the backend
+	// has no other endpoint. Read-only; no send uses it (#903).
+	CallAtElsewhere(ctx context.Context, request *TxRequest, block uint64) (result []byte, err error)
 	// WaitForReceipt waits until the transaction with the given hash, or a
 	// replacement of it with the same recipient, value and data, has been
 	// mined, and returns that receipt, or until the context is cancelled.
@@ -580,7 +587,28 @@ func (t *transactionService) waitForPendingTx(txHash common.Hash) {
 }
 
 func (t *transactionService) Call(ctx context.Context, request *TxRequest) ([]byte, error) {
-	msg := ethereum.CallMsg{
+	data, err := t.backend.CallContract(ctx, t.callMsg(request), nil)
+	if err != nil {
+		return nil, err
+	}
+
+	return data, nil
+}
+
+func (t *transactionService) CallAt(ctx context.Context, request *TxRequest, block uint64) ([]byte, error) {
+	return t.backend.CallContract(ctx, t.callMsg(request), new(big.Int).SetUint64(block))
+}
+
+func (t *transactionService) CallAtElsewhere(ctx context.Context, request *TxRequest, block uint64) ([]byte, error) {
+	b, ok := t.backend.(ElsewhereCaller)
+	if !ok {
+		return nil, ErrNoOtherEndpoint
+	}
+	return b.CallContractElsewhere(ctx, t.callMsg(request), new(big.Int).SetUint64(block))
+}
+
+func (t *transactionService) callMsg(request *TxRequest) ethereum.CallMsg {
+	return ethereum.CallMsg{
 		From:     t.sender,
 		To:       request.To,
 		Data:     request.Data,
@@ -588,12 +616,6 @@ func (t *transactionService) Call(ctx context.Context, request *TxRequest) ([]by
 		Gas:      request.GasLimit,
 		Value:    request.Value,
 	}
-	data, err := t.backend.CallContract(ctx, msg, nil)
-	if err != nil {
-		return nil, err
-	}
-
-	return data, nil
 }
 
 func (t *transactionService) StoredTransaction(txHash common.Hash) (*StoredTransaction, error) {

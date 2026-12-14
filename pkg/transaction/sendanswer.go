@@ -7,8 +7,10 @@ package transaction
 import (
 	"context"
 	"errors"
+	"math/big"
 	"strings"
 
+	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/rpc"
 )
@@ -68,6 +70,18 @@ type SendAnswer struct {
 
 // Kind classifies the answer.
 func (a SendAnswer) Kind() AnswerKind { return ClassifySendAnswer(a.Err) }
+
+// ErrNoOtherEndpoint is returned by a read that should be repeated on
+// another endpoint when the backend has no other connected endpoint.
+var ErrNoOtherEndpoint = errors.New("no other blockchain rpc endpoint")
+
+// ElsewhereCaller is implemented by a backend that can run an eth_call on
+// an endpoint other than the one in use, without changing which one is in
+// use. The failover backend does; the plain single-endpoint backend does
+// not, and CallAtElsewhere then returns ErrNoOtherEndpoint.
+type ElsewhereCaller interface {
+	CallContractElsewhere(ctx context.Context, call ethereum.CallMsg, blockNumber *big.Int) ([]byte, error)
+}
 
 // Broadcaster is implemented by a backend that can send one transaction to
 // every endpoint it has and report each endpoint's answer. The failover

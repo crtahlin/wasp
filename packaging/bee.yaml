@@ -8,6 +8,10 @@
 # block-time: "5"
 ## chain profile: a preset (gnosis, gnosis-eez, ethereum, sepolia) or a YAML file path
 # chain-profile: ""
+## storage lottery round length in blocks, or auto; empty: the chain profile's (152)
+# redistribution-blocks-per-round: ""
+## blocks between storage lottery phase checks; from 1 to L/4 - 7 (31 at 152)
+# storage-incentives-phase-check-blocks: 5
 ## block number cache sync interval in blocks
 # block-sync-interval: 10
 ## blockchain rpc configuration

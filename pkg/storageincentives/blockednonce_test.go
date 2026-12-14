@@ -95,7 +95,7 @@ func TestLotterySkipsWhileANonceIsBlocked(t *testing.T) {
 		}
 		return 0, "", false
 	})}
-	f := newRevealFixture(t, mock.NewStateStore(), newFakeChain(13), txs)
+	f := newRevealFixture(t, mock.NewStateStore(), newFakeChain(17), txs)
 	logs := &lockedBuffer{}
 	f.agent.logger = log.NewLogger(t.Name(), log.WithSink(logs), log.WithVerbosity(log.VerbosityAll)).Build()
 	winner := &winnerContract{fakeContract: f.contract}
@@ -310,6 +310,12 @@ type guardFixture struct {
 // at nonce 1 is blocked; a transaction at nonce 2 waits between them.
 func newGuardFixture(t *testing.T) *guardFixture {
 	t.Helper()
+	return newGuardFixtureLength(t, DefaultBlocksPerRound)
+}
+
+// newGuardFixtureLength is newGuardFixture with rounds of l blocks.
+func newGuardFixtureLength(t *testing.T, l uint64) *guardFixture {
+	t.Helper()
 	g := &guardTxs{
 		stored: map[common.Hash]*transaction.StoredTransaction{
 			blockerHash: {Nonce: 1, GasLimit: 21_000, GasFeeCap: big.NewInt(100), GasTipCap: big.NewInt(10), Value: big.NewInt(0)},
@@ -328,7 +334,7 @@ func newGuardFixture(t *testing.T) *guardFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := NewRevealer(state, nil, txService, chain, func() time.Duration { return time.Second }, DefaultBlocksPerRound, DefaultBlocksPerPhase, logger)
+	r := NewRevealer(state, nil, txService, chain, func() time.Duration { return time.Second }, l, logger)
 	if err := state.SetCommitKey(guardRound, make([]byte, 32)); err != nil {
 		t.Fatal(err)
 	}
@@ -500,4 +506,23 @@ func TestLastResortCancel(t *testing.T) {
 			t.Fatalf("cancelled: %v", calls)
 		}
 	})
+}
+
+// TestCancelAtRemainingBlocksIsConfigurable: the reveal guard's last-resort
+// cancel follows storage-incentives.reveal-guard.cancel-at-remaining-blocks
+// (#903).
+func TestCancelAtRemainingBlocksIsConfigurable(t *testing.T) {
+	t.Parallel()
+
+	f := newGuardFixture(t)
+	f.revealer.SetCancelAtRemainingBlocks(10)
+	f.chain.set(func(c *guardChain) { c.balance = f.need(blockerHash) })
+	f.at(11)
+	if calls := f.txs.callList(); len(calls) != 0 {
+		t.Fatalf("acted with 11 blocks left and a threshold of 10: %v", calls)
+	}
+	f.at(10)
+	if calls := f.txs.callList(); len(calls) == 0 {
+		t.Fatal("did not act with 10 blocks left and a threshold of 10")
+	}
 }

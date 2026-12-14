@@ -127,8 +127,7 @@ func runEvictingAgentCounters(t *testing.T, tc evictingCase) ([]contractCall, ag
 	)
 	synctest.Test(t, func(t *testing.T) {
 		const (
-			blocksPerRound = 9
-			blocksPerPhase = 3
+			blocksPerRound = 12
 		)
 		var radius uint8 = 8
 		wait := make(chan struct{}, 1)
@@ -176,7 +175,7 @@ func runEvictingAgentCounters(t *testing.T, tc evictingCase) ([]contractCall, ag
 		postageContract := contractMock.New(contractMock.WithExpiresBatchesFunc(func(context.Context) error { return nil }))
 		stakingContract := stakingmock.New(stakingmock.WithIsFrozen(func(context.Context, uint64) (bool, error) { return tc.frozen, nil }))
 
-		revealer, err := newRevealer(statestore.NewStateStore(), contract, transactionmock.New(), backend, func() time.Duration { return 100 * time.Millisecond }, blocksPerRound, blocksPerPhase)
+		revealer, err := newRevealer(statestore.NewStateStore(), contract, transactionmock.New(), backend, func() time.Duration { return 100 * time.Millisecond }, blocksPerRound)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -185,7 +184,7 @@ func runEvictingAgentCounters(t *testing.T, tc evictingCase) ([]contractCall, ag
 			backend, contract, postageContract, stakingContract, reserve,
 			func() bool { return tc.fullySynced },
 			func() time.Duration { return 100 * time.Millisecond },
-			blocksPerRound, blocksPerPhase,
+			storageincentives.StatedRoundTracker(blocksPerRound, nil),
 			revealer, &postage.NoOpBatchStore{},
 			&mockHealth{}, log.Noop, storer.ReserveProofModeClassic,
 		)

@@ -45,7 +45,14 @@ type Flags struct {
 	SwapPriceOracleAddress string
 	MinimumGasTipCap       *uint64
 	GasLimitFallback       *uint64
-	RPCEndpoints           []string
+	// BlocksPerRound is redistribution-blocks-per-round when it is set: a
+	// positive integer or auto (#903).
+	BlocksPerRound *string
+	// PhaseCheckBlocks is storage-incentives-phase-check-blocks when it
+	// is set (#903). Its bound depends on the round length and is checked
+	// where the storage incentives are set up.
+	PhaseCheckBlocks *uint64
+	RPCEndpoints     []string
 }
 
 // Options select and resolve a profile.
@@ -302,6 +309,20 @@ func applyFlags(logger log.Logger, p Profile, networkID uint64, f Flags, logOver
 		override("fees.gas.fallback", p.Fees.GasFallback, *f.GasLimitFallback)
 		p.Fees.GasFallback = *f.GasLimitFallback
 	}
+	if f.BlocksPerRound != nil {
+		v, auto, err := parseBlocksPerRound(*f.BlocksPerRound)
+		switch {
+		case err != nil:
+			refusals = append(refusals, fmt.Errorf("redistribution-blocks-per-round: %w", err))
+		default:
+			override("storage-incentives.blocks-per-round", blocksPerRoundText(p.StorageIncentives), blocksPerRoundText(StorageIncentives{BlocksPerRound: v, Auto: auto}))
+			p.StorageIncentives.BlocksPerRound, p.StorageIncentives.Auto = v, auto
+		}
+	}
+	if f.PhaseCheckBlocks != nil {
+		override("storage-incentives.phase-check-blocks", p.StorageIncentives.PhaseCheckBlocks, *f.PhaseCheckBlocks)
+		p.StorageIncentives.PhaseCheckBlocks = *f.PhaseCheckBlocks
+	}
 	if len(f.RPCEndpoints) > 0 {
 		// Endpoint URLs often carry API keys, so only their number is logged.
 		override("rpc.endpoints", fmt.Sprintf("%d endpoints", len(p.RPC.Endpoints)), fmt.Sprintf("%d endpoints", len(f.RPCEndpoints)))
@@ -340,10 +361,7 @@ func notApplied(p Profile) []string {
 	check(p.BlockProduction != g.BlockProduction, "block-production", p.BlockProduction, "906")
 	check(p.Randomness != g.Randomness, "randomness", p.Randomness, "906")
 	check(p.L1DataFee != g.L1DataFee, "l1-data-fee", p.L1DataFee, "906")
-	check(p.Contracts.StoragePriceOracle != nil, "contracts.storage-price-oracle", p.Contracts.StoragePriceOracle, "903")
 	check(len(p.Contracts.BytecodeHashes) > 0, "contracts.bytecode-hashes", len(p.Contracts.BytecodeHashes), "907")
-	check(p.StorageIncentives.PhaseCheckBlocks != g.StorageIncentives.PhaseCheckBlocks, "storage-incentives.phase-check-blocks", p.StorageIncentives.PhaseCheckBlocks, "903")
-	check(p.StorageIncentives.CancelAtRemainingBlocks != g.StorageIncentives.CancelAtRemainingBlocks, "storage-incentives.reveal-guard.cancel-at-remaining-blocks", p.StorageIncentives.CancelAtRemainingBlocks, "903")
 	check(p.StorageIncentives.SampleBudgetWarning != g.StorageIncentives.SampleBudgetWarning, "storage-incentives.sample-budget-warning", p.StorageIncentives.SampleBudgetWarning, "907")
 	check(p.Postage.BatchUsableBlocks != g.Postage.BatchUsableBlocks, "postage.batch-usable-blocks", p.Postage.BatchUsableBlocks, "904")
 	check(p.RPC.MaxBlockLag != g.RPC.MaxBlockLag, "rpc.max-block-lag", p.RPC.MaxBlockLag, "904")
@@ -374,17 +392,10 @@ func fundingHintToday(chainID int64) string {
 	}
 }
 
-// RoundLengthSupported refuses a round length this build cannot play: it
-// plays only the v0.9.4 contracts' 152 blocks until #903 lets the node
-// confirm or learn another length. It matters only on a node that runs
-// the storage incentives.
-func (p Profile) RoundLengthSupported() error {
-	si := p.StorageIncentives
+// blocksPerRoundText is the round length setting as an operator writes it.
+func blocksPerRoundText(si StorageIncentives) string {
 	if si.Auto {
-		return errors.New("chain profile: storage-incentives.blocks-per-round auto is not supported by this build (#903); set 152 or disable the storage incentives")
+		return "auto"
 	}
-	if si.BlocksPerRound != DefaultBlocksPerRound {
-		return fmt.Errorf("chain profile: storage-incentives.blocks-per-round %d is not supported by this build, which plays %d-block rounds only (#903)", si.BlocksPerRound, DefaultBlocksPerRound)
-	}
-	return nil
+	return fmt.Sprint(si.BlocksPerRound)
 }

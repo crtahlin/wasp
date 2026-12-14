@@ -528,7 +528,7 @@ func (r *Revealer) sendInPhase(ctx context.Context, name string, round, end uint
 		// stopping within the phase, or the end could not be read
 		return tx.result(ctx, false)
 	}
-	tx.logOutcome(octx, end, r.blocksPerRound, newest)
+	tx.logOutcome(octx, end, r.length(round), newest)
 	return tx.result(ctx, true)
 }
 

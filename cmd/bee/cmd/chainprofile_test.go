@@ -396,3 +396,33 @@ func TestRedistributionAddressRefusalReachesTheNode(t *testing.T) {
 		t.Errorf("lottery refusal %v", o.ChainProfileLotteryRefusal)
 	}
 }
+
+// TestRoundSettings: redistribution-blocks-per-round and
+// storage-incentives-phase-check-blocks reach the chain profile from a
+// flag and from a config file, and leave the profile's values when not set
+// (#903).
+func TestRoundSettings(t *testing.T) {
+	t.Parallel()
+
+	resolve := func(t *testing.T, cfg string, args ...string) chainprofile.StorageIncentives {
+		t.Helper()
+		res := resolveChainProfile(startConfig(t, cfg, args...), log.Noop, 1)
+		if res.Pending != nil {
+			t.Fatalf("refused: %v", res.Pending)
+		}
+		return res.Profile.StorageIncentives
+	}
+
+	if si := resolve(t, ""); si.BlocksPerRound != 152 || si.Auto || si.PhaseCheckBlocks != 5 {
+		t.Errorf("not set: %+v", si)
+	}
+	if si := resolve(t, "", "--redistribution-blocks-per-round", "76", "--storage-incentives-phase-check-blocks", "1"); si.BlocksPerRound != 76 || si.PhaseCheckBlocks != 1 {
+		t.Errorf("flags: %+v", si)
+	}
+	if si := resolve(t, "redistribution-blocks-per-round: auto\nstorage-incentives-phase-check-blocks: 3\n"); !si.Auto || si.PhaseCheckBlocks != 3 {
+		t.Errorf("config file: %+v", si)
+	}
+	if si := resolve(t, "redistribution-blocks-per-round: 380\n"); si.BlocksPerRound != 380 || si.Auto {
+		t.Errorf("a number in the config file: %+v", si)
+	}
+}

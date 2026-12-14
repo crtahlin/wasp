@@ -81,7 +81,10 @@ const (
 var (
 	errCommitRefused    = errors.New("node is stopping, commit refused")
 	errAlreadyCommitted = errors.New("already committed in this round")
-	errRevealReverted   = errors.New("reveal reverted")
+	// errRoundLengthUnknown: auto has not learned the round length, so a
+	// commit could not be revealed after a restart (spec section 5.3).
+	errRoundLengthUnknown = errors.New("round length not known yet")
+	errRevealReverted     = errors.New("reveal reverted")
 )
 
 // RevealBackend is the part of the chain backend the Revealer reads.
@@ -111,14 +114,19 @@ type RevealGuard interface {
 // it, so a round is revealed once. It also gates commits, so that a stop
 // either refuses a commit or sees it in Pending.
 type Revealer struct {
-	state          *RedistributionState
-	contract       redistribution.Contract
-	txService      transaction.Service
-	backend        RevealBackend
-	blockTime      func() time.Duration
-	blocksPerRound uint64
-	blocksPerPhase uint64
-	logger         log.Logger
+	state     *RedistributionState
+	contract  redistribution.Contract
+	txService transaction.Service
+	backend   RevealBackend
+	blockTime func() time.Duration
+	// roundLength is the round length in use: fixed, or a round
+	// tracker's (UseRoundTracker), 0 while auto has not learned one.
+	roundLength func() uint64
+	logger      log.Logger
+
+	// cancelAtRemaining is storage-incentives.reveal-guard.cancel-at-
+	// remaining-blocks. Set before the revealer runs.
+	cancelAtRemaining uint64
 
 	flight singleflight.Group[uint64, bool]
 	// stepMu keeps a step that singleflight has given up on (all its
@@ -135,15 +143,17 @@ type Revealer struct {
 
 	// startupLength is the round length the startup rounds were committed
 	// with: the persisted one, or 152 for a commit by a build before the
-	// persisted chain state. 0 means blocksPerRound. Set before the early
-	// reveal starts and read-only after.
+	// persisted chain state. 0 means the length in use. Set before the
+	// early reveal starts and read-only after.
 	startupLength uint64
 
 	// chain is what this node commits with. It is persisted, with a synced
 	// write, before a commit whenever it differs from what is stored
-	// (chainStored). Guarded by commitGate.
+	// (chainStored). chainSet: SetChain was called, so a commit needs a
+	// round length. Guarded by commitGate.
 	chain       ChainState
 	chainStored *ChainState
+	chainSet    bool
 
 	// minWaitBlockTime is a floor on the block time WaitBudget uses, set
 	// when the node stops on a refused start (spec section 12, "The reveal
@@ -188,29 +198,30 @@ func NewRevealer(
 	txService transaction.Service,
 	backend RevealBackend,
 	blockTime func() time.Duration,
-	blocksPerRound, blocksPerPhase uint64,
+	blocksPerRound uint64,
 	logger log.Logger,
 ) *Revealer {
+	fixed := blocksPerRound
 	r := &Revealer{
-		state:            state,
-		contract:         contract,
-		txService:        txService,
-		backend:          backend,
-		blockTime:        blockTime,
-		blocksPerRound:   blocksPerRound,
-		blocksPerPhase:   blocksPerPhase,
-		logger:           logger.WithName(loggerName).Register(),
-		inProgress:       make(map[uint64]struct{}),
-		startupRounds:    make(map[uint64]struct{}),
-		commitGoneAt:     make(map[uint64]uint64),
-		lateCancelled:    make(map[uint64]struct{}),
-		estimateReverted: make(map[uint64]struct{}),
-		lastChanceUsed:   make(map[uint64]struct{}),
-		revealRevertLog:  make(map[uint64]*revertLog),
-		lateWarned:       make(map[uint64]struct{}),
-		owedLogged:       make(map[owedKey]struct{}),
-		metrics:          newRevealerMetrics(),
-		earlyCancel:      func() {},
+		state:             state,
+		contract:          contract,
+		txService:         txService,
+		backend:           backend,
+		blockTime:         blockTime,
+		roundLength:       func() uint64 { return fixed },
+		cancelAtRemaining: DefaultCancelAtRemainingBlocks,
+		logger:            logger.WithName(loggerName).Register(),
+		inProgress:        make(map[uint64]struct{}),
+		startupRounds:     make(map[uint64]struct{}),
+		commitGoneAt:      make(map[uint64]uint64),
+		lateCancelled:     make(map[uint64]struct{}),
+		estimateReverted:  make(map[uint64]struct{}),
+		lastChanceUsed:    make(map[uint64]struct{}),
+		revealRevertLog:   make(map[uint64]*revertLog),
+		lateWarned:        make(map[uint64]struct{}),
+		owedLogged:        make(map[owedKey]struct{}),
+		metrics:           newRevealerMetrics(),
+		earlyCancel:       func() {},
 	}
 
 	state.mtx.Lock()
@@ -237,11 +248,73 @@ func (r *Revealer) SetStartupRoundLength(length uint64) {
 }
 
 // SetChain sets the round length, chain and contract this node commits
-// with; beginCommit persists them before a commit (spec section 5.3).
+// with; beginCommit persists them before a commit (spec section 5.3). A
+// round length of 0 (auto, not learned yet) refuses every commit until
+// SetChainRoundLength sets one.
 func (r *Revealer) SetChain(cs ChainState) {
 	r.commitGate.Lock()
 	defer r.commitGate.Unlock()
 	r.chain = cs
+	r.chainSet = true
+}
+
+// SetChainRoundLength sets the round length this node commits with, once
+// it is learned (auto, spec section 5.3).
+func (r *Revealer) SetChainRoundLength(length uint64) {
+	r.commitGate.Lock()
+	defer r.commitGate.Unlock()
+	r.chain.RoundLength = length
+}
+
+// ConfirmChain records the block of a check that confirmed the round
+// length. The persisted chain state gets it, with a synced write, only
+// when it holds the length, chain and contract this node commits with, so
+// nothing is persisted before the first commit (spec section 5.3).
+func (r *Revealer) ConfirmChain(block uint64) {
+	r.commitGate.Lock()
+	defer r.commitGate.Unlock()
+	if !r.chainSet || r.chain.RoundLength == 0 || block <= r.chain.ConfirmedAtBlock {
+		return
+	}
+	r.chain.ConfirmedAtBlock = block
+	if r.chainStored == nil {
+		stored, ok, err := LoadChainState(r.state.stateStore)
+		if err != nil || !ok {
+			return
+		}
+		r.chainStored = &stored
+	}
+	if !r.chainStored.sameCommitValues(r.chain) || r.chainStored.ConfirmedAtBlock >= block {
+		return
+	}
+	if err := saveChainStateSync(r.state.stateStore, r.chain); err != nil {
+		r.logger.Debug("recording the round length's confirmation block", "error", err)
+		return
+	}
+	cs := r.chain
+	r.chainStored = &cs
+}
+
+// CommittingWith returns the round length, chain and contract the node
+// commits with, and the block that last confirmed the length.
+func (r *Revealer) CommittingWith() ChainState {
+	r.commitGate.Lock()
+	defer r.commitGate.Unlock()
+	return r.chain
+}
+
+// UseRoundTracker makes the revealer take the round length from the
+// tracker, the one the agent plays with.
+func (r *Revealer) UseRoundTracker(t *RoundTracker) {
+	r.roundLength = t.Length
+}
+
+// SetCancelAtRemainingBlocks sets how many blocks of the reveal phase may
+// be left at most when the reveal guard cancels a blocker in front of an
+// owed reveal (storage-incentives.reveal-guard.cancel-at-remaining-blocks).
+// Call it before the revealer runs.
+func (r *Revealer) SetCancelAtRemainingBlocks(n uint64) {
+	r.cancelAtRemaining = n
 }
 
 // SetMinWaitBlockTime sets a floor on the block time the reveal wait is
@@ -266,51 +339,79 @@ func (r *Revealer) OwedAtStart() (round, lastBlock uint64, ok bool) {
 	if !ok {
 		return 0, 0, false
 	}
-	return round, r.claimStart(round) - 1, true
+	cs := r.claimStart(round)
+	if cs == 0 {
+		return 0, 0, false
+	}
+	return round, cs - 1, true
 }
 
-// lengths returns the round and phase length of a round: the startup
-// length for a round committed before this start, the configured one
-// otherwise.
-func (r *Revealer) lengths(round uint64) (perRound, perPhase uint64) {
-	if r.startupLength != 0 && r.startupLength != r.blocksPerRound {
+// length returns the round length of a round: the startup length for a
+// round committed before this start, the length in use otherwise, 0 when
+// auto has not learned one.
+func (r *Revealer) length(round uint64) uint64 {
+	cur := r.roundLength()
+	if r.startupLength != 0 && r.startupLength != cur {
 		if _, ok := r.startupRounds[round]; ok {
-			return r.startupLength, r.startupLength / 4
+			return r.startupLength
 		}
 	}
-	return r.blocksPerRound, r.blocksPerPhase
+	return cur
 }
 
 // roundAt returns the round a block is in: a startup round under its own
 // length while its reveal phase can still be open, otherwise the round
-// under the configured length.
-func (r *Revealer) roundAt(block uint64) uint64 {
-	if r.startupLength != 0 && r.startupLength != r.blocksPerRound {
+// under the length in use. false: no length is known for the block.
+func (r *Revealer) roundAt(block uint64) (uint64, bool) {
+	cur := r.roundLength()
+	if r.startupLength != 0 && r.startupLength != cur {
 		sr := block / r.startupLength
 		if _, ok := r.startupRounds[sr]; ok && block < r.claimStart(sr) {
-			return sr
+			return sr, true
 		}
 	}
-	return block / r.blocksPerRound
+	if cur == 0 {
+		return 0, false
+	}
+	return block / cur, true
 }
 
+// revealStart is the first block of a round's reveal phase.
 func (r *Revealer) revealStart(round uint64) uint64 {
-	perRound, perPhase := r.lengths(round)
-	return round*perRound + perPhase
+	l := r.length(round)
+	if l == 0 {
+		return 0
+	}
+	offset, _ := phaseOffsets(l)
+	return round*l + offset
 }
 
+// claimStart is the first block of a round's claim phase.
 func (r *Revealer) claimStart(round uint64) uint64 {
-	perRound, perPhase := r.lengths(round)
-	return round*perRound + 2*perPhase
+	l := r.length(round)
+	if l == 0 {
+		return 0
+	}
+	_, offset := phaseOffsets(l)
+	return round*l + offset
+}
+
+// claimEnd is the first block after a round's claim phase.
+func (r *Revealer) claimEnd(round uint64) uint64 {
+	return (round + 1) * r.length(round)
 }
 
 // recordChain persists the chain state before a commit when it differs
 // from what is stored. The caller holds commitGate. Without a chain set
-// (SetChain) there is nothing to record. An entry that cannot be read
+// (SetChain) there is nothing to record; with one and no round length
+// (auto, not learned) the commit is refused. An entry that cannot be read
 // counts as none and is overwritten, as the node ignored it at start.
 func (r *Revealer) recordChain() error {
-	if r.chain.RoundLength == 0 {
+	if !r.chainSet {
 		return nil
+	}
+	if r.chain.RoundLength == 0 {
+		return errRoundLengthUnknown
 	}
 	if r.chainStored == nil {
 		stored, ok, err := LoadChainState(r.state.stateStore)
@@ -386,7 +487,10 @@ func (r *Revealer) Pending() (round, deadlineBlock uint64, ok bool) {
 	defer r.commitGate.Unlock()
 
 	block, _ := r.state.lastBlock()
-	round = r.roundAt(block)
+	round, known := r.roundAt(block)
+	if !known {
+		return 0, 0, false
+	}
 	deadlineBlock = r.claimStart(round)
 	if block >= deadlineBlock {
 		return 0, 0, false
@@ -1063,7 +1167,10 @@ func (r *Revealer) estimatedPending() bool {
 	if seenAt.Unix() <= 0 {
 		return false
 	}
-	round := r.roundAt(block)
+	round, known := r.roundAt(block)
+	if !known {
+		return false
+	}
 	if _, ok := r.state.CommitKey(round); !ok || r.state.HasRevealed(round) {
 		return false
 	}
@@ -1079,7 +1186,10 @@ func (r *Revealer) estimatedPending() bool {
 // it at that block: a commit key stored, no reveal mined and the claim
 // phase not started.
 func (r *Revealer) owedAt(block uint64) (uint64, bool) {
-	round := r.roundAt(block)
+	round, known := r.roundAt(block)
+	if !known {
+		return round, false
+	}
 	if _, ok := r.state.CommitKey(round); !ok || r.state.HasRevealed(round) || block >= r.claimStart(round) {
 		return round, false
 	}

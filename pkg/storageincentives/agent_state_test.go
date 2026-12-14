@@ -37,7 +37,7 @@ func TestAgentSharesTheRevealersState(t *testing.T) {
 		backend := &mockchainBackend{limit: 1_000_000, block: 5, balance: big.NewInt(0), incrementBy: 1}
 		contract := &mockContract{t: t, expectedRadius: 0}
 		blockTime := func() time.Duration { return 100 * time.Millisecond }
-		revealer, err := newRevealer(store, contract, transactionmock.New(), backend, blockTime, 12, 4)
+		revealer, err := newRevealer(store, contract, transactionmock.New(), backend, blockTime, 16)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -74,7 +74,7 @@ func createServiceWithRevealer(t *testing.T, backend storageincentives.ChainBack
 		resMock.NewReserve(resMock.WithSample(storer.RandSample(t, nil))),
 		func() bool { return true },
 		blockTime,
-		12, 4,
+		storageincentives.StatedRoundTracker(16, blockTime),
 		revealer,
 		&postage.NoOpBatchStore{},
 		&mockHealth{},

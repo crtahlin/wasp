@@ -42,7 +42,7 @@ func (s *revealLogSink) String() string {
 	return s.buf.String()
 }
 
-// round 1: reveal phase blocks 16-19, claim phase from block 20
+// round 1: reveal phase blocks 20-23, claim phase from block 24
 const (
 	feeTestRevealStart = testBlocksPerRound + testBlocksPerPhase
 	feeTestClaimStart  = testBlocksPerRound + 2*testBlocksPerPhase

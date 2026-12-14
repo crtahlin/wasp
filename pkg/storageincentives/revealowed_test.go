@@ -25,8 +25,8 @@ import (
 )
 
 // The tests of docs/experiments/reveal-owed/spec.md, parts 1 and 2, on the
-// revealer fixture: round 1, commit phase blocks 12 to 15, the contract
-// accepts a commit up to block 14, reveal phase 16 to 19.
+// revealer fixture: round 1, commit phase blocks 16 to 19, the contract
+// accepts a commit up to block 18, reveal phase 20 to 23.
 
 const (
 	owedRound       = 1

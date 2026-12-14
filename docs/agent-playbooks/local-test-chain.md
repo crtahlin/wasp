@@ -281,7 +281,17 @@ the condition a block-time measurement on a sub-second chain has to handle.
   contracts through the address settings. When it writes one, for 76-block
   rounds it must set
   `storage-incentives.reveal-guard.cancel-at-remaining-blocks: 10`, because
-  the default 20 does not fit a 19-block reveal phase.
+  the default 20 does not fit a 19-block reveal phase. A build with #903
+  refuses to start with 20 there. Against 76- or 380-block contracts the
+  stated 152 (the default) is not playable either: a node started on the
+  young chain passes the start check, because block / 152 and block / 76
+  are both 0 below block 76, and then stops playing once its pins and phase
+  checks disagree (observed on 2026-12-13, confirmed in round 1); a node
+  started later refuses to start. Such a run needs a file profile that
+  states the length, or `redistribution-blocks-per-round: auto`.
+- `learned_length` and `length_source` stay `n/a`: the node logs
+  `round length learned from the contracts` and `round length confirmed by
+  the contracts` (#903), but `collect.py` does not read them yet.
 - At 1 s blocks the setup finishes around block 290, after the play check for
   round 2 (block 228). That does not change when the first commit happens:
   the play check reverts in rounds 0 and 1 regardless (section 7 of the

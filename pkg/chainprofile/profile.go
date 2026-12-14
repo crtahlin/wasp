@@ -99,8 +99,9 @@ type Contracts struct {
 	BytecodeHashes           map[string][32]byte
 }
 
-// StorageIncentives holds the round settings. Only a stated 152 is
-// supported by this build; #903 adds the rest.
+// StorageIncentives holds the round settings (#903). BlocksPerRound is a
+// stated round length, which the node confirms with the contracts; with
+// Auto it is 0 and the node learns the length.
 type StorageIncentives struct {
 	BlocksPerRound          uint64
 	Auto                    bool

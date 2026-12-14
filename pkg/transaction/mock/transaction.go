@@ -23,6 +23,7 @@ type transactionServiceMock struct {
 	waitForReceipt       func(ctx context.Context, txHash common.Hash) (receipt *types.Receipt, err error)
 	watchSentTransaction func(txHash common.Hash) (chan types.Receipt, chan error, error)
 	call                 func(ctx context.Context, request *transaction.TxRequest) (result []byte, err error)
+	callAt               func(ctx context.Context, request *transaction.TxRequest, block uint64, elsewhere bool) (result []byte, err error)
 	pendingTransactions  func() ([]common.Hash, error)
 	resendTransaction    func(ctx context.Context, txHash common.Hash) (*transaction.ResendResult, error)
 	pendingState         func(txHash common.Hash) (transaction.PendingState, error)
@@ -132,6 +133,23 @@ func (m *transactionServiceMock) Call(ctx context.Context, request *transaction.
 		return m.call(ctx, request)
 	}
 	return nil, errors.New("not implemented")
+}
+
+// CallAt calls the function set with WithCallAtFunc, with elsewhere false.
+func (m *transactionServiceMock) CallAt(ctx context.Context, request *transaction.TxRequest, block uint64) (result []byte, err error) {
+	if m.callAt != nil {
+		return m.callAt(ctx, request, block, false)
+	}
+	return nil, errors.New("not implemented")
+}
+
+// CallAtElsewhere calls the function set with WithCallAtFunc, with
+// elsewhere true; without one it returns transaction.ErrNoOtherEndpoint.
+func (m *transactionServiceMock) CallAtElsewhere(ctx context.Context, request *transaction.TxRequest, block uint64) (result []byte, err error) {
+	if m.callAt != nil {
+		return m.callAt(ctx, request, block, true)
+	}
+	return nil, transaction.ErrNoOtherEndpoint
 }
 
 func (m *transactionServiceMock) PendingTransactions() ([]common.Hash, error) {
@@ -247,6 +265,14 @@ func WithWaitForReceiptFunc(f func(ctx context.Context, txHash common.Hash) (rec
 func WithCallFunc(f func(ctx context.Context, request *transaction.TxRequest) (result []byte, err error)) Option {
 	return optionFunc(func(s *transactionServiceMock) {
 		s.call = f
+	})
+}
+
+// WithCallAtFunc sets what CallAt (elsewhere false) and CallAtElsewhere
+// (elsewhere true) answer.
+func WithCallAtFunc(f func(ctx context.Context, request *transaction.TxRequest, block uint64, elsewhere bool) (result []byte, err error)) Option {
+	return optionFunc(func(s *transactionServiceMock) {
+		s.callAt = f
 	})
 }
 
