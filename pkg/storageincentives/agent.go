@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/big"
 	"sync"
 	"sync/atomic"
@@ -112,6 +113,74 @@ type Agent struct {
 
 	// tooYoungLogged: the chain-too-young line was logged (#912).
 	tooYoungLogged sync.Once
+
+	// overlayGate is the overlay check (check 7, #907), nil until set.
+	overlayGate atomic.Pointer[OverlayGate]
+	// sampleBudgetShare is storage-incentives.sample-budget-warning as
+	// float64 bits; 0 is off (#907).
+	sampleBudgetShare atomic.Uint64
+}
+
+// OverlayGate reports whether the overlay staked for the node's address is
+// the node's own (check 7 of the chain profile spec, section 12).
+type OverlayGate interface {
+	MayPlay(ctx context.Context) bool
+}
+
+// UseOverlayCheck makes the agent ask g before a sample, a commit and a
+// claim. A reveal never asks: a missed reveal freezes the stake.
+func (a *Agent) UseOverlayCheck(g OverlayGate) {
+	a.overlayGate.Store(&g)
+}
+
+func (a *Agent) overlayMayPlay(ctx context.Context) bool {
+	g := a.overlayGate.Load()
+	return g == nil || (*g).MayPlay(ctx)
+}
+
+// SetSampleBudgetWarning sets the share of the sampling budget above which
+// a sample's duration is warned about; 0 turns the warning off (#907).
+func (a *Agent) SetSampleBudgetWarning(share float64) {
+	a.sampleBudgetShare.Store(math.Float64bits(share))
+}
+
+// samplingBudgetBlocks is the sampling budget of spec section 12 in
+// blocks: from the claim start to the next reveal start, L - L/2 + L/4,
+// less 2 blocks for getting the commit mined and the last commit block;
+// 112 at 152.
+func samplingBudgetBlocks(l uint64) uint64 {
+	revealStart, claimStart := phaseOffsets(l)
+	window := l - claimStart + revealStart
+	if window <= 2 {
+		return 0
+	}
+	return window - 2
+}
+
+// overSampleBudget reports the sampling budget in time and whether a
+// sample that took dur took more than share of it. share 0 is off.
+func overSampleBudget(dur time.Duration, l uint64, blockTime time.Duration, share float64) (time.Duration, bool) {
+	if share <= 0 || l == 0 || blockTime <= 0 {
+		return 0, false
+	}
+	budget := time.Duration(samplingBudgetBlocks(l)) * blockTime
+	return budget, float64(dur) > share*float64(budget)
+}
+
+// warnSampleBudget warns, once per round since it runs once per sample,
+// when the round's sample took more than the configured share of the
+// sampling budget (spec section 12, proposal W3). Warning only.
+func (a *Agent) warnSampleBudget(round uint64, dur time.Duration) {
+	share := math.Float64frombits(a.sampleBudgetShare.Load())
+	if share <= 0 || a.blockTime == nil {
+		return
+	}
+	budget, over := overSampleBudget(dur, a.rounds.Length(), a.blockTime(), share)
+	if !over {
+		return
+	}
+	a.logger.Warning("the reserve sample took more than storage-incentives.sample-budget-warning of the sampling window; a slower sample would miss the commit",
+		"round", round, "sample_duration", dur.Round(time.Millisecond), "budget", budget, "share", share)
 }
 
 // New starts the agent on the node's shared Revealer and its state. The
@@ -400,6 +469,10 @@ func (a *Agent) handleCommit(ctx context.Context, round uint64) error {
 		a.logger.Debug("not committing: block numbers are out of order", "round", round)
 		return nil
 	}
+	if !a.overlayMayPlay(ctx) {
+		a.logger.Debug("not committing: the staked overlay is not this node's", "round", round)
+		return nil
+	}
 
 	// The node computes the round from its compiled-in round length. If the
 	// contract disagrees, the round length has changed under it (a redeployed
@@ -581,6 +654,10 @@ func (a *Agent) handleClaim(ctx context.Context, round uint64) error {
 	}
 	if !a.order().MayPlay(round) {
 		a.logger.Debug("not claiming: block numbers are out of order", "round", round)
+		return nil
+	}
+	if !a.overlayMayPlay(ctx) {
+		a.logger.Debug("not claiming: the staked overlay is not this node's", "round", round)
 		return nil
 	}
 
@@ -807,6 +884,13 @@ func (a *Agent) handleSample(ctx context.Context, round uint64) (bool, error) {
 		return false, nil
 	}
 
+	// the staked overlay is not the node's (check 7, #907); the check logs
+	// why
+	if !a.overlayMayPlay(ctx) {
+		a.logger.Info("skipping sample: the overlay staked for this node's address is not its own", "round", round)
+		return false, nil
+	}
+
 	isPlaying, err := a.isPlaying(ctx, committedDepth)
 	if err != nil {
 		a.metrics.ErrCheckIsPlaying.Inc()
@@ -860,6 +944,7 @@ func (a *Agent) handleSample(ctx context.Context, round uint64) (bool, error) {
 	}
 	dur := time.Since(now)
 	a.metrics.SampleDuration.Set(dur.Seconds())
+	a.warnSampleBudget(round, dur)
 
 	// A radius increase since the depth was read can change the sampled
 	// content (unreserve deletes in the bin the range starts at, or the

@@ -54,6 +54,10 @@ type BlockchainRPCConfig struct {
 	Keepalive   time.Duration
 }
 
+// ErrWrongNetwork is the chain-ID refusal of InitChain: the endpoint is on
+// a chain the node does not accept (check 1).
+var ErrWrongNetwork = errors.New("connected to wrong network")
+
 // AcceptedChains are the chains InitChain accepts the endpoint on (check 1
 // of the chain profile spec, "Check 1 with a profile").
 type AcceptedChains struct {
@@ -93,7 +97,7 @@ func (a AcceptedChains) classify(got int64) (refusal, err error) {
 	case !a.single() && (got == a.Persisted || got == a.NetworkPreset || a.NetworkPreset == -1):
 		return fmt.Errorf("chain profile: the blockchain rpc endpoint is on chain %d, but the chain profile is for chain %d", got, a.Profile), nil
 	default:
-		return nil, fmt.Errorf("connected to wrong network: expected chain id %d, got %d", a.Profile, got)
+		return nil, fmt.Errorf("%w: expected chain id %d, got %d", ErrWrongNetwork, a.Profile, got)
 	}
 }
 

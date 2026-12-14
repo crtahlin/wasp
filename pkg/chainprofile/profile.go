@@ -81,7 +81,9 @@ type BlockTime struct {
 	// DriftWarning is the fraction by which the measured block time may
 	// differ from the configured one before the node warns.
 	DriftWarning float64
-	// RefuseFactor is carried for #907 (check 12); 0 is off.
+	// RefuseFactor is block-time.refuse-factor (check 12, #907): an
+	// explicit block time more than this many times off the chain's mean
+	// refuses the start; 0 is off.
 	RefuseFactor float64
 }
 

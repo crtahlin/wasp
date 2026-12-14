@@ -17,6 +17,7 @@ import (
 	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethersphere/bee/v2/pkg/chaincheck"
 	"github.com/ethersphere/bee/v2/pkg/log"
 	"github.com/ethersphere/bee/v2/pkg/postage"
 	"github.com/ethersphere/bee/v2/pkg/postage/batchservice"
@@ -133,6 +134,9 @@ type listener struct {
 	// stallShutdown, when positive, stops the node once the batch store has
 	// been stale this long (postage-stall-shutdown, #583). Zero never stops.
 	stallShutdown time.Duration
+	// checkFailures is the chain checks' shared counter, nil for none
+	// (#907).
+	checkFailures *chaincheck.Failures
 
 	// Sync health (#583). Written by the loop and the watcher, read by
 	// Stale and the node.
@@ -242,6 +246,13 @@ func WithMinBlockPage(n uint64) Option {
 // (postage-stall-shutdown). Zero, the default, never stops it (#583).
 func WithStallShutdown(d time.Duration) Option {
 	return func(l *listener) { l.stallShutdown = d }
+}
+
+// WithCheckFailures sets the chain checks' shared counter: a step back in
+// block numbers is also counted there as block-continuity (check 8 of the
+// chain profile spec, #907).
+func WithCheckFailures(f *chaincheck.Failures) Option {
+	return func(l *listener) { l.checkFailures = f }
 }
 
 // Stale reports whether the batch store is stale: no page applied for the
@@ -593,6 +604,7 @@ func (l *listener) Listen(ctx context.Context, from uint64, updater postage.Even
 					if !stepBackLogged {
 						stepBackLogged = true
 						l.metrics.BlockOrderErrors.Inc()
+						l.checkFailures.Fail(chaincheck.BlockContinuity)
 						l.logger.Error(nil, "the block number the blockchain backend reports is more than 64 blocks below the block the batch store has synced to; waiting for it. A lagging blockchain rpc endpoint, or a renumbering of the chain, causes this; after a renumbering, restart with --resync",
 							"stored_block", stored, "backend_block_number", to)
 					}

@@ -31,6 +31,7 @@ import (
 	"github.com/ethersphere/bee/v2/pkg/accounting"
 	"github.com/ethersphere/bee/v2/pkg/addressbook"
 	"github.com/ethersphere/bee/v2/pkg/api"
+	"github.com/ethersphere/bee/v2/pkg/chaincheck"
 	"github.com/ethersphere/bee/v2/pkg/chainprofile"
 	"github.com/ethersphere/bee/v2/pkg/config"
 	"github.com/ethersphere/bee/v2/pkg/crypto"
@@ -529,6 +530,10 @@ func NewBee(
 	var pullSyncStartTime time.Time
 
 	nodeMetrics := newMetrics()
+	// the chain checks' shared counter, registered once with the API's
+	// metrics (#907)
+	checkFailures := chaincheck.NewFailures()
+	var startChecks startCheckReport
 
 	if err := validatePublicAddress(o.NATAddr); err != nil {
 		return nil, fmt.Errorf("invalid NAT address %s: %w", o.NATAddr, err)
@@ -794,11 +799,17 @@ func NewBee(
 		},
 		o.BlockSyncInterval,
 	)
+	if errors.Is(err, ErrWrongNetwork) || chainRefusal != nil {
+		checkFailures.Fail(chaincheck.ChainID)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("init chain: %w", err)
 	}
 	if chainRefusal != nil {
 		pending = errors.Join(pending, chainRefusal)
+	}
+	if chainEnabled && chainRefusal == nil {
+		startChecks.pass(chaincheck.ChainID)
 	}
 
 	logger.Info("using chain with network", "chain_id", chainID, "network_id", networkID)
@@ -867,13 +878,14 @@ func NewBee(
 		revealer.SetChain(plan.persist)
 		revealer.SetCancelAtRemainingBlocks(profile.StorageIncentives.CancelAtRemainingBlocks)
 		roundTracker = newRoundTracker(logger, profile.StorageIncentives, plan.roundLength, chainBackend, blockTime, o.BlockSyncInterval, revealer,
-			redistribution.NewRoundReader(transactionService, redistributionContractAddress, abiutil.MustParseABI(chainCfg.RedistributionABI), profile.Contracts.StoragePriceOracle))
+			redistribution.NewRoundReader(transactionService, redistributionContractAddress, abiutil.MustParseABI(chainCfg.RedistributionABI), profile.Contracts.StoragePriceOracle), checkFailures)
 		revealer.UseRoundTracker(roundTracker)
 		revealer.UseBlockOrder(storageincentives.NewBlockOrder(storageincentives.BlockOrderOptions{
 			Store:     stateStore,
 			BlockTime: blockTime,
 			Length:    roundTracker.Length,
 			Logger:    logger,
+			Failures:  checkFailures,
 		}))
 		if plan.startEarlyReveal {
 			b.startRevealer(revealer, o.StopWaitForReveal)
@@ -889,6 +901,11 @@ func NewBee(
 			cctx, cancel := context.WithTimeout(ctx, 30*time.Second+4*blockTime())
 			pending = roundTracker.CheckAtStart(cctx)
 			cancel()
+			if src, _ := roundTracker.Source(); src == storageincentives.RoundSourceStated {
+				startChecks.pass(chaincheck.RoundLength, chaincheck.BlockNumber)
+			} else if pending == nil {
+				startChecks.unread(chaincheck.RoundLength, chaincheck.BlockNumber)
+			}
 		}
 	}
 
@@ -996,6 +1013,25 @@ func NewBee(
 			if err != nil {
 				return nil, fmt.Errorf("waiting backend sync: %w", err)
 			}
+		}
+	}
+
+	// Checks 9, 12, 2 and 3 at start (spec section 12). They run after the
+	// early reveal has started, as every start refusal, and after the wait
+	// for a syncing endpoint, so that a head still below the EIP-1559 fork
+	// or the contracts' deployment is not taken for a wrong profile. A
+	// refusal goes through the build error's shutdown, which waits for an
+	// owed reveal, bounded as above.
+	if chainEnabled {
+		cctx, cancel := context.WithTimeout(ctx, startChecksTimeout)
+		res, err := runStartChecks(cctx, logger, chainBackend, chainCfg, *profile, o.BlockTime, o.BlockTimeSet, runsLottery, checkFailures)
+		cancel()
+		startChecks.add(res)
+		if err != nil {
+			if revealer != nil {
+				revealer.SetMinWaitBlockTime(refusalWaitBlockTime(o.BlockTime, chainprofile.NetworkBlockTime(networkID), res.MeasuredBlockTime))
+			}
+			return nil, err
 		}
 	}
 
@@ -1218,7 +1254,7 @@ func NewBee(
 		contractGasLimit,
 	)
 
-	eventListener = listener.New(b.syncingStopped, logger, chainBackend, postageStampContractAddress, postageStampContractABI, blockTime, o.PostageConfirmationDepth, postageSyncingStallingTimeout, postageSyncingBackoffTimeout, listener.WithStallShutdown(o.PostageStallShutdown), listener.WithBlockPage(o.PostageSyncBlockRange), listener.WithMinBlockPage(profile.Postage.LogPageMin))
+	eventListener = listener.New(b.syncingStopped, logger, chainBackend, postageStampContractAddress, postageStampContractABI, blockTime, o.PostageConfirmationDepth, postageSyncingStallingTimeout, postageSyncingBackoffTimeout, listener.WithStallShutdown(o.PostageStallShutdown), listener.WithBlockPage(o.PostageSyncBlockRange), listener.WithMinBlockPage(profile.Postage.LogPageMin), listener.WithCheckFailures(checkFailures))
 	b.listenerCloser = eventListener
 
 	// Construct protocols.
@@ -1414,8 +1450,12 @@ func NewBee(
 			switch {
 			case blockErr != nil:
 				logger.Warning("could not verify block height against stored chainstate", "error", blockErr)
+				startChecks.unread(chaincheck.BlockContinuity)
 			case cs.Block > blockHeight:
+				checkFailures.Fail(chaincheck.BlockContinuity)
 				return nil, postageAheadOfHeadError(blockHeight, startupBlockHeightChecks, cs.Block)
+			default:
+				startChecks.pass(chaincheck.BlockContinuity)
 			}
 		}
 
@@ -1698,6 +1738,14 @@ func NewBee(
 	stakingContractAddress := chainCfg.StakingAddress
 
 	stakingContract := staking.New(overlayEthAddress, stakingContractAddress, abiutil.MustParseABI(chainCfg.StakingABI), bzzTokenAddress, transactionService, common.BytesToHash(nonce), contractGasLimit, uint8(o.ReserveCapacityDoubling))
+	// Check 7 (spec section 12): the overlay staked for the node's address
+	// is read after the start-up overlay update below and again after each
+	// stake change the node sends; only a node that plays asks it.
+	var overlayCheck *chaincheck.OverlayCheck
+	if chainEnabled && runsLottery {
+		overlayCheck = chaincheck.NewOverlayCheck(chainBackend, stakingContractAddress, abiutil.MustParseABI(chainCfg.StakingABI), overlayEthAddress, swarmAddress.Bytes(), logger, checkFailures)
+		stakingContract = &overlayCheckedStaking{Contract: stakingContract, check: overlayCheck}
+	}
 
 	// Discovery and recovery of stake left in retired staking contracts (issue
 	// #256). The catalog is seeded with the verified retired contracts, but
@@ -1748,8 +1796,13 @@ func NewBee(
 					logger.Info("updated new reserve capacity doubling height in the staking contract", "transaction", tx, "new_height", o.ReserveCapacityDoubling)
 				}
 			}
+
+			if overlayCheck != nil {
+				startChecks.overlay(overlayCheck.Check(ctx))
+			}
 		}
 	}
+	startChecks.log(logger)
 
 	var (
 		pullerService *puller.Puller
@@ -1838,6 +1891,10 @@ func NewBee(
 			if err != nil {
 				return nil, fmt.Errorf("storage incentives agent: %w", err)
 			}
+			if overlayCheck != nil {
+				agent.UseOverlayCheck(overlayCheck)
+			}
+			agent.SetSampleBudgetWarning(profile.StorageIncentives.SampleBudgetWarning)
 			b.storageIncetivesCloser = agent
 		}
 
@@ -1914,6 +1971,7 @@ func NewBee(
 		apiService.MustRegisterMetrics(saludService.Metrics()...)
 		apiService.MustRegisterMetrics(stateStoreMetrics.Metrics()...)
 		apiService.MustRegisterMetrics(getMetrics(nodeMetrics)...)
+		apiService.MustRegisterMetrics(checkFailures.Metrics()...)
 
 		if providersService != nil {
 			apiService.MustRegisterMetrics(providersService.Metrics()...)
@@ -2504,7 +2562,7 @@ func withLotteryRefusal(pending, lottery error, runsLottery bool) error {
 // reads a real head at least every 10 blocks, more often with a smaller
 // block-sync-interval. A learned length goes to the revealer's commits,
 // and each confirming check's block to the persisted chain state.
-func newRoundTracker(logger log.Logger, si chainprofile.StorageIncentives, stated uint64, backend transaction.Backend, blockTime func() time.Duration, blockSyncInterval uint64, revealer *storageincentives.Revealer, reader redistribution.RoundReader) *storageincentives.RoundTracker {
+func newRoundTracker(logger log.Logger, si chainprofile.StorageIncentives, stated uint64, backend transaction.Backend, blockTime func() time.Duration, blockSyncInterval uint64, revealer *storageincentives.Revealer, reader redistribution.RoundReader, failures *chaincheck.Failures) *storageincentives.RoundTracker {
 	return storageincentives.NewRoundTracker(storageincentives.RoundTrackerOptions{
 		Length: stated,
 		Auto:   si.Auto,
@@ -2529,6 +2587,7 @@ func newRoundTracker(logger log.Logger, si chainprofile.StorageIncentives, state
 		OnLearned:   revealer.SetChainRoundLength,
 		OnConfirmed: revealer.ConfirmChain,
 		OwedAtStart: revealer.OwedAtStart,
+		Failures:    failures,
 		Logger:      logger,
 	})
 }
