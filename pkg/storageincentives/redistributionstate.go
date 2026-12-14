@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"math/big"
+	"slices"
 	"sync"
 	"time"
 
@@ -460,6 +461,21 @@ func (r *RedistributionState) OwedRound() (uint64, bool) {
 	return owed, found
 }
 
+// roundsOwing returns, oldest first, every round with a commit key and no
+// reveal.
+func (r *RedistributionState) roundsOwing() []uint64 {
+	r.mtx.Lock()
+	defer r.mtx.Unlock()
+	var rounds []uint64
+	for round, rd := range r.status.RoundData {
+		if rd.CommitKey != nil && !rd.HasRevealed {
+			rounds = append(rounds, round)
+		}
+	}
+	slices.Sort(rounds)
+	return rounds
+}
+
 func (r *RedistributionState) HasRevealed(round uint64) bool {
 	r.mtx.Lock()
 	defer r.mtx.Unlock()
@@ -505,7 +521,14 @@ func (r *RedistributionState) currentBlock() uint64 {
 	return r.status.Block
 }
 
-func (r *RedistributionState) purgeStaleRoundData() {
+// purgeStaleRoundData deletes the data of every round more than
+// purgeStaleDataThreshold rounds below the current one. A round that still
+// owes a reveal (a commit key and no reveal), and the round before it,
+// which holds the sample the reveal needs, are kept while stillOwed
+// reports it, so that a forward jump in the round does not delete an owed
+// reveal's key (spec section 7, "The purge keeps an owed round"). A nil
+// stillOwed keeps nothing.
+func (r *RedistributionState) purgeStaleRoundData(stillOwed func(round uint64) bool) {
 	r.mtx.Lock()
 	defer r.mtx.Unlock()
 
@@ -518,7 +541,22 @@ func (r *RedistributionState) purgeStaleRoundData() {
 	thresholdRound := currentRound - purgeStaleDataThreshold
 	hasChanged := false
 
+	keep := make(map[uint64]struct{})
+	if stillOwed != nil {
+		for round, rd := range r.status.RoundData {
+			if round < thresholdRound && rd.CommitKey != nil && !rd.HasRevealed && stillOwed(round) {
+				keep[round] = struct{}{}
+				if round > 0 {
+					keep[round-1] = struct{}{}
+				}
+			}
+		}
+	}
+
 	for round := range r.status.RoundData {
+		if _, kept := keep[round]; kept {
+			continue
+		}
 		if round < thresholdRound {
 			delete(r.status.RoundData, round)
 			hasChanged = true

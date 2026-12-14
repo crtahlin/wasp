@@ -35,6 +35,16 @@ const loggerName = "storageincentives"
 // errSkipCommit: the round is not committed (stopping, or committed before).
 var errSkipCommit = errors.New("commit skipped")
 
+// errBlockOrder: the stored postage block is past the next round's start,
+// so the batch-balance cut-off cannot be computed and the round is not
+// played (#912).
+var errBlockOrder = errors.New("the postage chain state is ahead of the next round's start")
+
+// firstPlayableRound is the first round a commit can succeed in on a new
+// chain: the contract's MustStake2Rounds check subtracts two round lengths
+// from the block number with checked arithmetic (spec section 7).
+const firstPlayableRound = 2
+
 const (
 	DefaultBlocksPerRound = 152
 	DefaultBlocksPerPhase = DefaultBlocksPerRound / 4
@@ -99,6 +109,9 @@ type Agent struct {
 	// nonce was logged, by phase.
 	blockedSkipMu     sync.Mutex
 	blockedSkipLogged map[PhaseType]uint64
+
+	// tooYoungLogged: the chain-too-young line was logged (#912).
+	tooYoungLogged sync.Once
 }
 
 // New starts the agent on the node's shared Revealer and its state. The
@@ -263,6 +276,16 @@ func (a *Agent) start(blockTime func() time.Duration) {
 			return
 		}
 
+		// The estimate is far below the highest head seen, or a step back
+		// is unresolved: a real head decides (#912). Never read while
+		// block numbers only grow.
+		if a.order().suspect(block) {
+			a.metrics.BackendCalls.Inc()
+			if _, ok := a.revealer.realHead(ctx); !ok {
+				a.metrics.BackendErrors.Inc()
+			}
+		}
+
 		a.state.SetCurrentBlock(block)
 
 		// for 152-block rounds: commit [0, 37], reveal [38, 75], claim [76, 151]
@@ -300,7 +323,7 @@ func (a *Agent) start(blockTime func() time.Duration) {
 		a.state.SetFullySynced(a.fullSyncedFunc())
 		a.state.SetHealthy(a.health.IsHealthy())
 		safe.Go(a.logger, "storageincentives-purge-stale-round-data", func() {
-			a.state.purgeStaleRoundData()
+			a.state.purgeStaleRoundData(a.revealer.stillOwed)
 		})
 
 		// check if node is frozen starting from the next block
@@ -349,6 +372,12 @@ func (a *Agent) handleCommit(ctx context.Context, round uint64) error {
 		return nil
 	}
 
+	// no sample is taken for rounds 0 and 1 (handleSample); round 0 has no
+	// previous round
+	if round == 0 {
+		return nil
+	}
+
 	// the sample has to come from previous round to be able to commit it
 	sample, exists := a.state.SampleData(round - 1)
 	if !exists {
@@ -364,6 +393,11 @@ func (a *Agent) handleCommit(ctx context.Context, round uint64) error {
 	// below.
 	if !a.rounds.MayPlay(round) {
 		a.logger.Debug("not committing: the round structure check disagrees", "round", round)
+		return nil
+	}
+	// block numbers stepped back (#912); the check logs why
+	if !a.order().MayPlay(round) {
+		a.logger.Debug("not committing: block numbers are out of order", "round", round)
 		return nil
 	}
 
@@ -502,6 +536,15 @@ func roundsDiffer(contractRound, nodeRound uint64) bool {
 // handleReveal reveals through the shared Revealer, retrying every block
 // until the reveal is mined or ctx ends at the claim phase.
 func (a *Agent) handleReveal(ctx context.Context, round uint64) error {
+	// Across a step back the round is not taken from the stepped-back
+	// head; the revealer reveals any owed round on the block estimated
+	// from the highest head seen (spec section 7).
+	if a.order().SteppedBack() {
+		a.revealer.startStepBackReveal()
+		a.logger.Debug("reveal phase of a stepped-back head; an owed reveal is sent by the step-back path", "round", round)
+		return nil
+	}
+
 	if _, exists := a.state.CommitKey(round); !exists {
 		// In absence of commitKey, phase is skipped
 		return nil
@@ -534,6 +577,10 @@ func (a *Agent) handleClaim(ctx context.Context, round uint64) error {
 	// already sent, which is what protects the stake
 	if !a.rounds.MayPlay(round) {
 		a.logger.Debug("not claiming: the round structure check disagrees", "round", round)
+		return nil
+	}
+	if !a.order().MayPlay(round) {
+		a.logger.Debug("not claiming: block numbers are out of order", "round", round)
 		return nil
 	}
 
@@ -744,6 +791,22 @@ func (a *Agent) handleSample(ctx context.Context, round uint64) (bool, error) {
 		return false, nil
 	}
 
+	// The sample is for the commit of the next round. No commit can
+	// succeed before round 2 (spec section 7), so none is prepared: the
+	// gate is on the round the node would commit to.
+	if round+1 < firstPlayableRound {
+		a.tooYoungLogged.Do(func() {
+			a.logger.Info("the chain is too young to play: no commit can succeed before round 2", "round", round+1)
+		})
+		return false, nil
+	}
+
+	// block numbers stepped back (#912); the check logs why
+	if !a.order().MayPlay(round + 1) {
+		a.logger.Info("skipping sample: block numbers are out of order", "round", round)
+		return false, nil
+	}
+
 	isPlaying, err := a.isPlaying(ctx, committedDepth)
 	if err != nil {
 		a.metrics.ErrCheckIsPlaying.Inc()
@@ -788,6 +851,10 @@ func (a *Agent) handleSample(ctx context.Context, round uint64) (bool, error) {
 
 	now := time.Now()
 	sample, err := a.makeSample(ctx, committedDepth)
+	if errors.Is(err, errBlockOrder) {
+		// logged and counted once by minBatchBalance
+		return false, nil
+	}
 	if err != nil {
 		return false, err
 	}
@@ -840,6 +907,10 @@ func (a *Agent) reserveSampleAndHash(ctx context.Context, anchor []byte, depth u
 		if err != nil {
 			return sampleResult{}, err
 		}
+		minBalance, err := a.minBatchBalance()
+		if err != nil {
+			return sampleResult{}, err
+		}
 
 		// Windowed proof (#273): when the operator has opted into windowed
 		// mode, take the windowed sample. The commitment and proofs downstream
@@ -848,9 +919,9 @@ func (a *Agent) reserveSampleAndHash(ctx context.Context, anchor []byte, depth u
 		// experimental and off by default.
 		var rSample storer.Sample
 		if a.reserveProofMode == storer.ReserveProofModeWindowed {
-			rSample, err = a.store.WindowedSample(ctx, anchor, depth, uint64(timeLimiter), a.minBatchBalance())
+			rSample, err = a.store.WindowedSample(ctx, anchor, depth, uint64(timeLimiter), minBalance)
 		} else {
-			rSample, err = a.store.ReserveSample(ctx, anchor, depth, uint64(timeLimiter), a.minBatchBalance())
+			rSample, err = a.store.ReserveSample(ctx, anchor, depth, uint64(timeLimiter), minBalance)
 		}
 		if err != nil {
 			return sampleResult{}, err
@@ -888,19 +959,43 @@ func (a *Agent) makeSample(ctx context.Context, committedDepth uint8) (SampleDat
 	}, nil
 }
 
-func (a *Agent) minBatchBalance() *big.Int {
+// minBatchBalance is the batch-balance cut-off of the sample: a batch
+// must still have a balance at the start of the round after next. When
+// the stored postage block is past that start, as after a step back in
+// block numbers, the cut-off cannot be computed: one error is logged and
+// counted, and errBlockOrder returned, so the round is not played (spec
+// section 7).
+func (a *Agent) minBatchBalance() (*big.Int, error) {
 	cs := a.chainStateGetter.GetChainState()
 	l := a.rounds.Length()
+	if l == 0 {
+		return nil, errRoundLengthUnknown
+	}
 	nextRoundBlockNumber := ((a.state.currentBlock() / l) + 2) * l
+	if cs.Block > nextRoundBlockNumber {
+		a.order().countBlockOrderError()
+		a.logger.Error(nil, "the postage chain state is ahead of the next round's start; not playing this round. A lagging blockchain rpc endpoint, or a renumbering of the chain, causes this",
+			"postage_block", cs.Block, "next_round_start", nextRoundBlockNumber)
+		return nil, fmt.Errorf("%w: postage block %d, next round start %d", errBlockOrder, cs.Block, nextRoundBlockNumber)
+	}
 	difference := nextRoundBlockNumber - cs.Block
-	minBalance := new(big.Int).Add(cs.TotalAmount, new(big.Int).Mul(cs.CurrentPrice, big.NewInt(int64(difference))))
+	minBalance := new(big.Int).Add(cs.TotalAmount, new(big.Int).Mul(cs.CurrentPrice, new(big.Int).SetUint64(difference)))
 
-	return minBalance
+	return minBalance, nil
 }
 
+// getPreviousRoundTime is the stamp time cut-off of the sample: the time
+// of the first block of the previous round, or of block 0 in round 0,
+// where there is no previous round (spec section 7).
 func (a *Agent) getPreviousRoundTime(ctx context.Context) (time.Duration, error) {
 	l := a.rounds.Length()
-	previousRoundBlockNumber := ((a.state.currentBlock() / l) - 1) * l
+	if l == 0 {
+		return 0, errRoundLengthUnknown
+	}
+	var previousRoundBlockNumber uint64
+	if round := a.state.currentBlock() / l; round > 0 {
+		previousRoundBlockNumber = (round - 1) * l
+	}
 
 	a.metrics.BackendCalls.Inc()
 	timeLimiterBlock, err := a.backend.HeaderByNumber(ctx, new(big.Int).SetUint64(previousRoundBlockNumber))
@@ -1011,6 +1106,11 @@ func (a *Agent) RevealPending() (pending bool, safeToRestartAfterBlock uint64) {
 		return false, 0
 	}
 	return true, deadline - 1
+}
+
+// order is the block order check the node plays with (#912).
+func (a *Agent) order() *BlockOrder {
+	return a.revealer.order
 }
 
 // setStopCounts sets the gauges of the persisted stop counts.

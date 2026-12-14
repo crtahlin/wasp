@@ -178,6 +178,17 @@ type Revealer struct {
 	earlyCancel context.CancelFunc
 	wg          sync.WaitGroup
 
+	// order is the block order check (#912); an inert one until
+	// UseBlockOrder.
+	order *BlockOrder
+	// the reveal across a step back: at most one runs; closed refuses a
+	// new one once Close has begun. stepBackCtx ends with Close.
+	stepBackMu      sync.Mutex
+	stepBackRunning bool
+	stepBackClosed  bool
+	stepBackCtx     context.Context
+	stepBackCancel  context.CancelFunc
+
 	lateMu     sync.Mutex
 	lateWarned map[uint64]struct{} // rounds already warned about a late reveal
 
@@ -222,7 +233,9 @@ func NewRevealer(
 		owedLogged:        make(map[owedKey]struct{}),
 		metrics:           newRevealerMetrics(),
 		earlyCancel:       func() {},
+		order:             inertBlockOrder(),
 	}
+	r.stepBackCtx, r.stepBackCancel = context.WithCancel(context.Background())
 
 	state.mtx.Lock()
 	for round, rd := range state.status.RoundData {
@@ -307,6 +320,25 @@ func (r *Revealer) CommittingWith() ChainState {
 // tracker, the one the agent plays with.
 func (r *Revealer) UseRoundTracker(t *RoundTracker) {
 	r.roundLength = t.Length
+}
+
+// UseBlockOrder makes the revealer and the agent follow the block order
+// check (#912): the heads the revealer reads go to it, and a step back
+// starts the reveal across it. Call it before the revealer runs.
+func (r *Revealer) UseBlockOrder(b *BlockOrder) {
+	r.order = b
+	b.setOnStepBack(r.startStepBackReveal)
+}
+
+// BlockOrder returns the block order check in use.
+func (r *Revealer) BlockOrder() *BlockOrder {
+	return r.order
+}
+
+// ObserveHead passes a real head read elsewhere, such as by the round
+// tracker, to the block order check.
+func (r *Revealer) ObserveHead(head uint64) {
+	r.order.Observe(head)
 }
 
 // SetCancelAtRemainingBlocks sets how many blocks of the reveal phase may
@@ -486,6 +518,12 @@ func (r *Revealer) Pending() (round, deadlineBlock uint64, ok bool) {
 	r.commitGate.Lock()
 	defer r.commitGate.Unlock()
 
+	// across a step back the round is not taken from the stepped-back
+	// head (spec section 7)
+	if r.order.SteppedBack() {
+		return r.owedAcrossStep()
+	}
+
 	block, _ := r.state.lastBlock()
 	round, known := r.roundAt(block)
 	if !known {
@@ -511,9 +549,15 @@ func (r *Revealer) WaitBudget() time.Duration {
 		return 0
 	}
 	block, _ := r.state.lastBlock()
+	if est, ok := r.order.EstimatedBlock(); ok && r.order.SteppedBack() {
+		block = est
+	}
 	bt := r.blockTime()
 	if floor := time.Duration(r.minWaitBlockTime.Load()); floor > bt {
 		bt = floor
+	}
+	if block > deadline {
+		return bt
 	}
 	return time.Duration(deadline-block+1) * bt
 }
@@ -534,7 +578,7 @@ func (r *Revealer) Wait(ctx context.Context) error {
 	// A wait counts only when a block read confirms that the reveal
 	// phase has not ended; a failed read still waits, uncounted.
 	var waited uint64
-	if block, err := r.backend.BlockNumber(waitCtx); err == nil {
+	if block, err := r.blockNumber(waitCtx); err == nil {
 		if block >= deadline {
 			// The estimate says the phase is over. It can run ahead of the
 			// chain, so give up only if a real head agrees (spec section
@@ -593,6 +637,10 @@ func (r *Revealer) hasCommit(round uint64) bool {
 // state store, which close after the Revealer, are not used after Close.
 func (r *Revealer) Close() error {
 	r.earlyCancel()
+	r.stepBackMu.Lock()
+	r.stepBackClosed = true
+	r.stepBackMu.Unlock()
+	r.stepBackCancel()
 	r.wg.Wait()
 	r.stepMu.Lock()
 	defer r.stepMu.Unlock()
@@ -607,7 +655,7 @@ func (r *Revealer) revealUntil(ctx context.Context, round uint64) bool {
 	// nothing is owed behind a blocked nonce any more (#819)
 	defer r.clearOwed()
 	phaseSteps{
-		backend:   r.backend,
+		backend:   revealBlocks{r},
 		blockTime: r.blockTime,
 		logger:    r.logger,
 		name:      "reveal",
@@ -622,7 +670,7 @@ func (r *Revealer) revealUntil(ctx context.Context, round uint64) bool {
 			r.guardOwedReveal(ctx, round)
 			r.warnIfLate(ctx, round)
 		},
-		realHead: r.realHead,
+		realHead: r.stepRealHead,
 	}.run(ctx)
 	return r.state.HasRevealed(round)
 }
@@ -655,7 +703,7 @@ func (r *Revealer) revealStep(ctx context.Context, round uint64) (bool, error) {
 		return true, errors.New("sample not found in reveal phase")
 	}
 
-	block, err := r.backend.BlockNumber(ctx)
+	block, err := r.blockNumber(ctx)
 	if err != nil {
 		return false, err
 	}
@@ -948,6 +996,13 @@ func (r *Revealer) commitOnChain(ctx context.Context, round uint64) (commitCheck
 		return commitPossible, common.Hash{}, 0
 	}
 	commitTx := txs[len(txs)-1]
+	// Across a step back no view of the chain decides that a commit is
+	// gone: the key of an owed reveal is never removed then (spec
+	// section 7).
+	if r.order.SteppedBack() {
+		delete(r.commitGoneAt, round)
+		return commitPossible, commitTx, 0
+	}
 	// any listed commit mined: owed, whichever it is, without a nonce read
 	mined, _, failed := scanSent(ctx, r.txService, txs)
 	if mined != (common.Hash{}) {
@@ -974,7 +1029,7 @@ func (r *Revealer) commitOnChain(ctx context.Context, round uint64) (commitCheck
 		delete(r.commitGoneAt, round)
 		return commitGone, commitTx, st
 	case transaction.TxPending, transaction.TxNotFound, transaction.TxCancelled:
-		header, err := r.backend.HeaderByNumber(ctx, nil)
+		header, err := r.latestHeader(ctx)
 		if err != nil || !headerFresh(header) {
 			delete(r.commitGoneAt, round)
 			return commitPossible, commitTx, st
@@ -1072,7 +1127,7 @@ func (r *Revealer) warnIfLate(ctx context.Context, round uint64) {
 	if len(txs) == 0 {
 		return
 	}
-	block, err := r.backend.BlockNumber(ctx)
+	block, err := r.blockNumber(ctx)
 	if err != nil || block+revealLateWarnBlocks < r.claimStart(round) || block >= r.claimStart(round) {
 		return
 	}
@@ -1102,7 +1157,7 @@ func (r *Revealer) warnIfLate(ctx context.Context, round uint64) {
 // synced reports whether the chain backend's latest block is recent, as
 // transaction.IsSynced does.
 func (r *Revealer) synced(ctx context.Context) bool {
-	header, err := r.backend.HeaderByNumber(ctx, nil)
+	header, err := r.latestHeader(ctx)
 	if err != nil {
 		return false
 	}
@@ -1199,9 +1254,123 @@ func (r *Revealer) owedAt(block uint64) (uint64, bool) {
 // realHead reads the newest block header from the endpoint, rather than
 // the block number the wrapped backend estimates between header fetches.
 func (r *Revealer) realHead(ctx context.Context) (uint64, bool) {
-	h, err := r.backend.HeaderByNumber(ctx, nil)
+	h, err := r.latestHeader(ctx)
 	if err != nil || h == nil || h.Number == nil {
 		return 0, false
 	}
 	return h.Number.Uint64(), true
+}
+
+// latestHeader reads the newest block header and passes its number to the
+// block order check.
+func (r *Revealer) latestHeader(ctx context.Context) (*types.Header, error) {
+	h, err := r.backend.HeaderByNumber(ctx, nil)
+	if err == nil && h != nil && h.Number != nil {
+		r.order.Observe(h.Number.Uint64())
+	}
+	return h, err
+}
+
+// blockNumber is the block the reveal steps go by: across an unresolved
+// step back, the highest head seen plus the time since (spec section 7);
+// otherwise the backend's block number, as before.
+func (r *Revealer) blockNumber(ctx context.Context) (uint64, error) {
+	if r.order.SteppedBack() {
+		if est, ok := r.order.EstimatedBlock(); ok {
+			return est, nil
+		}
+	}
+	return r.backend.BlockNumber(ctx)
+}
+
+// stepRealHead is the real head the reveal steps check before they end;
+// across a step back the stepped-back head does not count.
+func (r *Revealer) stepRealHead(ctx context.Context) (uint64, bool) {
+	h, ok := r.realHead(ctx)
+	if !ok || r.order.SteppedBack() {
+		return 0, false
+	}
+	return h, true
+}
+
+// revealBlocks is the backend the reveal steps read, with the block number
+// of blockNumber.
+type revealBlocks struct{ r *Revealer }
+
+func (b revealBlocks) BlockNumber(ctx context.Context) (uint64, error) {
+	return b.r.blockNumber(ctx)
+}
+
+func (b revealBlocks) HeaderByNumber(ctx context.Context, n *big.Int) (*types.Header, error) {
+	return b.r.backend.HeaderByNumber(ctx, n)
+}
+
+// owedAcrossStep returns the round a reveal is owed for across a step
+// back: from the stored rounds, the oldest with a commit key and no mined
+// reveal whose claim phase,
+// under the length it was committed with, has not started at the
+// estimated block. deadlineBlock is that claim start. A commit being sent
+// has its key stored already (beginCommit), so it is among them.
+func (r *Revealer) owedAcrossStep() (round, deadlineBlock uint64, ok bool) {
+	est, known := r.order.EstimatedBlock()
+	if !known {
+		return 0, 0, false
+	}
+	for _, rd := range r.state.roundsOwing() {
+		cs := r.claimStart(rd)
+		if cs == 0 || est >= cs {
+			continue
+		}
+		return rd, cs, true
+	}
+	return 0, 0, false
+}
+
+// stillOwed reports whether a round with a commit key and no reveal may
+// still owe its reveal: until the highest confirmed head is at or past its
+// claim start (spec section 7, "The purge keeps an owed round"). Without a
+// length or a confirmed head it may.
+func (r *Revealer) stillOwed(round uint64) bool {
+	cs := r.claimStart(round)
+	highest, ok := r.order.Highest()
+	return cs == 0 || !ok || highest < cs
+}
+
+// startStepBackReveal starts the reveal across a step back, unless it
+// runs already or the revealer is closing.
+func (r *Revealer) startStepBackReveal() {
+	r.stepBackMu.Lock()
+	defer r.stepBackMu.Unlock()
+	if r.stepBackRunning || r.stepBackClosed {
+		return
+	}
+	r.stepBackRunning = true
+	r.wg.Go(func() {
+		defer func() {
+			r.stepBackMu.Lock()
+			r.stepBackRunning = false
+			r.stepBackMu.Unlock()
+		}()
+		r.revealAcrossStepBack(r.stepBackCtx)
+	})
+}
+
+// revealAcrossStepBack sends each reveal owed across a step back, timed by
+// the estimated block, through the same reveal steps as the agent's reveal
+// phase, so a round is still revealed once. It ends when no owed round's
+// claim phase is still ahead.
+func (r *Revealer) revealAcrossStepBack(ctx context.Context) {
+	tried := make(map[uint64]struct{})
+	for ctx.Err() == nil {
+		round, deadline, ok := r.owedAcrossStep()
+		if !ok {
+			return
+		}
+		if _, done := tried[round]; done {
+			return
+		}
+		tried[round] = struct{}{}
+		r.logger.Warning("block numbers stepped back; revealing the owed round on the block estimated from the highest head seen", "round", round, "up_to_block", deadline)
+		r.revealUntil(ctx, round)
+	}
 }
