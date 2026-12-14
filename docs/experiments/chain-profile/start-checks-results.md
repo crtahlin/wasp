@@ -127,3 +127,15 @@ again). The one run whose path the move changes is L9: the refusal now
 comes after the API server has started, and still goes through the build
 error's shutdown, which waits for the owed reveal. L9 has not been run
 again after the move.
+
+**L9 again, after the move (2026-12-14, `37e146d31`).** Same steps on a new
+chain, default port, with a binary built from `37e146d31`; another agent's
+local chain on another port ran at the same time. `n1` committed in round
+3 (block 460), was killed with SIGKILL at block 461 and restarted at
+block 495 with the profile whose staking address has no code. The log
+shows `revealing early after a restart`, then `starting debug & api
+server` (the start checks now run after it and after the sync wait), then
+the check 2 refusal, `stop waits for the storage-lottery reveal` and
+`stop: storage-lottery reveal mined, stopping`. `n1`'s reveal was mined in
+block 497 and the node exited with the check 2 refusal. The outcome is the
+same as before the move.
