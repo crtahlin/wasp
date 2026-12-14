@@ -160,3 +160,32 @@ func TestOverlayInvalidateDuringRead(t *testing.T) {
 		t.Fatalf("%d reads, want 2", h.reads)
 	}
 }
+
+// A read that fails after a stake change keeps the check stale: after a
+// disagreement, an Invalidate and a failed read, the next MayPlay reads
+// again, and a healthy answer with the node's overlay lets it play.
+func TestOverlayFailedReadStaysStale(t *testing.T) {
+	t.Parallel()
+
+	mine := common.HexToHash("0xabc")
+	ctx := context.Background()
+	s := &stakedOverlay{}
+	s.set(common.HexToHash("0xdef"), nil)
+	c := chaincheck.NewOverlayCheck(s, addrST, abis.Staking, common.HexToAddress("0x77"), mine.Bytes(), log.Noop, nil)
+	if c.Check(ctx) != chaincheck.OverlayDisagrees || c.MayPlay(ctx) {
+		t.Fatal("plays on a staked overlay that is not its own")
+	}
+
+	c.Invalidate() // the operator changes the staked overlay back
+	s.set(mine, errors.New("timeout"))
+	if c.MayPlay(ctx) {
+		t.Fatal("a failed read let the node play after a disagreement")
+	}
+	s.set(mine, nil) // the endpoint answers again
+	if !c.MayPlay(ctx) {
+		t.Fatal("does not play on its own overlay: the failed read cleared the staleness")
+	}
+	if s.reads != 3 {
+		t.Fatalf("%d reads, want 3", s.reads)
+	}
+}

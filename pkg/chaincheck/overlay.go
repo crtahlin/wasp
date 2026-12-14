@@ -91,13 +91,16 @@ func (c *OverlayCheck) Check(ctx context.Context) OverlayOutcome {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	// A stake change sent while the read was in flight may not be in its
-	// answer: the next MayPlay reads again.
-	if c.gen == gen {
+	// answer, and a read that failed says nothing: in both cases the next
+	// MayPlay reads again.
+	if c.gen == gen && err == nil {
 		c.stale = false
 	}
 	switch {
 	case err != nil:
-		c.logger.Error(err, "chain check could not be read; playing as before this check", "check", Overlay)
+		// The last answer stands until a read answers: before any
+		// disagreement that means play, as before this check.
+		c.logger.Error(err, "chain check could not be read; the last answer stands, and the overlay is read again at the next play", "check", Overlay)
 		return OverlayNotRead
 	case got == (common.Hash{}):
 		c.mayPlay = true
