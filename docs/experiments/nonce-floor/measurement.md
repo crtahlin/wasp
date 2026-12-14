@@ -71,9 +71,26 @@ Two first attempts at restart 1 were stopped by the driver script and are not in
 
 Neither attempt reached the lag.
 
+## Unchanged behaviour on the bench-1 testnet node
+
+**Measured 2026-12-14 and 2026-12-15, Sepolia, no chain profile.** Each build made three chequebook deposits through the API, one after another, each waited for until mined. The `node/transaction` loggers were raised to `all` through `/loggers`.
+
+| Build | Send | Endpoint pending nonce (debug line) | Floor | Chosen nonce | Mined |
+|---|---|---|---|---|---|
+| `origin/main` (`3035fd9ac`) | 1 | no such line | none | 644 | yes |
+| `origin/main` | 2 | no such line | none | 645 | yes |
+| `origin/main` | 3 | no such line | none | 646 | yes |
+| this branch (`c0e3aef62`, merged with `main`) | 1 | 647 | 647 | 647 | yes |
+| this branch | 2 | 648 | 648 | 648 | yes |
+| this branch | 3 | 649 | 649 | 649 | yes |
+
+- With the change, the chosen nonce equalled the endpoint's pending nonce on every send, as the spec requires. The floor had been seeded at the first start from the chain nonce, so it equalled the pending nonce throughout.
+- No `nonce below floor` warning; `bee_transaction_nonce_below_floor_total` read 0 after the sends.
+- On both builds the public endpoints answered some sends with HTTP 429 (rate limit) and another endpoint accepted them; this is the same on both builds and not part of the change.
+- The node was not selected for the storage lottery during either run, so no lottery transaction was sent.
+
 ## Still open
 
-- The spec's "unchanged behaviour" arm on the bench-1 testnet node: three non-lottery sends per build, checking that the debug line's endpoint pending nonce equals the chosen nonce, with no below-floor warning. It is run separately.
 - A lagging endpoint that is a real client behind the chain, which may hold a transaction ahead of its view and not pass it on. That case is outside this change (spec, Hypothesis) and is not measured here.
 
 Generated with help of AI.
