@@ -148,6 +148,7 @@ whether upstream has the problem. See
 | [#821](https://github.com/crtahlin/wasp/issues/821) | transaction: CancelTransaction sends before it stores, so a crash can leave an untracked transaction at a nonce | open | - | - |
 | [#822](https://github.com/crtahlin/wasp/issues/822) | storer: a node with reserve-capacity doubling lowers its radius below its neighbourhood's depth, then flaps back | open | - | - |
 | [#879](https://github.com/crtahlin/wasp/issues/879) | Reacher: a ping started before a disconnect is applied to the next connection | open | - | - |
+| [#924](https://github.com/crtahlin/wasp/issues/924) | cmd: bee deploy refuses every chain because it passes chain ID 0 | open | - | - |
 
 #822 keeps its label on a reproduction, not only on reading the code.
 `TestRadiusDoesNotFlapIntoAFullLowerRadius` (`pkg/storer/radiusflap_repro_test.go`),
