@@ -291,14 +291,18 @@ func TestSpanFirstMeasurementIsFirstWindow(t *testing.T) {
 }
 
 // Test 6: a stall restarts the span. 5 s blocks read every 3 blocks, a
-// stall of 300 s that ends with one block, then 5 s blocks again.
+// stall of 300 s that ends with one block, then 4 s blocks. The block time
+// after the stall differs from the one before it, so the first value after
+// the stall shows that it was measured from the stall's header: 4 s, not
+// the 5 s kept from before (a restart after the header was added leaves
+// no base and keeps 5 s).
 func TestSpanStallRestarts(t *testing.T) {
 	t.Parallel()
 
 	synctest.Test(t, func(t *testing.T) {
 		before := slots(1000, 0, sec(101), 5*time.Second)
 		stall := slots(after(before), sec(400), sec(401), 5*time.Second)
-		resumed := slots(after(stall), sec(405), sec(1000), 5*time.Second)
+		resumed := slots(after(stall), sec(404), sec(1000), 4*time.Second)
 		c := newScriptedChain(before, stall, resumed)
 		b := newTestWrappedBackendWithConfig(t, 5*time.Second, 3, backendmock.WithHeaderbyNumberFunc(c.header))
 		var afterStall int
@@ -316,8 +320,8 @@ func TestSpanStallRestarts(t *testing.T) {
 				}
 				afterStall = 1
 			case at > sec(400) && afterStall == 1:
-				if want := windowValue(t, b); got != want {
-					t.Fatalf("first window after the stall: %v, want that window's %v", got, want)
+				if want := windowValue(t, b); got != want || got != 4*time.Second {
+					t.Fatalf("first window after the stall: %v, want that window's %v, 4 s", got, want)
 				}
 				afterStall = 2
 			}
@@ -329,14 +333,16 @@ func TestSpanStallRestarts(t *testing.T) {
 }
 
 // Test 7: a step back restarts the span. The endpoint serves block 1100 at
-// 600 s, below the 1110 it served at 550 s, and blocks of 5 s from there:
-// no later value is measured against a header from before the step back.
+// 600 s, below the 1110 it served at 550 s, and blocks of 4 s from there:
+// no later value is measured against a header from before the step back,
+// and the first one after it is measured from the step back's header
+// (4 s, not the 5 s kept from before).
 func TestSpanStepBackRestarts(t *testing.T) {
 	t.Parallel()
 
 	synctest.Test(t, func(t *testing.T) {
 		before := slots(1000, 0, sec(600), 5*time.Second)
-		back := slots(1100, sec(600), sec(1200), 5*time.Second)
+		back := slots(1100, sec(600), sec(1200), 4*time.Second)
 		c := newScriptedChain(before, back)
 		b := newTestWrappedBackendWithConfig(t, 5*time.Second, 10, backendmock.WithHeaderbyNumberFunc(c.header))
 		checked := 0
@@ -345,8 +351,8 @@ func TestSpanStepBackRestarts(t *testing.T) {
 			if last.timestamp.Sub(c.start) <= sec(600) {
 				return
 			}
-			if got := b.AverageBlockTime(); got != 5*time.Second {
-				t.Fatalf("%v after the step back: %v, want 5 s from headers after it", last.timestamp.Sub(c.start)-sec(600), got)
+			if got := b.AverageBlockTime(); got != 4*time.Second {
+				t.Fatalf("%v after the step back: %v, want 4 s from headers after it", last.timestamp.Sub(c.start)-sec(600), got)
 			}
 			checked++
 		}, nil)
