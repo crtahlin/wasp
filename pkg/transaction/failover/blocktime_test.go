@@ -6,6 +6,7 @@ package failover_test
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -77,6 +78,41 @@ func TestWindowBlockTimeFromActiveEndpoint(t *testing.T) {
 	}
 	if got := transaction.WindowBlockTime(windowed, 5*time.Second)(); got != 2*time.Second {
 		t.Fatalf("got %v through transaction.WindowBlockTime, want 2s", got)
+	}
+
+	// after a failover, the values come from the endpoint now in use
+	var down atomic.Bool
+	first := backendmock.WithBlockNumberFunc(func(context.Context) (uint64, error) {
+		if down.Load() {
+			return 0, errDown
+		}
+		return 100, nil
+	})
+	switched := newBackend(t,
+		failover.Endpoint{Name: "a", Backend: windowedBackend{
+			timedBackend: timedBackend{Backend: backendmock.New(first), observed: 4 * time.Second},
+			window:       2 * time.Second,
+		}},
+		failover.Endpoint{Name: "b", Backend: windowedBackend{
+			timedBackend: timedBackend{Backend: backendmock.New(answers), observed: 6 * time.Second},
+			window:       3 * time.Second,
+		}},
+	)
+	if got := switched.WindowBlockTime(); got != 2*time.Second {
+		t.Fatalf("before the failover: got %v, want endpoint a's 2s", got)
+	}
+	down.Store(true)
+	if _, err := switched.BlockNumber(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if active := switched.Active(); active != "b" {
+		t.Fatalf("active endpoint %q, want b after a failover", active)
+	}
+	if got := switched.WindowBlockTime(); got != 3*time.Second {
+		t.Fatalf("after the failover: window %v, want endpoint b's 3s", got)
+	}
+	if got := switched.AverageBlockTime(); got != 6*time.Second {
+		t.Fatalf("after the failover: average %v, want endpoint b's 6s", got)
 	}
 
 	plain := newBackend(t, endpoint("a", answers), endpoint("b", answers))
