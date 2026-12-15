@@ -413,3 +413,98 @@ var subSecondWindowsOnMain = slices.Concat(
 )
 
 func repeat(d time.Duration, n int) []time.Duration { return slices.Repeat([]time.Duration{d}, n) }
+
+// Test 7, the base rule on its own: a span mark at or above the new
+// header's number is never a base. Through BlockNumber the restart on a
+// step back already removes such marks, so this checks the rule directly.
+func TestSpanBaseBelowNewNumber(t *testing.T) {
+	t.Parallel()
+
+	b := newTestWrappedBackendWithConfig(t, 5*time.Second, 10)
+	b.spanMarks = []headerMark{
+		{number: 1000, timestamp: at(0)},
+		{number: 1200, timestamp: at(100)}, // from before a step back
+	}
+	got, ok := b.spanValue(headerMark{number: 1060, timestamp: at(300)})
+	if !ok || got != 5*time.Second {
+		t.Fatalf("got %v %v, want 5 s from block 1000, not from block 1200", got, ok)
+	}
+	if _, ok := b.spanValue(headerMark{number: 1000, timestamp: at(300)}); ok {
+		t.Fatal("measured against a span mark at the same number")
+	}
+}
+
+// Test 8, second part: 1,100 refreshes within 300 s, each with a new head,
+// keep exactly maxSpanMarks span marks, the newest ones. The spec says
+// 0.25 s blocks; with whole-second header timestamps the backend then
+// refreshes at only about 3 of 4 blocks (827 refreshes in 275 s), so 1,100
+// refreshes take longer than 300 s and the span rule drops marks before
+// the cap is reached. 0.1 s blocks reach 1,100 refreshes well within it.
+func TestSpanMarksCapped(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		const tick = 100 * time.Millisecond
+		c := newScriptedChain(slots(1000, 0, sec(300), tick))
+		b := newTestWrappedBackendWithConfig(t, tick, 1, backendmock.WithHeaderbyNumberFunc(c.header))
+		for len(c.refreshes()) < 1100 {
+			if _, err := b.BlockNumber(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(tick)
+		}
+		served := c.refreshes()
+		if span := served[1099].timestamp.Sub(served[0].timestamp); span >= measureSpan {
+			t.Fatalf("1,100 refreshes took %v, not less than %v", span, measureSpan)
+		}
+		for i := 1; i < len(served); i++ {
+			if served[i].number == served[i-1].number {
+				t.Fatalf("refresh %d served the same head as the one before", i)
+			}
+		}
+		b.marksMu.Lock()
+		defer b.marksMu.Unlock()
+		if len(b.spanMarks) != maxSpanMarks {
+			t.Fatalf("%d span marks, want %d", len(b.spanMarks), maxSpanMarks)
+		}
+		if b.spanMarks[0].number != served[1100-maxSpanMarks].number || b.spanMarks[maxSpanMarks-1].number != served[1099].number {
+			t.Fatal("the span marks kept are not the newest")
+		}
+	})
+}
+
+// Test 10: during a stall of 600 s, 2,000 reads of the block number add no
+// span mark, while the list of 32 headers fills with the stalled head, as
+// on origin/main.
+func TestSpanStallAddsNoMark(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		blocks := slots(1000, 0, sec(101), 5*time.Second)
+		c := newScriptedChain(blocks)
+		b := newTestWrappedBackendWithConfig(t, 5*time.Second, 10, backendmock.WithHeaderbyNumberFunc(c.header))
+		drive(t, b, c, sec(100), time.Second, nil, nil)
+		b.marksMu.Lock()
+		before := len(b.spanMarks)
+		b.marksMu.Unlock()
+
+		drive(t, b, c, 1999*300*time.Millisecond, 300*time.Millisecond, nil, nil)
+		if n := len(c.refreshes()); n < 1500 {
+			t.Fatalf("only %d refreshes during the stall", n)
+		}
+		b.marksMu.Lock()
+		defer b.marksMu.Unlock()
+		if len(b.spanMarks) != before {
+			t.Fatalf("%d span marks after the stall, %d before", len(b.spanMarks), before)
+		}
+		stalled := blocks[len(blocks)-1].number
+		if len(b.marks) != measureMarks {
+			t.Fatalf("%d headers kept, want %d", len(b.marks), measureMarks)
+		}
+		for _, m := range b.marks {
+			if m.number != stalled {
+				t.Fatalf("kept header %d, want only the stalled head %d", m.number, stalled)
+			}
+		}
+	})
+}
