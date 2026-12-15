@@ -24,6 +24,42 @@ type timedBackend struct {
 
 func (b timedBackend) AverageBlockTime() time.Duration { return b.observed }
 
+// windowedBackend reports a span value and a window value.
+type windowedBackend struct {
+	timedBackend
+	window time.Duration
+}
+
+func (b windowedBackend) WindowBlockTime() time.Duration { return b.window }
+
+// TestStepBlockTimeFunc: the steps of a lottery transaction get the window
+// value, the other consumers the span value; an explicit block-time wins
+// for both (#556 test 12).
+func TestStepBlockTimeFunc(t *testing.T) {
+	t.Parallel()
+
+	backend := windowedBackend{
+		timedBackend: timedBackend{Backend: backendmock.New(), observed: 4 * time.Second},
+		window:       2 * time.Second,
+	}
+	if got := stepBlockTimeFunc(backend, 5*time.Second, false)(); got != 2*time.Second {
+		t.Fatalf("steps: got %v, want the window value 2s", got)
+	}
+	if got := blockTimeFunc(backend, 5*time.Second, false)(); got != 4*time.Second {
+		t.Fatalf("others: got %v, want the span value 4s", got)
+	}
+	if got := stepBlockTimeFunc(backend, 5*time.Second, true)(); got != 5*time.Second {
+		t.Fatalf("steps, explicit setting: got %v, want 5s", got)
+	}
+	if got := blockTimeFunc(backend, 5*time.Second, true)(); got != 5*time.Second {
+		t.Fatalf("others, explicit setting: got %v, want 5s", got)
+	}
+	unmeasured := windowedBackend{timedBackend: timedBackend{Backend: backendmock.New()}}
+	if got := stepBlockTimeFunc(unmeasured, 5*time.Second, false)(); got != 5*time.Second {
+		t.Fatalf("steps, nothing measured yet: got %v, want the 5s default", got)
+	}
+}
+
 // TestBlockTimeFuncPrecedence: an explicitly set block-time is used as is;
 // otherwise the observed block time is used once there is one (#540).
 func TestBlockTimeFuncPrecedence(t *testing.T) {

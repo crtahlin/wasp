@@ -40,6 +40,20 @@ func blockTimeFunc(backend transaction.Backend, configured time.Duration, explic
 	return transaction.ObservedBlockTime(backend, configured)
 }
 
+// stepBlockTimeFunc returns the block time the steps of a lottery
+// transaction use: the explicit block-time when set, otherwise the block
+// time the backend measured between its two last header reads, otherwise
+// the configured value. The steps keep that value, not the one measured
+// over five minutes that blockTimeFunc returns, so after a change of the
+// chain's block time a pending reveal or claim is still looked at about
+// every revealStepBlocks blocks (#556, spec section 5).
+func stepBlockTimeFunc(backend transaction.Backend, configured time.Duration, explicit bool) func() time.Duration {
+	if explicit {
+		return func() time.Duration { return configured }
+	}
+	return transaction.WindowBlockTime(backend, configured)
+}
+
 // blockTimeDrift decides when to warn that the observed block time differs
 // from the configured one. It warns once, after the difference has lasted
 // blockTimeDriftPeriod.

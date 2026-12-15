@@ -117,6 +117,33 @@ type BlockTimer interface {
 	AverageBlockTime() time.Duration
 }
 
+// WindowBlockTimer is implemented by a backend that also reports the block
+// time measured between its two last header reads, the window value, which
+// its block-number estimate uses (#556).
+type WindowBlockTimer interface {
+	// WindowBlockTime returns the block time measured between the two last
+	// header reads, or 0 when nothing has been measured yet.
+	WindowBlockTime() time.Duration
+}
+
+// WindowBlockTime returns a function that reports the backend's window
+// value, and fallback while the backend has measured nothing or does not
+// report one. It is read each time it is called. The steps of a lottery
+// transaction use it, so their timing follows a change of the chain's block
+// time within one window (#556).
+func WindowBlockTime(backend Backend, fallback time.Duration) func() time.Duration {
+	timer, ok := backend.(WindowBlockTimer)
+	if !ok {
+		return func() time.Duration { return fallback }
+	}
+	return func() time.Duration {
+		if window := timer.WindowBlockTime(); window > 0 {
+			return window
+		}
+		return fallback
+	}
+}
+
 // ObservedBlockTime returns a function that reports the chain's block time as
 // the backend observes it, and fallback while the backend has observed nothing
 // or does not observe block times at all. It is read each time it is called,

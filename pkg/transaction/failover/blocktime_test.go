@@ -47,3 +47,43 @@ func TestAverageBlockTimeFromActiveEndpoint(t *testing.T) {
 		t.Fatalf("got %v, want the 5s fallback", got)
 	}
 }
+
+// windowedBackend reports a span value and a window value.
+type windowedBackend struct {
+	timedBackend
+	window time.Duration
+}
+
+func (b windowedBackend) WindowBlockTime() time.Duration { return b.window }
+
+// TestWindowBlockTimeFromActiveEndpoint: the failover backend reports the
+// window value of its active endpoint, and 0 when that endpoint reports
+// none, so transaction.WindowBlockTime falls back to the configured value
+// (#556 test 13).
+func TestWindowBlockTimeFromActiveEndpoint(t *testing.T) {
+	t.Parallel()
+
+	answers := backendmock.WithBlockNumberFunc(func(context.Context) (uint64, error) { return 100, nil })
+
+	windowed := newBackend(t,
+		failover.Endpoint{Name: "a", Backend: windowedBackend{
+			timedBackend: timedBackend{Backend: backendmock.New(answers), observed: 4 * time.Second},
+			window:       2 * time.Second,
+		}},
+		endpoint("b", answers),
+	)
+	if got := windowed.WindowBlockTime(); got != 2*time.Second {
+		t.Fatalf("got %v, want the active endpoint's 2s", got)
+	}
+	if got := transaction.WindowBlockTime(windowed, 5*time.Second)(); got != 2*time.Second {
+		t.Fatalf("got %v through transaction.WindowBlockTime, want 2s", got)
+	}
+
+	plain := newBackend(t, endpoint("a", answers), endpoint("b", answers))
+	if got := plain.WindowBlockTime(); got != 0 {
+		t.Fatalf("got %v from an endpoint that reports none, want 0", got)
+	}
+	if got := transaction.WindowBlockTime(plain, 5*time.Second)(); got != 5*time.Second {
+		t.Fatalf("got %v, want the 5s fallback", got)
+	}
+}

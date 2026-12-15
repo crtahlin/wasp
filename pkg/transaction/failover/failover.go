@@ -421,6 +421,16 @@ func (b *Backend) AverageBlockTime() time.Duration {
 	return 0
 }
 
+// WindowBlockTime returns the window value of the endpoint in use, or 0 when
+// it reports none. See transaction.WindowBlockTimer.
+func (b *Backend) WindowBlockTime() time.Duration {
+	_, _, be := b.current()
+	if timer, ok := be.(transaction.WindowBlockTimer); ok {
+		return timer.WindowBlockTime()
+	}
+	return 0
+}
+
 // Active reports which endpoint is currently serving, for tests and logging.
 func (b *Backend) Active() string {
 	_, ep, _ := b.current()
