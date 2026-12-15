@@ -75,6 +75,23 @@ Each statement that is not an instruction carries one label:
   transactions to, set with `blockchain-rpc-endpoint`.
 - **Renumbering:** block numbers that do not continue across the switch, for
   example because they start again from a lower number.
+- **Reorganisation (reorg):** the chain replacing its most recent blocks with
+  different ones, so blocks the node already read are no longer part of it.
+- **TTL** (time to live): for a postage stamp batch, how long it stays valid.
+- **Wei:** the smallest unit of a chain's native token; 10^18 wei are one
+  token.
+- **Nonce:** the sequence number of a transaction from one wallet; each nonce
+  can be used once. The **nonce floor** is the lowest nonce the node will
+  still sign with, one above the highest nonce it knows its own transactions
+  used.
+- **Overlay:** the node's address in the Swarm network, which the staking
+  contract records with the stake.
+- **Neighbourhood:** the part of the address space a group of nodes stores
+  data for. The storage lottery selects one neighbourhood per round.
+- **Batch store:** the node's local copy of the postage batches it learns
+  from the postage stamp contract's events.
+- **Commit key:** the random key a node stores before it commits, which it
+  needs to send the reveal.
 
 ## Which wasp version
 
@@ -82,7 +99,9 @@ Run the first wasp release after v0.1.5 that contains the changes listed at the
 top (not yet released). Until it exists, these changes are on `main` only.
 v0.1.5 has none of them: it uses the compiled-in 152-block round, does not
 check it against the contracts, and does not handle a break in block numbers
-(Code).
+(Code). The release candidate v0.1.6-rc.1, tagged on 2026-11-30, contains none
+of #902, #903, #907, #912 and #934 either, so it is not the version meant here
+(Code: none of their packages are in that tag).
 
 Run that version **before** the switch, not at it, so a problem shows while
 the chain is still the one you know.
@@ -96,7 +115,7 @@ the chain is still the one you know.
 | Change | What it means for a node | Label |
 |---|---|---|
 | Blocks every 2 s instead of every 5 s | Everything the contracts count in blocks gets 2.5 times shorter in time | Stated by Gnosis |
-| Chain ID 100, contract addresses and contract state stay | No new contracts, no new stake, no new wallet funding is needed for the switch itself | Stated by Gnosis |
+| Chain ID 100, contract addresses and contract state stay | No new contracts, no new stake, no new wallet funding is needed for the switch itself | The fact is stated by Gnosis; what it means for a node is this document's conclusion from it |
 | Date: "early 2027" | No block number or day is announced yet | Stated by Gnosis |
 | A round of 152 blocks lasts about 5.1 minutes instead of about 12.7 | The node plays 2.5 times more rounds per day, and a selected node sends 2.5 times more transactions per day | Calculated (152 × 2 s, 152 × 5 s) |
 | The commit and reveal phases last 76 s each instead of 190 s; the claim phase 152 s instead of 380 s | Less time for each transaction to be mined | Calculated |
@@ -186,7 +205,8 @@ rounds after the switch. What helps:
 For comparison, a test node covering eight neighbourhoods took 145 to 192 s
 for its slowest neighbourhood in October 2026, while other nodes on the same
 machine were syncing (Measured, working measurement on a test machine, not
-published in this repository). That is above 179 s.
+published in this repository; the chain-readiness proposal does not say how
+many runs it covers, so treat it as one run). That is above 179 s.
 
 **4. Check the wallet balance.** In the same response, `minimumGasFunds` is the
 balance in wei the node needs to play a round, and `hasSufficientFunds` says
@@ -258,9 +278,13 @@ endpoints, so a read fails over when one of them lags or stops at the switch
   does not move to that round. One missed round is not a fault. A node that
   misses every round in which it is selected after the switch has a sample
   that is too slow (step 3).
-- **If block numbers jump forward** by more than two rounds, the node logs the
-  warning `the chain head jumped forward by more than expected` and keeps
-  playing (Code).
+- **If block numbers jump forward** by more than the larger of two rounds
+  (304 blocks) and 4 times the blocks expected for the time since the node
+  last read a header, the node logs the warning `the chain head jumped forward
+  by more than expected; rounds in between are not played`, counts it in
+  `bee_storageincentives_block_forward_jumps_total` and in
+  `bee_chain_check_failures_total{check="block-continuity"}`, and keeps
+  playing from the new head (Code).
 - **If block numbers step back,** see "If block numbers did not continue"
   below.
 
@@ -271,7 +295,18 @@ table in Part 3. The most important signs:
 
 - `bee_eth_backend_average_block_time_seconds` is near 2.
 - `lastPlayedRound` advances in rounds in which the node is selected.
-- `bee_chain_check_failures_total` stays 0 for every `check` label.
+- `bee_chain_check_failures_total` stays 0 for every `check` label, with one
+  exception: `check="block-continuity"` rising together with
+  `bee_storageincentives_block_forward_jumps_total` at the switch is a forward
+  jump in block numbers and is expected (Code).
+- A node without an explicit `block-time` on the default `gnosis` profile logs,
+  about 10 minutes after the switch, the warning `the chain's observed block
+  time differs from the default for this network; the observed value is
+  used`. It is expected and harmless: the node already uses the measured 2 s.
+  It compares the measurement with the profile's 5 s and warns once per run,
+  so it does not come back after you select `gnosis-eez` (Code: the warning is
+  logged once per run against the profile's block time; Measured once on the
+  local test chain, see below, where the node on `gnosis-eez` did not log it).
 - The stamp TTL (`batchTTL` in `GET /stamps`) fell to about 2 in 5 of what it
   was before the switch, unless the stamp price was changed in the contract
   (Calculated from the price per block).
@@ -286,14 +321,19 @@ contracts, which it does not yet ([#545](https://github.com/crtahlin/wasp/issues
 [#908](https://github.com/crtahlin/wasp/issues/908)). Until then, keep the
 preset's value (6 in `gnosis-eez`, 4 otherwise) unless an announcement says
 otherwise. The setting takes 1 to 64. Raising it delays when this node sees
-stamp purchases and top-ups by one block per step; lowering it below the
-chain's real reorganisation depth can make this node disagree with its peers
-on which stamps are valid (Code).
+stamp purchases and top-ups by one block per step (Code). Lowering it below
+the chain's real reorganisation depth can make this node apply events from
+blocks that are later replaced, and so disagree with its peers on which stamps
+are valid (reasoned from the code and the setting's documentation, not
+observed).
 
 **4. Stamp TTL.** The TTL in the API uses the measured block time. It can jump
 by about 11% between header reads when a slot is missed
 ([#556](https://github.com/crtahlin/wasp/issues/556), not built), so read it
-over several minutes before acting on it.
+over several minutes before acting on it. Calculated for today's chain: the
+node reads a header every 10 blocks, 50 s at 5 s blocks; with one slot missed
+only 9 blocks arrive in those 50 s, so the measured block time is 5.56 s
+instead of 5 s.
 
 ### If block numbers did not continue
 
@@ -325,21 +365,45 @@ round`) (Code).
 2. If every endpoint shows the lower numbers, the chain was renumbered. Wait
    until `revealPending` is `false`. A reveal owed from before the switch is
    still sent across a step back (Code).
-3. Restart once with `--resync`. It rebuilds the postage batch store from the
-   chain and clears the storage lottery's record of the highest head seen. It
-   keeps the stored round data, which holds the commit keys an owed reveal
-   needs (Code). Remove `--resync` after that start.
+3. Restart once with `--resync`, and with `skip-postage-snapshot: true` for
+   that start (reasons below). `--resync` rebuilds the postage batch store
+   from the chain and clears the storage lottery's record of the highest head
+   seen. It keeps the stored round data, which holds the commit keys an owed
+   reveal needs. Remove both settings after that start.
 4. If the node then keeps warning `the active endpoint's pending nonce is below
    a nonce this node knows is used`, start once with
    `transaction-reset-nonce-floor: true`, then remove that setting. `--resync`
    does not reset the nonce floor (Code). With the contract state kept, as
    Gnosis states, account nonces continue, so this is expected only if the
-   warning appears (Assumption, reasoned from the code).
+   warning appears (Assumption, reasoned from the code). The start-up refusal
+   named above tells you to start once with `transaction-reset-nonce-floor`
+   after any renumbering; this runbook follows the setting's own
+   documentation instead, which asks for it only while the warning lasts,
+   because a reset while the endpoint lags seeds the floor too low.
+
+**This recovery has never been run.** Steps 3 and 4 are an assumption,
+reasoned from the code, not run on any chain, and no test covers rebuilding
+the batch store on a renumbered chain. Two open questions:
+
+- **The embedded postage snapshot.** On network ID 1, `--resync` loads the
+  postage snapshot built into wasp before it syncs from the chain (Code:
+  `useEmbeddedSnapshot` is true when the store is rebuilt, unless
+  `skip-postage-snapshot` is set). The snapshot's events carry block numbers
+  of the old numbering. If the new numbers are lower, the batch store would
+  again be ahead of the chain head after the rebuild, and the same refusal
+  would follow (reasoned from the code, not run). That is why step 3 adds
+  `skip-postage-snapshot: true`: the store is then rebuilt from the chain
+  only, which takes longer and costs the RPC provider more log queries.
+- **The postage stamp contract's deploy block.** Without the snapshot, the
+  node syncs postage events from the contract's deploy block, which is also a
+  block number of the old numbering. Whether the chain's history and events
+  keep their old numbers after a renumbering is not known; if they do not,
+  `postage-stamp-start-block` may need the new number (Assumption).
 
 **Remaining risk:** after a renumbering and `--resync`, round data stored under
 the old numbering stays. When the new numbering reaches those round numbers,
 the node can skip a round for a stale commit key, or commit a stale sample,
-which can freeze the stake (Code, reasoned, not run; follow-up
+which can freeze the stake (reasoned from the code, not run; follow-up
 [#933](https://github.com/crtahlin/wasp/issues/933)).
 
 ### If Swarm deploys new contracts at the switch
@@ -365,6 +429,11 @@ chain ran at 5 s blocks until block 608 (the first block of round 4) and was
 then switched to 2 s blocks while everything kept running. One run is not a
 measurement of how often anything happens; it shows the sequence of signs.
 
+The nodes kept `block-time: 5` through the switch. So the run tested the path
+of an operator who did not follow step 2 of "Before the switch", followed by
+the refusal and the recovery. A node that followed every step from the start
+(no `block-time` before the switch) was not run.
+
 - Both nodes committed, revealed and, where they won, claimed in every round
   from round 3 to round 8, before and after the switch, with no reverted
   transaction.
@@ -385,6 +454,10 @@ measurement of how often anything happens; it shows the sequence of signs.
   blocks late in rounds 7 and 8 (phase check every block), and the node with
   the default profile 0 to 4 blocks late (every 5 blocks). Both played rounds
   7 and 8.
+- About 12 minutes after the restart, the node without `block-time` on the
+  default profile logged `the chain's observed block time differs from the
+  default for this network; the observed value is used` (`observed=2s`,
+  `default=5s`). The node on the `gnosis-eez` based profile did not.
 - A stop during round 9's reveal phase waited for the reveal with `stop waits
   for the storage-lottery reveal`.
 
@@ -446,6 +519,13 @@ postage:
   snapshot: off
 ```
 
+At every start with this base, expect two warnings (Code). `chain profile
+values are proposals that have not been measured on the chain yet (#908)`
+comes from the preset's `proposed` status. `chain profile values not applied
+by this build` lists values this build does not use yet, such as
+`transactions.monitor-poll`, and can list the token names and funding hint,
+which this build still takes from the chain ID (#904). Both are expected.
+
 What each part needs:
 
 - **Contracts.** At start the node checks that each contract has code with
@@ -470,7 +550,8 @@ What each part needs:
   `eth_getLogs` request may cover. Set `postage-sync-block-range` (default
   5,000 blocks) at or below your provider's limit. After a failed request the
   page halves, down to 100 blocks, and it doubles again after three pages,
-  up to this setting, so a setting above the limit keeps failing (Code;
+  up to this setting. A setting above the limit still makes progress, but it
+  fails again every few pages and slows the catch-up (Code;
   [#896](https://github.com/crtahlin/wasp/issues/896) and
   [#583](https://github.com/crtahlin/wasp/issues/583) are open).
 - **Block time.** Leave `block-time` unset unless you have a reason; the
@@ -503,6 +584,7 @@ node's API.
 |---|---|---|---|
 | `bee_eth_backend_average_block_time_seconds` | Near the chain's block time: about 5 on Gnosis today, about 2 after the switch | Stays near 5 for more than a few minutes after the switch | Check that the endpoints follow the new chain. This value is measured even with an explicit `block-time`, so compare it with your setting |
 | Warning `the chain's observed block time differs from the block-time setting` | Absent | Present | Remove `block-time` (Part 1, step 2), restart at a safe moment |
+| Warning `the chain's observed block time differs from the default for this network; the observed value is used` | Absent before the switch; once, about 10 minutes after the switch, on a node without `block-time` on the `gnosis` profile | Nothing: it is expected and harmless | Select `gnosis-eez` at a safe restart; the warning then stops |
 | `lastPlayedRound` in `GET /redistributionstate` | Advances in rounds in which the node is selected | Does not advance for several selected rounds | Check `lastSampleDurationSeconds`, funds and the log for the reason |
 | `lastSampleDurationSeconds` in `GET /redistributionstate` | Below 80% of the sampling budget: 448 s at 5 s blocks, 179 s at 2 s blocks (Calculated) | Above it, or the warning `the reserve sample took more than storage-incentives.sample-budget-warning` | Part 1, step 3 |
 | `hasSufficientFunds` and `minimumGasFunds` in `GET /redistributionstate` | `true` | `false` | Fund the wallet with the chain's native token |
@@ -510,11 +592,11 @@ node's API.
 | `phase` and `round` in `GET /redistributionstate` | Change with the chain; a round of 152 blocks takes about 5.1 minutes at 2 s blocks (Calculated) | A phase that lasts much longer than its block count times the block time | Check the endpoints and the block time |
 | `batchTTL` in `GET /stamps` | About 2 in 5 of its value before the switch, unless the stamp price changes (Calculated) | Unchanged after the switch | The node uses an explicit `block-time`: remove it |
 | `chainTip` and `block` in `GET /chainstate` | `block` close behind `chainTip` | `block` stops moving while `chainTip` moves | Check the postage listener's errors and the endpoints' log limits (Part 2) |
-| `bee_chain_check_failures_total{check}` | 0 for every check | Above 0 | The `check` label names the check; the log has the error |
+| `bee_chain_check_failures_total{check}` | 0 for every check; `check="block-continuity"` rising at the switch together with `bee_storageincentives_block_forward_jumps_total` is an expected forward jump | Above 0 for any other label, or `block-continuity` rising with `bee_storageincentives_block_order_errors_total` (a step back) | The `check` label names the check; the log has the error. For a step back, "If block numbers did not continue" |
 | `bee_storageincentives_round_structure_mismatch_total` | 0 | Above 0 | The contracts' round length differs from the node's; see "If Swarm deploys new contracts at the switch" |
 | `bee_storageincentives_round_check_failures_total` | 0, or rising slowly | Rising every round | The endpoint cannot answer calls at past blocks; add an endpoint that can |
 | `bee_storageincentives_block_order_errors_total` and `bee_postage_listener_block_order_errors_total` | 0 | Above 0 | "If block numbers did not continue" |
-| `bee_storageincentives_block_forward_jumps_total` | 0 | Above 0 at the switch | Nothing; the node keeps playing |
+| `bee_storageincentives_block_forward_jumps_total` | 0; rising at the switch is expected | Rising again later, away from the switch | Compare the endpoints' heads; an endpoint that reports a head far ahead is wrong |
 | `bee_transaction_nonce_below_floor_total` | 0 | Rising for longer than a few minutes | An endpoint is behind; if it lasts after a chain reset, use `transaction-reset-nonce-floor` once |
 | `bee_storageincentives_round_mismatch_total` | 0 | Above 0 | The node's round and the contract's differ by more than one before a commit; check the block time and the endpoints |
 
