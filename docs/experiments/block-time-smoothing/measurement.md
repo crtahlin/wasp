@@ -1,6 +1,6 @@
 # Block time measured over five minutes: measurement
 
-Issue: [#556](https://github.com/crtahlin/wasp/issues/556). Spec: [spec.md](spec.md). Change: branch `fix/556-block-time-smoothing`. The node code measured is commit `06bfd0cc0`; later commits on the branch change only a test, the local test chain scripts and documents.
+Issue: [#556](https://github.com/crtahlin/wasp/issues/556). Spec: [spec.md](spec.md). Change: branch `fix/556-block-time-smoothing`. The node code measured is that of commit `723cbde09`. The measured binary was built from `06bfd0cc0`, a commit from before the branch history was rewritten; its non-test code is identical to `723cbde09` (checked on 2026-12-15 with `git diff 06bfd0cc0 723cbde09 -- ':!*_test.go'`, which printed nothing; the only difference between the two commits is a test in `pkg/api`). Later commits on the branch change only tests, the local test chain scripts and documents.
 
 Terms are those of the spec. In short: the **window value** is the block time measured between the two last header reads (what `origin/main` uses everywhere); the **span value** is the block time measured from the newest header at least 300 s older (what the change uses everywhere except the block-number estimate, the metric and the lottery steps).
 
@@ -55,7 +55,7 @@ What the replay shows:
 |---|---|
 | Host | workstation (macOS); 16,615 MB, 14,892 MB and 15,066 MB of memory available at the three starts; another local chain on other ports ran at the same time |
 | Chain | `scripts/localchain/` as committed on this branch (commit "feat(localchain): ..."), run from a copy outside the repository, with its own root and port range; anvil 1.5.1, contracts from `ethersphere/bee-localchain:0.9.4`, 5 s blocks, 152-block rounds, 2 nodes, one endpoint per node through the harness proxy |
-| Builds | `n1`: `origin/main` at `e2a4bc418` (binary hash prefix `2e5de5840a1b8a85`); `n2`: the change at `06bfd0cc0` (hash prefix `5c49c7556f72df70`). Both `make binary REACHABILITY_OVERRIDE_PUBLIC=true` |
+| Builds | `n1`: `origin/main` at `e2a4bc418` (binary hash prefix `2e5de5840a1b8a85`); `n2`: the change, built from `06bfd0cc0`, whose non-test code is that of `723cbde09` (see the top of this document) (hash prefix `5c49c7556f72df70`). Both `make binary REACHABILITY_OVERRIDE_PUBLIC=true` |
 | Node configuration | `LC_NODE_BLOCK_TIME=unset`: no `block-time` in either `bee.yaml`, so both nodes use the block time they measure; network ID 4242, where the 5 s flag default applies until the first measurement |
 
 **Run.** Each run started a new chain. A driver script waited until the price was above 0, that is until the first claim had been mined (block 539 in run 1, block 545 in runs 2 and 3), then until phase block 5 to 20 of the next commit phase. At block 613 (round 4, phase block 5) in every run it ran `fault blocktime 2`, waited until round 7 started, ran `report` and `down`. After every run no process of the run was left.
@@ -145,7 +145,21 @@ Run on 2026-12-15. Each mutation was applied by a script that checked the patter
 | the same, the commit and claim site only | 12 (commit) | |
 | failover returns 0 for the window value | 13 | 13 |
 
-No mutation survived.
+No mutation in the spec's table survived.
+
+**Table: further mutations, from the review of the pull request**
+
+| Mutation | Result |
+|---|---|
+| clear the span marks after appending the new header instead of before | caught by 6 and 7, since they use 4 s blocks after the stall or step back and 5 s before it (with 5 s on both sides they did not catch it) |
+| `WindowBlockTime` of the failover backend reads the first endpoint instead of the one in use | caught by 13, since it fails over to the second endpoint |
+| the same for `AverageBlockTime` | caught by 13 |
+| delete `revealer.SetStepBlockTime(...)` in `pkg/node/node.go` | **survives**: `go test ./pkg/node/` passes without the line (checked 2026-12-15). That wiring is covered only by review, a known gap; the steps' use of the function and the function itself are tested (12) |
+| prune with `>` instead of `>=` against 300 s | survives, equivalent: a mark exactly 300 s older is then kept one refresh longer as the oldest, but the base is the newest mark at least 300 s older either way, so the value does not change |
+| compute the span value after adding the new header and pruning | survives, equivalent: the new header is never a base (its number is not below its own), and pruning always keeps the newest mark at least 300 s older than the new header, which is the base, and every mark newer than it |
+| cap check with `over >= 0` instead of `over > 0` | survives, equivalent: with `over` 0 it adds 0 to the marks dropped |
+
+These were run on 2026-12-15 by the same kind of script, except the deletion in `pkg/node`, which was applied and reverted by hand.
 
 ## Departures and open points
 
