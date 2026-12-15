@@ -61,6 +61,8 @@ environment variables:
 | `LC_ROUND_LENGTH` | `L` compiled into the contracts, 32 to 65535 | 152 |
 | `LC_NODES` | number of nodes | 2 |
 | `LC_BIN` | the wasp binary | required for nodes |
+| `LC_BIN_N<i>` | the binary of node `i`, for example `LC_BIN_N2` for `n2`, so that two builds can be compared in one run on the same chain | `LC_BIN` |
+| `LC_NODE_BLOCK_TIME` | `unset` leaves `block-time` out of every `bee.yaml`, so the nodes use the block time they measure from the chain's headers (an explicit `block-time` wins over the measured one) | the chain's block time in whole seconds |
 | `LC_RUN` | run directory | `~/.cache/wasp-localchain/runs/<UTC time>` |
 | `LC_PORT` | anvil port; node `i` uses `LC_PORT+10i+88` (API), `+89` (p2p), `+90` (its proxy) | 19545 |
 | `LC_RESERVE`, `LC_UPLOAD_KB` | reserve capacity of each node, data uploaded to fill it | 4096 chunks, 10240 KB |
@@ -139,7 +141,9 @@ round 0: about 220 blocks at 0.25 s, about 55 at 1 s.
   whole seconds, so that a build before #902 accepts it, and a sub-second
   chain is configured with 1 s; `run.json` records the value used
   (`node_block_time`). A build with #902 accepts a duration such as `250ms`;
-  edit the generated `bee.yaml` to use one.
+  edit the generated `bee.yaml` to use one. With `LC_NODE_BLOCK_TIME=unset`
+  the line is left out and `node_block_time` is `unset`; on network ID 4242
+  the 5 s flag default is then used until the node's first measurement.
 - **The nodes are connected with `POST /connect`, not as bootnodes.**
   Observed on 2026-12-11 with two nodes and `n1` as `n2`'s bootnode: `n2`
   never learned the network storage radius (its health-check counters stayed
@@ -175,12 +179,12 @@ In the run directory:
 
 | File | Content |
 |---|---|
-| `run.json` | block time, `L`, the node block time, anvil version, image digest, source commit, bytecode check, wasp version and commit, first 16 hex digits of the binary's SHA-256, stake blocks |
+| `run.json` | block time, `L`, the node block time, anvil version, image digest, source commit, bytecode check, wasp version and commit, first 16 hex digits of the binary's SHA-256 (of `LC_BIN`, and per node under `node_binaries`), stake blocks |
 | `contracts/diff.patch` | every change to the sources and the deploy configuration |
 | `headers.tsv` | each block: number, header timestamp, local time it was seen |
 | `roundcheck.tsv` | at each boundary `kL`: `currentRound()` on Redistribution and PriceOracle at `kL-1` and `kL`, and the phase split read at `kL+L/4` and `kL+L/2` |
 | `txs.tsv` | every transaction to Redistribution: block, contract round, phase block, phase, commit/reveal/claim, node, status, revert error name |
-| `poll.jsonl` | each node's `/redistributionstate` and first batch's TTL, every half block |
+| `poll.jsonl` | each node's `/redistributionstate`, the first batch of `/batches` (`batchID`, `batchTTL`, `batchValue`) and `/chainstate` (`chainTip`, `totalAmount`, `currentPrice`), every half block. The block time the TTL implies is `batchTTL * currentPrice / (batchValue - totalAmount)` |
 | `rounds.tsv` | per node and contract round, see below |
 | `summary.md` | first commit round, round-2 reason, winner-check reverts and retries, round disagreements, consecutive full rounds, every reverted lottery transaction |
 | `nodes/nX/bee.log`, `chain/anvil.log`, `proxy/` | raw logs |
@@ -236,6 +240,7 @@ In the run directory:
 | `fault nocall NODE` | that node's proxy answers every `eth_call` with an error; everything else passes | |
 | `fault nocall NODE silent` | `eth_call` gets no answer for 60 s | |
 | `fault pass NODE` | back to normal | |
+| `fault blocktime N` | `evm_setIntervalMining`: from now on anvil mines a block every `N` seconds, a whole number; the chain keeps running | the line in `faults.log` names the head at the command; the header timestamps in `headers.tsv` step by `N` from the next block or the one after |
 
 Faults are logged in `faults.log` of the run.
 
@@ -269,7 +274,11 @@ code it covers and confirming that it fails.
 seconds per block are within 10% of the setting; the 152 build reproduces
 the image's bytecode; `currentRound()` on both contracts changes at exactly
 `kL` and the phase split is where `L` puts it; on the first chain, each fault
-has the effect in the table above.
+has the effect in the table above, and, last, after `fault blocktime 2` (1
+on a 2 s chain) the header timestamps of the next 15 blocks are 2 s (1 s)
+apart on average, within 10%. That `evm_setIntervalMining` takes whole
+seconds and applies from the next block was an assumption from Foundry's
+documentation; this check is what confirms it on the installed anvil.
 
 At 0.25 s, anvil produces four blocks per second, and header timestamps
 advance in whole seconds, so four blocks in a row share a timestamp. That is

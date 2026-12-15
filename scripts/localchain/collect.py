@@ -424,9 +424,19 @@ def poll(rundir, stopfile):
                 st = get_json(api + "/redistributionstate")
                 for k in ("block", "round", "phase", "lastPlayedRound", "lastSampleDurationSeconds", "isFullySynced", "isHealthy", "isFrozen", "hasSufficientFunds"):
                     rec[k] = st.get(k)
-                stamps = get_json(api + "/stamps").get("stamps") or []
-                if stamps:
-                    rec["batchTTL"] = stamps[0].get("batchTTL")
+                # The batch as every node sees it (/stamps lists only the
+                # node's own), with the chain state of the same moment, so
+                # the block time the TTL implies can be computed per
+                # sample: batchTTL / ((value - totalAmount) / currentPrice).
+                batches = get_json(api + "/batches").get("batches") or []
+                if batches:
+                    b = batches[0]
+                    rec["batchID"] = b.get("batchID")
+                    rec["batchTTL"] = b.get("batchTTL")
+                    rec["batchValue"] = b.get("value")
+                cs = get_json(api + "/chainstate")
+                for k in ("chainTip", "totalAmount", "currentPrice"):
+                    rec[k] = cs.get(k)
             except Exception as e:
                 rec["error"] = str(e)[:120]
             out.write(json.dumps(rec) + "\n")

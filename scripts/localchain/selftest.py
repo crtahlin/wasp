@@ -7,6 +7,7 @@ passes and prints what it observed. Python 3 standard library only.
   selftest.py stepback LOCALCHAIN_SH ANVIL_URL
   selftest.py lag LOCALCHAIN_SH ANVIL_URL PROXY_URL
   selftest.py nocall LOCALCHAIN_SH ANVIL_URL PROXY_URL
+  selftest.py blocktime LOCALCHAIN_SH ANVIL_URL SECONDS
 """
 import os
 import subprocess
@@ -102,6 +103,29 @@ def check_nocall(script, url, proxy):
     return refused and heads_ok and direct and restored
 
 
+def check_blocktime(script, url, seconds, blocks=15):
+    """`fault blocktime SECONDS`, then the header timestamps of the next
+    blocks must be SECONDS apart on average, within 10 %."""
+    if not sh(script, "fault", "blocktime", str(seconds)):
+        return False
+    # the first block after the command can still be on the old interval
+    start = head(url) + 1
+    while head(url) < start:
+        time.sleep(0.2)
+    end = start + blocks
+    deadline = time.time() + 3 * blocks * seconds + 30
+    while head(url) < end and time.time() < deadline:
+        time.sleep(0.2)
+    if head(url) < end:
+        print(f"only reached block {head(url)} of {end}")
+        return False
+    first = int(rpc(url, "eth_getBlockByNumber", [hex(start), False])["timestamp"], 16)
+    last = int(rpc(url, "eth_getBlockByNumber", [hex(end), False])["timestamp"], 16)
+    per_block = (last - first) / blocks
+    print(f"blocks {start} to {end}: {per_block:.3f} s per block from header timestamps, asked for {seconds}")
+    return abs(per_block - seconds) <= 0.1 * seconds
+
+
 def main(argv):
     cmd, a = argv[1], argv[2:]
     ok = {
@@ -110,6 +134,7 @@ def main(argv):
         "stepback": lambda: check_stepback(a[0], a[1]),
         "lag": lambda: check_lag(a[0], a[1], a[2]),
         "nocall": lambda: check_nocall(a[0], a[1], a[2]),
+        "blocktime": lambda: check_blocktime(a[0], a[1], int(a[2])),
     }[cmd]()
     return 0 if ok else 1
 

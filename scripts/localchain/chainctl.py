@@ -26,6 +26,8 @@ both through anvil impersonation, so no private key is read or written.
   chainctl.py snapshot URL               evm_snapshot, prints the id
   chainctl.py revert URL ID              evm_revert to a snapshot
   chainctl.py save URL FILE              dump the state for a later step back
+  chainctl.py blocktime URL SECONDS      mine a block every SECONDS from now
+                                         on (evm_setIntervalMining)
 """
 import gzip
 import json
@@ -373,6 +375,18 @@ def save(url, path):
     print(f"saved state at block {head(url)} to {path}")
 
 
+def blocktime(url, seconds):
+    """Changes anvil's block interval while the chain runs
+    (evm_setIntervalMining, whole seconds). Prints the head and the wall
+    time at the change, so a run can find the first block at the new
+    interval."""
+    if seconds < 1:
+        raise SystemExit("blocktime: whole seconds, at least 1")
+    before = head(url)
+    rpc(url, "evm_setIntervalMining", [seconds])
+    print(f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} block time {seconds} s from head {before} at {time.time():.3f}")
+
+
 def main(argv):
     if len(argv) < 3:
         print(__doc__)
@@ -418,6 +432,8 @@ def main(argv):
         print(rpc(url, "evm_revert", [a[0]]))
     elif cmd == "save":
         save(url, a[0])
+    elif cmd == "blocktime":
+        blocktime(url, int(a[0]))
     else:
         print(__doc__)
         return 2
