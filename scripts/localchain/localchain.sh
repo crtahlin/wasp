@@ -227,7 +227,7 @@ write_config() { # run node-index bootnode
 		# An explicit block-time wins over the measured one
 		# (pkg/node/blocktime.go), so a measurement of the measured block
 		# time needs it left out.
-		nbt=unset
+		nbt="unset"
 		btline="# block-time: left unset (LC_NODE_BLOCK_TIME=unset)"
 	else
 		# main takes block-time in whole seconds (cmd/bee/cmd/cmd.go); a
