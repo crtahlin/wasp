@@ -132,6 +132,9 @@ numbers are this fork's own line and `bee version` reports both.
 
 - [`docs/DIFFERENCES.md`](docs/DIFFERENCES.md): every way wasp differs from the
   latest released Bee, kept current as either side changes
+- [`docs/operators/chain-switch.md`](docs/operators/chain-switch.md): what an
+  operator does before, during and after a change of the chain under the node,
+  such as Gnosis Chain's move to 2-second blocks
 - [`docs/ROADMAP.md`](docs/ROADMAP.md), what is planned
 - [`docs/experiments/INDEX.md`](docs/experiments/INDEX.md), what has landed, and
   what came of it, including the things that did not work

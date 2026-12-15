@@ -180,7 +180,10 @@ eviction. `stop-wait-for-reveal` is on by default, also by operator decision
 pending storage-lottery reveal; set it to false for Bee's immediate stop.
 Every setting is described,
 including what raising and lowering it costs, in
-[`config-reference.yaml`](config-reference.yaml).
+[`config-reference.yaml`](config-reference.yaml). What an operator does with
+`chain-profile`, `block-time` and the related settings before, during and
+after a change of chain, such as Gnosis Chain's move to 2-second blocks, is in
+[`operators/chain-switch.md`](operators/chain-switch.md).
 
 **Table: settings wasp adds to Bee v2.8.3, with their defaults**
 
