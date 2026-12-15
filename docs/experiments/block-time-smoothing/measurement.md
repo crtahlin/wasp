@@ -9,7 +9,7 @@ Terms are those of the spec. In short: the **window value** is the block time me
 - **Gnosis Chain headers, replayed (measurement C), measured 2026-12-15 over three 2-hour ranges.** With the span value, the largest change between two samples a minute apart was 3.3% to 3.6% of the mean, against 10.9% to 24.4% with the window value. The span value's mean was within 0.16% of the mean block time of the headers in every range. Groups of three samples a minute apart whose largest and smallest differ by more than 5%: 0% to 1.9% with the span value, 40.7% to 59.3% with the window value.
 - **Local test chain, switch from 5 s to 2 s blocks (measurement A), measured 2026-12-15, three runs.** `n1` (`origin/main`) followed the switch in 49.6 s to 60.2 s, `n2` (the change) in 325.5 s to 351.1 s. Every lottery transaction of both nodes in the rounds from the switch on was mined successfully. From the second window after the switch, the wait for the next phase check was at most 4 blocks on `n1` and at most 6 blocks on `n2`.
 - **None of the spec's negative-result conditions holds** for measurements A and C. Two of the three `n2` follow times (346.3 s and 351.1 s) are above the spec's calculated range of 290 s to 339 s, though below its 400 s limit; see "Departures and open points".
-- Measurement B (the `bench-1` testnet node on Sepolia) was not run here. See "Still open".
+- **`bench-1` testnet node on Sepolia (measurement B), measured 2026-12-15, three runs per build, alternating.** The largest change between two samples a minute apart was 3.5%, 3.5% and 11.7% of the mean with the change, against 27.3%, 24.2% and 12.2% on `origin/main`. The change's mean was within 0.2% to 0.5% of the mean block time of the headers over each run. The 11.7% step followed three missed slots in five minutes, when the chain itself averaged 13.7 s per block; see section B. None of the spec's negative-result conditions holds for measurement B, except that the header calls per hour could not be read (section B).
 
 ## C. Gnosis Chain headers, replayed
 
@@ -112,6 +112,28 @@ What the runs show:
 
 **Negative-result check (spec, "Negative result").** `n2` followed within 400 s in every run (at most 351.1 s); `n1` within 100 s (at most 60.2 s); no lottery transaction had a different outcome on `n1` and `n2`; from the second window after the switch, no wait for the next phase check was above 13 blocks on `n2` (at most 6) or above 5 blocks on `n1` (at most 4). Not a negative result.
 
+## B. TTL spread on the `bench-1` testnet node, Sepolia
+
+**Setup.** The `bench-1` testnet node, Sepolia, no chain profile, `block-time` unset, several RPC endpoints. Builds: `origin/main` at `2b3788ff8` and the change at `744930c70` (later commits change only tests and documents). Runs alternated main, change, main, change, main, change from 2026-12-15 05:12 to 09:44 CET. Each run started 15 minutes after the restart and took 30 samples a minute apart. Each sample is the block time the TTL implies for the longest-lived batch on the network, `batchTTL / ((value - totalAmount) / currentPrice)`, from `/batches` and `/chainstate`, followed for the whole run. The headers of the same 5 hours (blocks 12340364 to 12341740) were read afterwards from a public Sepolia endpoint, not named here.
+
+**Table: TTL-implied block time per run, bench-1 testnet node, measured 2026-12-15**
+
+| Run | Build | Mean (s) | Smallest to largest (s) | Largest change between samples, share of mean | Standard deviation, share of mean | Header mean over the run (s) | Missed slots in the run (gap above 12 s) |
+|---|---|---|---|---|---|---|---|
+| 1 | `origin/main` | 12.560 | 12.000 to 15.429 | 27.3% | 7.9% | 12.442 | 6 |
+| 2 | change | 12.427 | 12.000 to 12.828 | 3.5% | 2.5% | 12.361 | 5 |
+| 3 | `origin/main` | 12.409 | 12.000 to 15.000 | 24.2% | 6.7% | 12.289 | 4 |
+| 4 | change | 12.537 | 12.000 to 13.200 | 3.5% | 2.6% | 12.515 | 7 |
+| 5 | `origin/main` | 12.269 | 12.000 to 13.500 | 12.2% | 4.4% | 12.214 | 3 |
+| 6 | change | 12.717 | 12.000 to 14.286 | 11.7% | 3.9% | 12.671 | 9 |
+
+Per build, over the three runs: the largest change between samples was 12.2% to 27.3% on `origin/main` and 3.5% to 11.7% with the change; the mean differed from the header mean by 0.4% to 1.0% on `origin/main` and by 0.2% to 0.5% with the change.
+
+- **The 11.7% step in run 6.** At 09:29:34 the value moved from 12.8 s to 14.286 s (300 s over 21 blocks). The headers of the 300 s before that sample hold three missed slots and a mean of 13.714 s per block (measured). The value follows the chain's own five-minute block time about one refresh late: over all 90 samples of the change, the value differed from the mean of the headers of the preceding 300 s by 2.2% at the median and 8.7% at most; for `origin/main` by 0.0% at the median and 14.6% at most (measured). So the step is the chain's block time over five minutes changing, not a fault of the measurement. Sepolia misses slots close together more often than the spec's independent-miss assumption, as the Gnosis replay also suggested.
+- **The runs are not simultaneous.** The builds ran one after the other on one node, so each run saw different missed slots (3 to 9). A comparison of the two builds on the same headers is measurement C.
+- **Header calls per hour were not read.** The node has several RPC endpoints, and then the per-endpoint metrics are not exposed (`failover/metrics.go:54-56`), as the spec foresaw. That claim still rests on test 3.
+- The node was selected in round 81192. It produced its sample at 08:07 on the change build; the restart for run 5 came at 08:13, after the sample and before the commit, because the runs waited only for no pending reveal. The `origin/main` build took the sample again at 08:14, and the node claimed a win at 08:36 (measured from its log). It was not frozen, and it was put back on its usual build at 09:44.
+
 ## Tests and mutation checks
 
 Run on 2026-12-15. Each mutation was applied by a script that checked the pattern matched exactly once, built `./pkg/...`, ran the tests of `pkg/transaction/wrapped`, the TTL tests of `pkg/api`, the block-time tests of `pkg/node` and `pkg/transaction/failover` and `TestStepsUseStepBlockTime` of `pkg/storageincentives`, and restored the file.
@@ -173,7 +195,7 @@ These were run on 2026-12-15 by the same kind of script, except the deletion in 
 
 ## Still open
 
-- **Measurement B** (spec, "Measurement", B): the TTL spread on the `bench-1` testnet node on Sepolia, `origin/main` against the change, three runs per build, with the header calls per hour. Not run here; the operator runs it. Until then, the claim that the header calls per hour are unchanged rests on test 3 (the same 105 header calls and the same block numbers as `origin/main` for a fixed 30-minute sequence), not on a node.
+- **Header calls per hour on a node with one RPC endpoint** (spec, measurement B): not read, because the `bench-1` testnet node has several endpoints. The claim that they are unchanged rests on test 3 (the same 105 header calls and the same block numbers as `origin/main` for a fixed 30-minute sequence).
 - The case in which a phase boundary falls inside the first window after the switch, where the spec allows the estimate of both builds to trail the chain by up to 15 blocks, did not occur in these runs.
 
 Generated with help of AI.
