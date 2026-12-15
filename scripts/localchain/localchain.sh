@@ -11,7 +11,7 @@
 #   status           processes, head, node state
 #   fault KIND ...   reorg DEPTH | snapshot | revert ID | save NAME |
 #                    stepback NAME | lag NODE N | nocall NODE [silent] |
-#                    pass NODE
+#                    pass NODE | blocktime SECONDS
 #   wait-round R     return once the contract round is at least R
 #   report           scan the chain and write rounds.tsv and summary.md
 #   down             stop everything this run started
@@ -23,6 +23,11 @@
 #   LC_ROUND_LENGTH  blocks per round in the deployed contracts (default 152)
 #   LC_NODES         number of nodes (default 2)
 #   LC_BIN           wasp binary built with REACHABILITY_OVERRIDE_PUBLIC=true
+#   LC_BIN_N<i>      binary for node i (LC_BIN_N2 for n2), default LC_BIN
+#   LC_NODE_BLOCK_TIME
+#                    "unset" leaves block-time out of every bee.yaml, so the
+#                    nodes use the block time they measure; default: the
+#                    chain's, in whole seconds
 #   LC_ROOT          where runs are kept (default ~/.cache/wasp-localchain)
 #   LC_RUN           run directory (default LC_ROOT/runs/<UTC time>)
 #   LC_PORT          anvil port (default 19545); node i uses
@@ -217,10 +222,19 @@ EOF
 write_config() { # run node-index bootnode
 	local R=$1 i=$2 boot=$3 nd
 	nd=$R/nodes/n$i
-	local nbt
-	# main takes block-time in whole seconds (cmd/bee/cmd/cmd.go); a
-	# sub-second chain is configured with 1 s and the run records it.
-	nbt=$("$PY" -c 'import math,sys; print(max(1, math.ceil(float(sys.argv[1]))))' "$BT")
+	local nbt btline
+	if [ "${LC_NODE_BLOCK_TIME:-}" = unset ]; then
+		# An explicit block-time wins over the measured one
+		# (pkg/node/blocktime.go), so a measurement of the measured block
+		# time needs it left out.
+		nbt="unset"
+		btline="# block-time: left unset (LC_NODE_BLOCK_TIME=unset)"
+	else
+		# main takes block-time in whole seconds (cmd/bee/cmd/cmd.go); a
+		# sub-second chain is configured with 1 s and the run records it.
+		nbt=$("$PY" -c 'import math,sys; print(max(1, math.ceil(float(sys.argv[1]))))' "$BT")
+		btline="block-time: $nbt"
+	fi
 	local c=$R/contracts/deployed.json
 	addr() { "$PY" -c 'import json,sys; print(json.load(open(sys.argv[1]))["contracts"][sys.argv[2]][sys.argv[3]])' "$c" "$1" "$2"; }
 	cat >"$nd/bee.yaml" <<EOF
@@ -235,7 +249,7 @@ swap-enable: false
 storage-incentives-enable: true
 allow-private-cidrs: true
 blockchain-rpc-endpoint: http://127.0.0.1:$(proxy_port "$i")
-block-time: $nbt
+$btline
 bzz-token-address: "$(addr bzzToken address)"
 postage-stamp-address: "$(addr postageStamp address)"
 postage-stamp-start-block: $(addr postageStamp block)
@@ -268,10 +282,16 @@ wait_api() { # node-index seconds
 	die "node n$1 API did not answer in $2 s"
 }
 
+# node_bin INDEX: the binary of node INDEX, LC_BIN_N<INDEX> or LC_BIN.
+node_bin() {
+	local v=LC_BIN_N$1
+	echo "${!v:-${LC_BIN:-}}"
+}
+
 start_node() { # run index
 	local R=$1 i=$2 nd
 	nd=$R/nodes/n$i
-	bg "$nd/bee.pid" "$nd/bee.log" "$LC_BIN" start --config "$nd/bee.yaml"
+	bg "$nd/bee.pid" "$nd/bee.log" "$(node_bin "$i")" start --config "$nd/bee.yaml"
 }
 
 cmd_nodes() {
@@ -285,6 +305,9 @@ cmd_nodes() {
 	[ -n "${LC_BIN:-}" ] && [ -x "$LC_BIN" ] || die "set LC_BIN to a wasp binary"
 	local i nd
 	for i in $(span 1 "$N"); do
+		[ -x "$(node_bin "$i")" ] || die "binary for n$i is not executable: $(node_bin "$i")"
+	done
+	for i in $(span 1 "$N"); do
 		nd=$R/nodes/n$i
 		mkdir -p "$nd/data"
 		(
@@ -292,7 +315,7 @@ cmd_nodes() {
 			head -c 24 /dev/urandom | base64 >"$nd/password"
 		)
 		write_config "$R" "$i" "" >/dev/null
-		"$LC_BIN" init --config "$nd/bee.yaml" >"$nd/init.log" 2>&1 || die "bee init failed for n$i"
+		"$(node_bin "$i")" init --config "$nd/bee.yaml" >"$nd/init.log" 2>&1 || die "bee init failed for n$i"
 		"$PY" -c 'import json,sys; print("0x" + json.load(open(sys.argv[1]))["address"])' "$nd/data/keys/swarm.key" >"$nd/address"
 		echo '{"mode": "pass"}' >"$R/proxy/n$i.json"
 		bg "$R/proxy/n$i.pid" "$R/proxy/n$i.out" "$PY" "$HERE/rpcproxy.py" "$(proxy_port "$i")" "$URL" "$R/proxy/n$i.json" "$R/proxy/n$i.log"
@@ -327,15 +350,24 @@ cmd_nodes() {
 		api "$i" "/loggers/$(printf node/storageincentives | base64 | tr '+/' '-_')/debug" -X PUT >/dev/null || echo "n$i: could not raise the storageincentives log level"
 	done
 
-	"$PY" - "$R" "$N" "$PORT" "$nbt" "$LC_BIN" <<'EOF'
+	local bins=()
+	for i in $(span 1 "$N"); do bins+=("$(node_bin "$i")"); done
+	"$PY" - "$R" "$N" "$PORT" "$nbt" "$LC_BIN" "${bins[@]}" <<'EOF'
 import hashlib, json, subprocess, sys
 r, n, port, nbt, binp = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4], sys.argv[5]
+bins = sys.argv[6:]
+
+def describe(path):
+    version = subprocess.run([path, "version"], capture_output=True, text=True).stdout.strip()
+    return {"version": version, "commit": version.split("-")[-1].split(" ")[0],
+            "sha256": hashlib.sha256(open(path, "rb").read()).hexdigest()[:16]}
+
 m = json.load(open(r + "/run.json"))
-m["node_block_time"] = int(nbt)
+m["node_block_time"] = nbt if nbt == "unset" else int(nbt)
 m["node_api"] = {f"n{i}": f"http://127.0.0.1:{port + 10 * i + 88}" for i in range(1, n + 1)}
-m["wasp_version"] = subprocess.run([binp, "version"], capture_output=True, text=True).stdout.strip()
-m["wasp_commit"] = m["wasp_version"].split("-")[-1].split(" ")[0]
-m["wasp_sha256"] = hashlib.sha256(open(binp, "rb").read()).hexdigest()[:16]
+d = describe(binp)
+m["wasp_version"], m["wasp_commit"], m["wasp_sha256"] = d["version"], d["commit"], d["sha256"]
+m["node_binaries"] = {f"n{i}": describe(b) for i, b in enumerate(bins, 1)}
 m["stake_blocks"] = {f"n{i}": int(open(f"{r}/nodes/n{i}/stake-block").read()) for i in range(1, n + 1)}
 json.dump(m, open(r + "/run.json", "w"), indent=2)
 EOF
@@ -490,6 +522,7 @@ cmd_fault() {
 		fi
 		;;
 	pass) set_proxy "$R" "${1:?node}" '{"mode": "pass"}' ;;
+	blocktime) "$PY" "$HERE/chainctl.py" blocktime "$URL" "${1:?seconds}" | tee -a "$R/faults.log" ;;
 	*) die "unknown fault $kind" ;;
 	esac
 }
@@ -553,6 +586,10 @@ cmd_selftest() {
 			check "save, then step back restarts anvil at the saved block" "$PY" "$HERE/selftest.py" stepback "$HERE/localchain.sh" "$URL"
 			check "lagging endpoint answers head minus 10" "$PY" "$HERE/selftest.py" lag "$HERE/localchain.sh" "$URL" "http://127.0.0.1:$(proxy_port 1)"
 			check "endpoint without eth_call refuses eth_call and answers heads" "$PY" "$HERE/selftest.py" nocall "$HERE/localchain.sh" "$URL" "http://127.0.0.1:$(proxy_port 1)"
+			# Last on this chain: it changes the block interval.
+			local nbt2=2
+			[ "$BT" = 2 ] && nbt2=1
+			check "fault blocktime $nbt2 changes the block interval while the chain runs" "$PY" "$HERE/selftest.py" blocktime "$HERE/localchain.sh" "$URL" "$nbt2"
 		fi
 		cmd_down
 	done
@@ -578,7 +615,7 @@ report) cmd_report ;;
 down) cmd_down ;;
 selftest) cmd_selftest ;;
 *)
-	sed -n '2,33p' "$0"
+	sed -n '2,38p' "$0"
 	exit 2
 	;;
 esac

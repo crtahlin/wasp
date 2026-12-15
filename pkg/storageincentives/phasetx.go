@@ -475,7 +475,7 @@ func (r *Revealer) sendInPhase(ctx context.Context, name string, round, end uint
 	}
 	endSeen := phaseSteps{
 		backend:   r.backend,
-		blockTime: r.blockTime,
+		blockTime: r.stepTime(),
 		logger:    r.logger,
 		name:      name,
 		round:     round,

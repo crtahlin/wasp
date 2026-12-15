@@ -876,6 +876,7 @@ func NewBee(
 		transactionService.SetLotteryContract(redistributionContractAddress)
 
 		revealer = storageincentives.NewRevealer(redistributionState, redistributionContract, transactionService, chainBackend, blockTime, plan.roundLength, logger)
+		revealer.SetStepBlockTime(stepBlockTimeFunc(chainBackend, o.BlockTime, o.BlockTimeSet))
 		revealer.SetStartupRoundLength(plan.startupLength)
 		revealer.SetChain(plan.persist)
 		revealer.SetCancelAtRemainingBlocks(profile.StorageIncentives.CancelAtRemainingBlocks)

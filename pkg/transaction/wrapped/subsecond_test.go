@@ -105,8 +105,11 @@ func TestMeasureSpanAtLeastTwoSeconds(t *testing.T) {
 }
 
 // TestGnosisMeasurementUnchanged checks that on a chain like Gnosis today,
-// 5 s blocks read every 10 blocks, every measurement is the one the code
-// made before: the span between two consecutive headers.
+// 5 s blocks read every 10 blocks, every measurement between two header
+// reads (the window value, the estimate's block time and the metric) is
+// the one the code made before: the span between two consecutive headers.
+// The value AverageBlockTime reports is measured over a longer span since
+// #556 (span_test.go).
 func TestGnosisMeasurementUnchanged(t *testing.T) {
 	t.Parallel()
 
@@ -139,8 +142,11 @@ func TestGnosisMeasurementUnchanged(t *testing.T) {
 				t.Fatal(err)
 			}
 			want := span / 10
-			if got := b.AverageBlockTime(); got != want {
+			if got := b.WindowBlockTime(); got != want {
 				t.Fatalf("measurement %d: %v, want %v from the two last headers", i, got, want)
+			}
+			if got := windowValue(t, b); got != want {
+				t.Fatalf("metric %d: %v, want %v from the two last headers", i, got, want)
 			}
 		}
 	})
@@ -186,8 +192,8 @@ func TestSubSecondMeasurementThroughBlockNumber(t *testing.T) {
 
 // TestFiveSecondBlocksEveryBlockMatchesMain checks, at block-sync-interval
 // 1 with 5 s blocks and irregular gaps of 5, 10 and 15 s, that every
-// measurement is origin/main's: the time between the two last headers
-// divided by the blocks between them.
+// measurement between two header reads is origin/main's: the time between
+// the two last headers divided by the blocks between them.
 func TestFiveSecondBlocksEveryBlockMatchesMain(t *testing.T) {
 	t.Parallel()
 
@@ -222,8 +228,11 @@ func TestFiveSecondBlocksEveryBlockMatchesMain(t *testing.T) {
 				t.Fatal(err)
 			}
 			want := gap / time.Duration(g.blocks) // origin/main's formula
-			if got := b.AverageBlockTime(); got != want {
+			if got := b.WindowBlockTime(); got != want {
 				t.Fatalf("gap %d: measured %v, want %v", i, got, want)
+			}
+			if got := windowValue(t, b); got != want {
+				t.Fatalf("gap %d: metric %v, want %v", i, got, want)
 			}
 		}
 	})

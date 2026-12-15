@@ -34,6 +34,17 @@ const minMeasureSpan = 2 * time.Second
 // least minMeasureSpan.
 const measureMarks = 32
 
+// measureSpan is how far back the block time that AverageBlockTime reports
+// is measured: from the newest header at least this much older than the
+// newest one. One missed slot then moves it by about 2 % on a 5 s chain,
+// not by the 11 % of one window of 10 blocks (spec
+// docs/experiments/block-time-smoothing/spec.md, section 4, #556).
+const measureSpan = 300 * time.Second
+
+// maxSpanMarks caps the headers kept for measureSpan: 300 s at one header
+// read per second takes 300 of them.
+const maxSpanMarks = 1024
+
 // headerMark is a header's number and timestamp.
 type headerMark struct {
 	number    uint64
@@ -55,14 +66,20 @@ type wrappedBackend struct {
 	blockTime         time.Duration
 	blockSyncInterval uint64
 	blockNumberCache  *cache.SingleFlightCache[blockNumberAnchor]
-	// observed is the last average block time measured from two headers, in
-	// nanoseconds, or 0 before the first measurement.
+	// observed is the last block time measured over measureSpan, the span
+	// value, in nanoseconds, or 0 before the first measurement.
 	observed atomic.Int64
+	// window is the last block time measured between two header reads,
+	// the window value, in nanoseconds, or 0 before the first measurement.
+	window atomic.Int64
 
 	// marks are the recent fresh headers, oldest first, for a measurement
 	// over a span of at least minMeasureSpan.
 	marksMu sync.Mutex
 	marks   []headerMark
+	// spanMarks are the fresh headers of about the last measureSpan,
+	// oldest first, for the span value. Guarded by marksMu.
+	spanMarks []headerMark
 }
 
 func NewBackend(
@@ -133,12 +150,15 @@ func (b *wrappedBackend) BlockNumber(ctx context.Context) (uint64, error) {
 
 		newNumber := header.Number.Uint64()
 		newTime := time.Unix(int64(header.Time), 0).UTC()
-		averageBlockTime, measured := b.computeAverageBlockTime(prev, newNumber, newTime)
+		averageBlockTime, measured, stalled := b.measureWindow(prev, newNumber, newTime)
 		b.addMark(headerMark{number: newNumber, timestamp: newTime})
 		b.metrics.AverageBlockTimeSeconds.Set(averageBlockTime.Seconds())
 		if measured {
-			b.observed.Store(int64(averageBlockTime))
+			b.window.Store(int64(averageBlockTime))
 		}
+		// the span restarts after a stall, and after a step back: a lower
+		// number than the last header's
+		b.addSpanMark(headerMark{number: newNumber, timestamp: newTime}, measured, stalled || newNumber < prev.number)
 
 		return blockNumberAnchor{
 			number:           newNumber,
@@ -185,30 +205,102 @@ func (b *wrappedBackend) estimatedBlockNumberWithElapsed(anchor blockNumberAncho
 // measures from the newest earlier header whose timestamp differs by at
 // least that, and falls back when there is none.
 func (b *wrappedBackend) computeAverageBlockTime(prev blockNumberAnchor, newNumber uint64, newTime time.Time) (time.Duration, bool) {
+	averageBlockTime, measured, _ := b.measureWindow(prev, newNumber, newTime)
+	return averageBlockTime, measured
+}
+
+// measureWindow is computeAverageBlockTime that also reports a stall: a
+// window above maxAverageBlockTime.
+func (b *wrappedBackend) measureWindow(prev blockNumberAnchor, newNumber uint64, newTime time.Time) (averageBlockTime time.Duration, measured, stalled bool) {
 	if prev.number == 0 || newNumber <= prev.number || !newTime.After(prev.timestamp) {
-		return b.blockTime, false
+		return b.blockTime, false, false
 	}
 
 	base := headerMark{number: prev.number, timestamp: prev.timestamp}
 	if newTime.Sub(prev.timestamp) < minMeasureSpan {
 		var ok bool
 		if base, ok = b.spanBase(newNumber, newTime); !ok {
-			return b.blockTime, false
+			return b.blockTime, false, false
 		}
 	}
 
 	elapsed := newTime.Sub(base.timestamp)
 	blocks := newNumber - base.number
 
-	averageBlockTime := elapsed / time.Duration(blocks)
+	averageBlockTime = elapsed / time.Duration(blocks)
 	if averageBlockTime > maxAverageBlockTime {
 		// A capped value comes from a stall, not from the chain's block
 		// time, so it is not reported as a measurement: the last real one
 		// stays in use (#540).
-		return maxAverageBlockTime, false
+		return maxAverageBlockTime, false, true
 	}
 
-	return averageBlockTime, true
+	return averageBlockTime, true, false
+}
+
+// addSpanMark updates the span value with a fresh header, in the order of
+// section 2 of the spec: the span value is measured from the span marks
+// as they were before the header, if the window was measured; the span
+// marks are cleared on a stall or a step back (restart); the header is
+// added unless the newest span mark has its number; old span marks are
+// dropped.
+func (b *wrappedBackend) addSpanMark(m headerMark, measured, restart bool) {
+	b.marksMu.Lock()
+	defer b.marksMu.Unlock()
+
+	if measured {
+		if span, ok := b.spanValue(m); ok {
+			b.observed.Store(int64(span))
+		}
+	}
+	if restart {
+		b.spanMarks = b.spanMarks[:0]
+	}
+	if n := len(b.spanMarks); n > 0 && b.spanMarks[n-1].number == m.number {
+		return
+	}
+	b.spanMarks = append(b.spanMarks, m)
+	// keep exactly one span mark at or beyond measureSpan, as the base
+	drop := 0
+	for len(b.spanMarks)-drop >= 2 && m.timestamp.Sub(b.spanMarks[drop+1].timestamp) >= measureSpan {
+		drop++
+	}
+	if over := len(b.spanMarks) - drop - maxSpanMarks; over > 0 {
+		drop += over
+	}
+	if drop > 0 {
+		b.spanMarks = append(b.spanMarks[:0], b.spanMarks[drop:]...)
+	}
+}
+
+// spanValue measures the block time from the newest span mark below the
+// new header's number that is at least measureSpan older, or else from
+// the oldest one below it. Must be called with marksMu held.
+func (b *wrappedBackend) spanValue(m headerMark) (time.Duration, bool) {
+	var (
+		base  headerMark
+		found bool
+	)
+	for _, s := range b.spanMarks {
+		if s.number >= m.number {
+			continue
+		}
+		if !found || m.timestamp.Sub(s.timestamp) >= measureSpan {
+			base, found = s, true
+		}
+	}
+	if !found {
+		return 0, false
+	}
+	elapsed := m.timestamp.Sub(base.timestamp)
+	if elapsed < minMeasureSpan {
+		return 0, false
+	}
+	span := elapsed / time.Duration(m.number-base.number)
+	if span > maxAverageBlockTime {
+		return 0, false
+	}
+	return span, true
 }
 
 // addMark keeps a fresh header for later measurements.
@@ -235,10 +327,18 @@ func (b *wrappedBackend) spanBase(newNumber uint64, newTime time.Time) (headerMa
 	return headerMark{}, false
 }
 
-// AverageBlockTime returns the last block time measured from two headers, or 0
-// before the first measurement. See transaction.BlockTimer.
+// AverageBlockTime returns the block time measured over about the last
+// measureSpan of headers, or 0 before the first measurement. See
+// transaction.BlockTimer.
 func (b *wrappedBackend) AverageBlockTime() time.Duration {
 	return time.Duration(b.observed.Load())
+}
+
+// WindowBlockTime returns the block time last measured between two header
+// reads, the value the block-number estimate uses, or 0 before the first
+// measurement. See transaction.WindowBlockTimer.
+func (b *wrappedBackend) WindowBlockTime() time.Duration {
+	return time.Duration(b.window.Load())
 }
 
 func (b *wrappedBackend) HeaderByNumber(ctx context.Context, number *big.Int) (*types.Header, error) {

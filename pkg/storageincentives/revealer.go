@@ -119,6 +119,10 @@ type Revealer struct {
 	txService transaction.Service
 	backend   RevealBackend
 	blockTime func() time.Duration
+	// stepBlockTime, if not nil, is the block time the steps of a lottery
+	// transaction use instead of blockTime (SetStepBlockTime). Set before
+	// the revealer runs.
+	stepBlockTime func() time.Duration
 	// roundLength is the round length in use: fixed, or a round
 	// tracker's (UseRoundTracker), 0 while auto has not learned one.
 	roundLength func() uint64
@@ -631,6 +635,22 @@ func (r *Revealer) hasCommit(round uint64) bool {
 	return hasKey || inProgress
 }
 
+// SetStepBlockTime sets the block time the steps of a reveal, a commit and
+// a claim use: each step's deadline and the wait between steps (#556).
+// Without it they use the revealer's block time. Call it before the
+// revealer runs.
+func (r *Revealer) SetStepBlockTime(blockTime func() time.Duration) {
+	r.stepBlockTime = blockTime
+}
+
+// stepTime is the block time of the lottery transactions' steps.
+func (r *Revealer) stepTime() func() time.Duration {
+	if r.stepBlockTime != nil {
+		return r.stepBlockTime
+	}
+	return r.blockTime
+}
+
 // Close stops the early reveal and waits for it, and for a reveal step
 // that singleflight gave up on: its context is cancelled once its last
 // caller leaves, so it ends soon, and the transaction service and the
@@ -656,7 +676,7 @@ func (r *Revealer) revealUntil(ctx context.Context, round uint64) bool {
 	defer r.clearOwed()
 	phaseSteps{
 		backend:   revealBlocks{r},
-		blockTime: r.blockTime,
+		blockTime: r.stepTime(),
 		logger:    r.logger,
 		name:      "reveal",
 		round:     round,
