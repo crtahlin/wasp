@@ -9,6 +9,7 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/ethersphere/bee/v2/pkg/accounting"
 	accountingmock "github.com/ethersphere/bee/v2/pkg/accounting/mock"
@@ -178,11 +179,20 @@ func (s widenSetup) wantStoredAt(t *testing.T, atStorer bool) {
 	}
 }
 
-// wantCounters checks the forwarder's want-self counters.
+// wantCounters checks the forwarder's want-self counters. The origin can
+// return before the forwarder's handler has counted its store, so it polls
+// for up to 2 s.
 func (s widenSetup) wantCounters(t *testing.T, outside, inside, widened, overdraft float64) {
 	t.Helper()
-	got := [4]float64{s.forwarder.WantSelfStored("outside"), s.forwarder.WantSelfStored("inside"), s.forwarder.WantSelfWidened(), s.forwarder.WantSelfOverdraft()}
 	want := [4]float64{outside, inside, widened, overdraft}
+	var got [4]float64
+	for deadline := time.Now().Add(2 * time.Second); ; {
+		got = [4]float64{s.forwarder.WantSelfStored("outside"), s.forwarder.WantSelfStored("inside"), s.forwarder.WantSelfWidened(), s.forwarder.WantSelfOverdraft()}
+		if got == want || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	if got != want {
 		t.Fatalf("want_self stored outside, stored inside, widened, overdraft: got %v, want %v", got, want)
 	}
@@ -247,6 +257,30 @@ func TestWidenOnWantSelfUnreachableCloserPeer(t *testing.T) {
 	got := filters.get()
 	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
 		t.Fatalf("got filters %+v, want exactly %+v", got, want)
+	}
+}
+
+// TestWidenOnWantSelfPeersGone: when the reachable search finds no peer at
+// all, because peers left between the two searches, the original want self
+// is kept and the forwarder stores the chunk (#979).
+func TestWidenOnWantSelfPeersGone(t *testing.T) {
+	t.Parallel()
+
+	s := newWidenSetup(t, widenForwarder{widen: true}, func(_ swarm.Address, _ bool, filter topology.Select, _ ...swarm.Address) (swarm.Address, error) {
+		if filter.Healthy {
+			return swarm.ZeroAddress, topology.ErrWantSelf
+		}
+		return swarm.ZeroAddress, topology.ErrNotFound
+	})
+	s.push(t)
+	s.wantStoredAt(t, false)
+	s.wantCounters(t, 1, 0, 0, 0)
+
+	// The handler path above would also store on ErrNotFound, because
+	// pushToClosest turns a full node's ErrNotFound into ErrWantSelf; the
+	// search itself must keep the original error.
+	if _, err := s.forwarder.ClosestPeer(s.chunk.Address(), false, nil); !errors.Is(err, topology.ErrWantSelf) {
+		t.Fatalf("closest peer: got %v, want %v", err, topology.ErrWantSelf)
 	}
 }
 
