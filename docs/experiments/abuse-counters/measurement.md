@@ -88,86 +88,124 @@ cumulative histogram.
   in `logRangeReport` against a span with no requests is not reached; it is
   kept, with a comment, in case the report is ever triggered another way.
 
+## The sharded tracker
+
+The first version had one lock per tracker and failed the 1 % tracker gate
+under contention (about 3.5 % of the parallel handler). The spec's remedy,
+sharding by key, is applied:
+
+- **Entries:** 16 shards, chosen by a hash of the key (`hash/maphash` with a
+  per-tracker seed). Each shard has its own lock, map, sweep and a bound of
+  65,536 / 16 = 4,096 entries. The total bound, 65,536, and the memory
+  calculation are unchanged.
+- **A full shard.** A shard drops new keys when it holds 4,096 entries, even
+  if other shards have room; the dropped counter counts it as before, and no
+  entry is evicted. Keys are hashes of the peer overlay, the chunk and the
+  stamp, so honest keys spread evenly: filling all 65,536 places takes some
+  more than 65,536 random keys, because a few shards fill first. A skewed key
+  set, for example one peer sending many different chunks whose keys happen
+  to hash to one shard, can only fill that shard: the overflow shows in the
+  dropped counter earlier than with one shared bound, by at most the shard's
+  share. The seed is chosen at random when the node starts, so a peer cannot
+  aim its keys at one shard.
+- **Sweep:** per shard. A new key in a shard sweeps that shard when 30
+  seconds have passed since its own last sweep. An expired entry in another
+  shard stays until that shard is swept or the entry is met again; it is
+  still observed exactly once.
+- **Per-peer counts:** 16 shards chosen by a hash of the peer, each with its
+  own lock. The bound of 1,024 peers holds over all of them (one atomic
+  count). The pushsync "already in the reserve" count takes only the peer
+  shard lock.
+- **Reports:** one caller claims a due report (an atomic compare-and-swap on
+  the time of the last report); it reads and clears each shard under that
+  shard's lock, one shard at a time, and returns the report, which the caller
+  logs after every lock is released. An event that lands in a shard already
+  read counts in the next span. The maxima are kept per shard and combined.
+
 ## Local checks in the implementation pull request
 
 Measured on a development machine (Apple M5 Pro), not on a bench node. Each
 benchmark arm ran in its own process, three runs per arm. The spread is the
-lowest and highest of the three. A bench node is slower; the gates leave a
-wide margin, so the conclusions hold unless the bench is more than about
-four times slower.
+lowest and highest of the three. A bench node is slower; the gates that pass
+leave a wide margin, so those conclusions hold unless the bench is more than
+about four times slower.
 
-**Table: benchmark results, development machine (Apple M5 Pro), local, one process per arm, three runs, ns per operation**
+**Table: benchmark results with the sharded tracker, development machine (Apple M5 Pro), local, one process per arm, three runs, ns per operation**
 
 | Benchmark | Run 1 | Run 2 | Run 3 | Spread |
 |---|---|---|---|---|
-| Handler repeat path, CAC, tracker on | 101,071 | 99,376 | 102,467 | 99,376 to 102,467 |
-| Handler repeat path, CAC, tracker off | 99,051 | 99,091 | 101,725 | 99,051 to 101,725 |
-| Handler repeat path, CAC, tracker on, parallel | 17,501 | 17,342 | 17,305 | 17,305 to 17,501 |
-| Handler repeat path, CAC, tracker off, parallel | 17,274 | 17,566 | 17,377 | 17,274 to 17,566 |
-| Handler repeat path, SOC, tracker on | 124,951 | 120,879 | 118,729 | 118,729 to 124,951 |
-| Handler repeat path, SOC, tracker off | 119,650 | 121,099 | 118,517 | 118,517 to 121,099 |
-| Handler repeat path, SOC, tracker on, parallel | 18,863 | 19,016 | 19,533 | 18,863 to 19,533 |
-| Handler repeat path, SOC, tracker off, parallel | 18,687 | 18,544 | 19,036 | 18,544 to 19,036 |
-| Tracker update, CAC | 288.8 | 285.2 | 290.8 | 285 to 291 |
-| Tracker update, CAC, parallel | 552.6 | 564.6 | 553.0 | 553 to 565 |
-| Tracker update, SOC | 523.9 | 524.4 | 525.4 | 524 to 525 |
-| Tracker update, SOC, parallel | 678.6 | 678.3 | 684.1 | 678 to 684 |
-| `ReserveContains` with stamp hash, in-memory store | 591.6 | 589.8 | 590.5 | 590 to 592 |
-| Duplicate `ReservePutVerified`, in-memory store | 659.0 | 656.8 | 656.3 | 656 to 659 |
-| `ReserveContains` with stamp hash, disk store | 638.1 | 633.8 | 635.5 | 634 to 638 |
-| Duplicate `ReservePutVerified`, disk store | 735.6 | 711.0 | 728.3 | 711 to 736 |
-| Sweep of 65,536 entries, all expired | 1,120,303 | 1,212,169 | 1,151,908 | 1.12 to 1.21 ms |
-| Sweep of 65,536 entries, none expired | 353,925 | 367,252 | 366,688 | 0.35 to 0.37 ms |
+| Handler repeat path, CAC, tracker on | 99,516 | 99,946 | 100,256 | 99,516 to 100,256 |
+| Handler repeat path, CAC, tracker off | 99,636 | 98,457 | 99,833 | 98,457 to 99,833 |
+| Handler repeat path, CAC, tracker on, parallel | 17,009 | 16,015 | 16,410 | 16,015 to 17,009 |
+| Handler repeat path, CAC, tracker off, parallel | 16,048 | 16,004 | 16,501 | 16,004 to 16,501 |
+| Handler repeat path, SOC, tracker on | 115,852 | 115,822 | 115,607 | 115,607 to 115,852 |
+| Handler repeat path, SOC, tracker off | 115,511 | 115,203 | 114,638 | 114,638 to 115,511 |
+| Handler repeat path, SOC, tracker on, parallel | 17,630 | 18,269 | 18,038 | 17,630 to 18,269 |
+| Handler repeat path, SOC, tracker off, parallel | 17,517 | 17,563 | 18,012 | 17,517 to 18,012 |
+| Tracker update, full map, sequential | 354.5 | 353.1 | 369.3 | 353 to 369 |
+| Tracker update, full map, 15 threads | 229.4 | 230.1 | 234.6 | 229 to 235 |
+| Tracker update, one key, CAC | 300.6 | 300.4 | 300.8 | 300 to 301 |
+| Tracker update, one key, CAC, 15 threads | 586.9 | 546.4 | 578.4 | 546 to 587 |
+| Tracker update, one key, SOC | 549.2 | 537.7 | 536.3 | 536 to 549 |
+| Tracker update, one key, SOC, 15 threads | 638.8 | 628.0 | 633.8 | 628 to 639 |
+| Sweep of one full shard (4,096 entries), all expired | 76,230 | 76,350 | 76,169 | 76.2 to 76.4 us |
+| Sweep of one full shard (4,096 entries), none expired | 21,344 | 20,931 | 21,336 | 20.9 to 21.3 us |
+| `ReserveContains` with stamp hash, in-memory store (unchanged code, first run) | 591.6 | 589.8 | 590.5 | 590 to 592 |
+| Duplicate `ReservePutVerified`, in-memory store (first run) | 659.0 | 656.8 | 656.3 | 656 to 659 |
+| `ReserveContains` with stamp hash, disk store (first run) | 638.1 | 633.8 | 635.5 | 634 to 638 |
+| Duplicate `ReservePutVerified`, disk store (first run) | 735.6 | 711.0 | 728.3 | 711 to 736 |
 
 The handler benchmarks drive the real handler through `streamtest` with a
 repeat of a chunk already in a real in-memory `storer.DB`, real stamp
 validation and a real signer (`BenchmarkHandlerRepeat`). "Tracker update" is
 exactly the work the tracker adds to one delivery: the stamp hash, the
-identity address, the tracker update and the second lock for the "already in
-the reserve" count (`BenchmarkTrackerUpdate`). The parallel arms use
-`b.RunParallel` on 15 threads; their time per operation is wall time divided
-by all operations.
+identity address, the tracker update and the "already in the reserve" count
+(`BenchmarkTrackerUpdate`, `BenchmarkTrackerUpdateFullMap`). "Full map" fills
+every shard from 256 peers and repeats a different entry on every operation;
+"one key" repeats a single entry, all threads on the same shard. The parallel
+arms use `b.RunParallel` on 15 threads; their time per operation is wall time
+divided by all operations, so tracker and handler figures compare like with
+like. The `ReserveContains` rows are from the first run; its code did not
+change.
 
-**Table: gates of the spec against the local results**
+**Table: gates of the spec against the local results, sharded tracker**
 
 | Gate (spec) | Measured | Result |
 |---|---|---|
-| `ReserveContains` at most 10 % of the handler's repeat path | 0.59 us against 99 to 102 us (CAC): 0.6 %; against 119 to 125 us (SOC): 0.5 % | pass |
-| Tracker at most 2 us per delivery | 0.29 us (CAC), 0.52 us (SOC); 0.55 and 0.68 us with 15 threads contending | pass |
-| Tracker at most 1 % of the handler time, sequential | from the direct measurement: 0.29 / 99 = 0.3 % (CAC), 0.52 / 119 = 0.4 % (SOC); on a full 65,536-entry map 0.30 / 99 = 0.3 % (CAC). The handler A/B difference (CAC +1.0 us, SOC +1.8 us) is smaller than the spread of the three runs of either arm, so the A/B comparison cannot resolve 1 % and neither confirms nor refutes it | pass, on the direct measurement |
-| Tracker at most 1 % of the handler time, under contention (15 threads) | 0.60 to 0.62 us on a full map against the parallel handler's 17.3 to 17.6 us (CAC): about 3.5 %. On the small map 0.55 to 0.68 us against 17.3 to 19.5 us: about 3 to 4 % | **not met**, see the deviation below |
-| Sweep at most 5 ms | 1.12 to 1.21 ms all expired, 0.35 to 0.37 ms none expired | pass |
-| Memory at most 16 MB in total | one full tracker keeps 7.35 MB, the same after each of ten fill-sweep-refill cycles; one full per-peer map keeps 132 KB; two of each: 14.96 MB | pass |
+| `ReserveContains` at most 10 % of the handler's repeat path | 0.59 us against 98 to 100 us (CAC): 0.6 %; against 115 to 116 us (SOC): 0.5 % | pass |
+| Tracker at most 2 us per delivery | 0.30 to 0.37 us sequential, 0.23 to 0.64 us with 15 threads | pass |
+| Tracker at most 1 % of the handler time, sequential | full map 0.35 to 0.37 us against 98 to 100 us: 0.4 %; one key 0.30 us (CAC) and 0.54 us (SOC) against 98 to 116 us: 0.3 to 0.5 % | pass |
+| Tracker at most 1 % of the handler time, 15 threads, full map | 0.23 us against the parallel handler's 16.0 to 16.5 us (CAC, tracker off): 1.4 to 1.5 % | **not met** |
+| Tracker at most 1 % of the handler time, 15 threads, one hot key | 0.55 to 0.59 us (CAC) against 16.0 to 16.5 us: 3.3 to 3.7 %; 0.63 to 0.64 us (SOC) against 17.5 to 18.0 us: 3.5 to 3.6 % | **not met**; sharding cannot help a single key |
+| Sweep at most 5 ms per pass | one shard: 76 us all expired, 21 us none expired | pass |
+| Memory at most 16 MB in total | one full tracker keeps 7.36 MB, the same after each of ten fill-sweep-refill cycles; the per-peer maps of one tracker keep 134 KB with 1,024 peers; two of each: 14.99 MB | pass |
 
-**Deviation: the 1 % gate under contention.** The spec's tracker gate is
-met when deliveries arrive one at a time (0.3 to 0.4 %) and in absolute
-terms (at most 0.68 us against the 2 us limit), but it is not shown under
-contention: with 15 threads delivering as fast as they can, the tracker costs
-about 3.5 % of the parallel handler's time per delivery. Both parallel
-figures are wall time divided by all operations, so they compare like with
-like. The benchmark is not representative of a node in one way: the flooded
+**Result: the 1 % gate under contention is still not met.** Sharding by key
+cut the contended cost on a full map from 0.60 to 0.62 us to 0.23 us per
+delivery, but that is still 1.4 to 1.5 % of the parallel handler, above the
+1 % gate. For one hot key, which is the pattern of the #966 flood (one peer
+repeating one chunk), all threads use one shard and the cost stays at about
+3.5 %: sharding by key does not change it. The tracker update itself has
+three parts that do not shard away: the stamp hash, two hash computations
+for the shard choice, and two lock acquisitions. In the handler A/B runs the
+difference with and without the tracker (CAC parallel: 16.0 to 17.0 us
+against 16.0 to 16.5 us) stays within the spread of the runs.
+
+What the figures do not show, stated as inference and not as a pass: the
+benchmark keeps 15 threads busy with nothing but deliveries. The flooded
 nodes of #966 received about 950 deliveries per second, at which 0.6 us per
-delivery is about 0.06 % of one CPU core, and 15 threads never all wait on
-the tracker at once. That is an inference, not a measurement, and it does
-not turn the result into a pass. The spec says a failed tracker gate means
-sharding the tracker by key before merge; that has not been done, and the
-decision is left to the review.
+delivery is about 0.06 % of one CPU core.
 
-**The single-key benchmark is a lower bound.** `BenchmarkTrackerUpdate`
-repeats one key in a small map, so its lookups hit the CPU cache and it
-allocates once per delivery (twice for a single-owner chunk). A busy node
-touches many entries of a map of up to 65,536. `BenchmarkTrackerUpdateFullMap`
-covers that case: 65,536 entries from 256 peers, every operation a repeat of
-a different entry. Sequentially it costs about the same as the single-key
-case (0.30 against 0.29 us), so cache misses add little here; under
-contention it costs 0.60 to 0.62 us.
+For information only, not adopted: a trial with 64 shards (two runs, not
+three) measured 0.155 and 0.168 us on the full map with 15 threads, about
+1.0 % of the parallel handler. It changes nothing for one hot key. Whether to
+accept the result above, raise the shard count, or change the gate is left
+to the review.
 
-**Table: tracker update on a full map, development machine (Apple M5 Pro), local, one process per arm, three runs, ns per operation**
-
-| Benchmark | Run 1 | Run 2 | Run 3 | Spread |
-|---|---|---|---|---|
-| Tracker update, full map, sequential | 309.0 | 302.2 | 302.7 | 302 to 309 |
-| Tracker update, full map, 15 threads | 618.9 | 605.9 | 601.7 | 602 to 619 |
+**The single-key benchmark is a lower bound for sequential use.** It repeats
+one key, so its lookups hit the CPU cache. The full-map benchmark covers a
+busy node's many entries; sequentially it costs 0.35 to 0.37 us against
+0.30 us for one key.
 
 The memory figures come from `TestMemoryFillAndChurn` and
 `TestMemoryPeerMap` (`pkg/repeatwatch/memory_test.go`), which fail above the
