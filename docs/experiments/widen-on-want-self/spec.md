@@ -442,8 +442,12 @@ setting on. Both stages need the operator's approval.
 #### Builds and rollback
 
 - **Canary build:** branch `canary/979-on-rc1` at `0b88e8e5b`, which is
-  v0.1.6-rc.1 (`ae3046f5`) plus the four code commits of this change and
-  nothing else.
+  v0.1.6-rc.1 (`ae3046f5`) plus the four code commits of this change. The
+  production code is identical to this pull request; the two later commits
+  here are test-only (a helper with a test for reading the setting in
+  `cmd/bee/cmd`, and further pushsync tests). The branch also carries one
+  stray `docs/DIFFERENCES.md` row left from resolving a conflict, which has
+  no effect on the binary.
 - **Rollback binary:** the released v0.1.6-rc.1.
 - **Rollback** means returning a node to v0.1.6-rc.1 under the restart rule,
   not only setting the option to false. It is applied after a stage ends
@@ -469,8 +473,11 @@ a stop) happens only when the node's `/redistributionstate` shows all of:
 
 - `revealPending` false;
 - `lastSelectedRound` below the current `round`. If `lastSelectedRound`
-  equals `round`, wait until `hasRevealedThisRound` is true or the reveal
-  phase is over;
+  equals `round`, wait until the claim phase of that round is over;
+- `phase` is `commit` or `reveal`, never `claim`: the claim phase is when a
+  winner sends its claim and when a node whose neighbourhood is chosen for
+  the next round starts sampling, before `lastSelectedRound` is raised
+  (checked in code, `agent.go`, `handleSample`);
 - the current `block` at or after `safeToRestartAfterBlock`, where the field
   exists.
 
@@ -521,9 +528,12 @@ Checked at every 1-minute sample, on every staked node of the host.
   Stage 2).
 - A failure on the **comparison node** is recorded and stops rchash for that
   round, but turns nothing off.
-- **Background rate:** the flood already causes failures. The host's failures
-  in the 3 rounds before the first window are recorded as the background
-  rate and reported with the result.
+- **Background rate:** the flood already causes failures. In stage 1, the
+  host's failures per round in the 3 rounds before the stage 1 before window
+  are recorded and reported with the result. In stage 2, the background rate
+  is the failures per round of the same set of nodes that will be switched
+  on, in the 3 rounds before the stage 2 before window; stage 2's rules
+  compare against that rate.
 - **Canary resources:** turn the setting off at the next safe moment if the
   canary's `go_goroutines` exceeds twice its before-window mean, or its
   resident memory (`bee_process_resident_memory_bytes`) stays above 90 % of
@@ -592,9 +602,16 @@ Throughput uses the logged duration for that reason.
   push rate within plus or minus 25 % of the canary's at the time the two
   are chosen. Its overlay must not share a prefix with the canary's at or
   beyond the canary's storage radius
-  (`proximity(comparison, canary) < canary radius`), so that the canary's
-  widened forwards cannot land on it. The canary's `want_self_widened`
-  increase is reported next to the comparison node's received increase.
+  (`proximity(comparison, canary) < canary radius`), so that the two nodes
+  are not in the same neighbourhood. This does not keep the canary's widened
+  forwards away from the comparison node: a widened target shares exactly
+  the chunk's proximity to the canary, which is below the committed depth,
+  so the comparison node can be one of those targets. To keep that from
+  biasing stage 1 towards Positive, the comparison node's own received rate
+  must not rise by more than 10 % from the before window to the after window
+  relative to the host's other flooded nodes; if it does, stage 1 is
+  Inconclusive. The canary's `want_self_widened` increase is reported next to
+  the comparison node's received increase.
 
 Sequence:
 
@@ -666,14 +683,14 @@ Measures, for both hosts:
   canary.
 - **Otherwise**, failures are counted per round across the switched-on
   nodes. If, over at least 4 rounds of the after window, that rate exceeds
-  the host's background rate per round by more than 0.25 failures per round,
+  the stage 2 background rate per round by more than 0.25 failures per round,
   roll back all switched-on nodes at safe moments.
 
 Table: stage 2 pass rules
 
 | Result | Rule |
 |---|---|
-| Positive | Host load relative to the comparison host falls by at least 30 % from the before window to the after window, **and** the ratio of median rchash throughputs, canary host against comparison host, after against before, is at least 1.5, **and** the switched-on nodes' failure rate per round is no higher than the host's background rate per round |
+| Positive | Host load relative to the comparison host falls by at least 30 % from the before window to the after window, **and** the ratio of median rchash throughputs, canary host against comparison host, after against before, is at least 1.5, **and** the switched-on nodes' failure rate per round is no higher than the stage 2 background rate per round |
 | Negative | Host load relative to the comparison host falls by less than 10 % |
 | Inconclusive | Anything else; also when the rchash part is not measured |
 
