@@ -554,15 +554,27 @@ is revisited before the code is merged. The report also gives a duplicate
 including deliveries that are forwarded and never reach the reserve check. A
 third benchmark drives the same handler repeat path with the tracker enabled
 and disabled (a test hook), once sequentially and once with
-`b.RunParallel`, so that waiting for the tracker mutex is included. Gate: the
-tracker may add at most 1 % to the handler's time per delivery, and at most
-2 microseconds in absolute terms. The reasons for these numbers: a map
-operation under an uncontended mutex costs on the order of 100 ns
-(inference), so either limit leaves a wide margin for contention; and
-2 microseconds at the measured 950 deliveries per second (epic #966) is under
-0.2 % of one CPU core, which cannot be what makes a flooded node slow. If the
-gate fails, the tracker is sharded by key (several maps, each with its own
-mutex) before the code is merged.
+`b.RunParallel`, so that waiting for the tracker mutex is included. The
+parallel arms repeat one chunk, which is the pattern of the flood in epic
+#966 (one peer repeating one chunk). Gate, both parts:
+
+- **The whole handler.** With the tracker enabled and disabled, in
+  interleaved runs (ten per arm, each arm in its own process), the median
+  time per delivery that `benchstat` reports rises by at most 1 %, for both
+  chunk types, sequential and parallel.
+- **Absolute cost.** The tracker update alone, measured on its own, costs at
+  most 2 microseconds per delivery, with and without contention.
+
+The reasons: 2 microseconds at the measured 950 deliveries per second (epic
+#966) is under 0.2 % of one CPU core, which cannot be what makes a flooded
+node slow. A ratio of the tracker's own cost to the parallel handler's time
+is not used as the gate: it divides a part measured alone by a whole whose
+other work runs on other threads, and the first version of this spec, which
+used that ratio, was missed under contention by a tracker whose effect on
+the whole parallel handler could not be told apart from the spread of the
+runs. The 1 % limit is therefore applied to the whole handler, measured with
+the tracker on and off. If the gate fails, the tracker is sharded by key
+(several maps, each with its own mutex) before the code is merged.
 
 Per pullsync request: one tracker update, three histogram observations and one
 clock read around `makeOffer`. A request already makes at least one stream
