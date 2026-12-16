@@ -90,7 +90,7 @@ again on this branch.
 | `Reserve.put` notices the duplicate at `reserve.go` 182-197 and returns nil | The function now starts at line 180; the stamp hash and the `Has` check are at 185-197. It returns nil for a duplicate. The extra lookup in this spec repeats exactly this check, earlier and outside the batch lock. | code |
 | The stamp is the same before and after `validStamp` | `postage.ValidStamp` returns `chunk.WithStamp(stamp)` with the same stamp (`pkg/postage/stamp.go:206`), so the stamp hash computed before validation is the one `Reserve.put` uses. | code |
 | The 5-minute skip window | `skiplistDur = 5 * time.Minute` (`pushsync.go:50`). A sender adds the peer to `errSkip` for that chunk for 5 minutes after any failed push to it, including a shallow receipt at the origin (`pushsync.go:545`, `:554`; the same in upstream v2.8.3 and v2.8.4). **Deviation from the hypothesis in #967, for an origin that is the direct peer:** the issue says honest peers repeat a chunk to the same node "only after a shallow receipt or an error, a few times within the 5-minute skip window". When the sender is the origin and this node is its first hop, the code says the opposite: after an error or a shallow receipt from this node, the origin skips this node for that chunk for 5 minutes. An honest repeat from such a peer within 5 minutes therefore follows a push that this node answered with a valid receipt, or a restart of the sender, which empties its in-memory skip list. **A forwarder behaves differently (code):** it does not check receipts (`pushsync.go:537-538`, `if !origin { return result.receipt, nil }`; upstream v2.8.4 `:554-555`), so a shallow receipt from this node is passed back as a success and the forwarder never puts this node in its own `errSkip`; it adds this node only when the push itself fails (`:554`). At the origin, `errSkip` is keyed on `result.peer`, the origin's first hop, not on this storer. A looping origin therefore skips its first hop and tries another, and every route into this neighbourhood can end at the same last forwarder, which relays each new attempt here again (inference from the code). Honest looping origins thus appear here as same-peer repeats from a forwarder, which is the pattern the epic measured. **Exception (code):** `push()` hands its result to the `pushToClosest` loop in a `select` that gives up when the parent context ends (`pushsync.go:601-604`). That context ends when `pushToClosest` returns, for example after another peer's valid receipt or at the request timeout. A result dropped that way is never seen by the loop, so this node is not added to the skip list, and an honest origin can push the same chunk here again within 5 minutes without a valid receipt and without a restart. The 5-minute window in this spec is chosen to match `skiplistDur` for that reason: a stock origin that saw a failure here directly cannot cause a same-peer repeat inside it. **Limit of these counters:** the push-sync delivery does not say whether the sender is the origin or a forwarder, so neither the metrics nor the Info lines can tell the two cases apart; both are counted per direct peer. **What #970 must do about it:** a cap per (peer, chunk) will hit honest forwarders that relay a looping origin. #970 must therefore take its threshold from the forwarder case measured here, must refuse an over-cap repeat with an error receipt (an error is the only answer that makes a stock forwarder skip this node for 5 minutes, `:554`; a valid or cached receipt keeps it relaying), and must not treat the count alone as proof of abuse for the blocklist of #973. | code; the consequence for honest traffic is inference, checked by the measurement |
-| The "want self" path | `pushsync.go:349-351`: `pushToClosest` returns `topology.ErrWantSelf` and the handler stores. `pushToClosest` returns it only on a full node with no closer peer left (`pushsync.go:466-476`). The storage radius in the handler is `ps.radius()`, which in `pkg/node/node.go:1653-1667` is the local storage radius (lowered by reserve capacity doubling) or the network radius when the local one is at or below the minimum. | code |
+| The "want self" path | `pushsync.go:349-351`: `pushToClosest` returns `topology.ErrWantSelf` and the handler stores. `pushToClosest` returns it in two ways: itself, when no peer is left and nothing is in flight (`pushsync.go:466-476`), and passed through from `closestPeer`, whose topology call includes this node (`includeSelf`) and can answer `ErrWantSelf`, by the `if inflight == 0 { return nil, err }` branch (`pushsync.go:497-499`); `held_test.go:63` reaches the store path that way with `mock.WithClosestPeerErr(topology.ErrWantSelf)`. Both happen only on a full node: the first checks `ps.fullNode`, and `includeSelf` is `ps.fullNode && !origin` (`pushsync.go:564`). The storage radius in the handler is `ps.radius()`, which in `pkg/node/node.go:1653-1667` is the local storage radius (lowered by reserve capacity doubling) or the network radius when the local one is at or below the minimum. | code |
 | Building an offer is never rate limited; an empty offer costs nothing; an offer of which nothing is wanted costs one limiter token | `pkg/pullsync/pullsync.go:247` (`makeOffer`), `:285-287` (return on an empty offer before the limiter), `:302` (`s.limiter.Wait(..., max(1, len(chs)))`). Confirmed. | code |
 | An offer build time | `makeOffer` (`pullsync.go:576-589`) calls `collectAddrs`, which waits without limit for the first chunk and then up to 250 ms (`pageTimeout`) between chunks (`:600-656`). **Deviation:** the wall time of `makeOffer` is mostly waiting, not work. `offer_build_seconds` is kept, but documented as the time a request is held, which bounds the work from above. See Design, part 2. | code |
 | Inbound stream high water | Already exported by #638: `bee_libp2p_inbound_streams_per_peer_high_water` (DIFFERENCES.md, "Metrics and log lines"). Nothing new is needed for the measurement plan's "inbound stream high water". | code |
@@ -125,7 +125,7 @@ All new series use the existing `newMetrics` pattern in
 | `bee_pushsync_repeat_same_peer_total` | counter | In `handler`, right after the chunk type is established (`cac.Valid` or `soc.FromChunkValidate`, about line 265-276), on every path: the same peer delivered a chunk with the same identity address within the window. |
 | `bee_pushsync_repeats_per_peer_chunk` | histogram | When a (peer, chunk) entry leaves the tracker, or is reset in place after its window, its number of repeats, zero included. Buckets 0, 1, 2, 3, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000: the epic measured 722 to 1,348 repeats of one chunk in 2 minutes, so a 5-minute window can pass 2000. |
 | `bee_pushsync_repeat_tracker_dropped_total` | counter | A delivery that could not be tracked because the tracker was full. |
-| `bee_pushsync_want_self_out_of_radius_total` | counter | In the `topology.ErrWantSelf` case, before `store`: `swarm.Proximity(ps.address.Bytes(), chunkAddress.Bytes()) < rad`, the same expression as at `pushsync.go:343`, with `rad` from `ps.radius()` as the handler already reads it. |
+| `bee_pushsync_want_self_out_of_radius_total` | counter | In the `topology.ErrWantSelf` case, before `store`: `swarm.Proximity(ps.address.Bytes(), chunkAddress.Bytes()) < rad`, the same proximity expression as at `pushsync.go:343`, with `rad` from `ps.radius()` as the handler already reads it. Line 343 compares the proximity with `committedDepth` (`rad + ps.capacityDoubling`); this counter compares it with `rad`, the storage radius, and must not use `committedDepth`. |
 | `bee_pushsync_receipts_signed_total` | counter | In `store`, after `ps.signer.Sign` returns without error. It counts signatures, not receipts written: the write can still fail. |
 
 The histogram and the dropped counter are additions to the list in #967. The
@@ -230,15 +230,22 @@ processed, and each count is at most the one before it.
 number of same-range repeats and of requests in the current 10-minute window.
 At most six lines every 10 minutes, on the first request after the interval:
 one summary line, then one line for each of the five peers with the most
-same-range repeats:
+same-range repeats (only peers with a repeat are named). Unlike pushsync, the
+pullsync summary is written whenever the span had at least one request, with
+or without repeats, because the one-hour check before the 3-day run reads its
+request rate on honest traffic (Measurement):
 
 ```
-pullsync range repeat window summary   max_repeats_per_peer_range=<n> peers_with_repeats=<n> span=<duration>
+pullsync range repeat window summary   max_repeats_per_peer_range=<n> peers_with_repeats=<n> max_requests_per_peer=<n> span=<duration>
 pullsync peer repeats range requests   rank=1 peer_address=<overlay> range_repeats=<n> requests=<n> span=<duration>
 ```
 
 `max_repeats_per_peer_range` is, like its pushsync counterpart, the highest
 `repeats` value any single (peer, bin, start) entry reached in the window.
+`max_requests_per_peer` is the highest number of requests any one peer in the
+report map made during the span; divided by `span` it is the busiest peer's
+request rate. A peer that did not fit in the full report map (1,024 peers) is
+not included.
 
 ### 3. A reserve lookup for pushsync that does not share pullsync's bound
 
@@ -343,8 +350,12 @@ with padding: about 57 KB at a load of 7/8 and about 115 KB at half load just
 after growth, so about 230 KB for the two maps. Total worst case: about
 14.8 MB per node (7.3 + 7.3 + 0.23), kept until the node restarts. Stage 2
 adds a test that fills each tracker to its bound and reports the heap growth
-from `runtime.ReadMemStats`; if the total exceeds 16 MB the spec is revisited
-before the pull request.
+from `runtime.ReadMemStats`, then runs ten cycles of sweep (all entries
+expired), refill with new keys to the bound, and sweep again, and reports the
+heap after each cycle, so that growth from churn in the Swiss tables (deleted
+slots that are reused or that force a rehash) is covered as well as the first
+fill. If the total after any cycle exceeds 16 MB, or the heap keeps growing
+from cycle to cycle, the spec is revisited before the pull request.
 
 **Sizing the pullsync bound (65,536).** An earlier version of this spec
 sized it at 16,384 on the assumption that a caught-up peer asks less often.
@@ -422,6 +433,20 @@ playbook). A writing put is not the reference: a repeat never writes. Gate: if
 is revisited before the code is merged. The report also gives a duplicate
 `ReservePutVerified` (the same check under the batch lock) for context.
 
+**The tracker update is gated as well**, because it runs on every delivery,
+including deliveries that are forwarded and never reach the reserve check. A
+third benchmark drives the same handler repeat path with the tracker enabled
+and disabled (a test hook), once sequentially and once with
+`b.RunParallel`, so that waiting for the tracker mutex is included. Gate: the
+tracker may add at most 1 % to the handler's time per delivery, and at most
+2 microseconds in absolute terms. The reasons for these numbers: a map
+operation under an uncontended mutex costs on the order of 100 ns
+(inference), so either limit leaves a wide margin for contention; and
+2 microseconds at the measured 950 deliveries per second (epic #966) is under
+0.2 % of one CPU core, which cannot be what makes a flooded node slow. If the
+gate fails, the tracker is sharded by key (several maps, each with its own
+mutex) before the code is merged.
+
 Per pullsync request: one tracker update, three histogram observations and one
 clock read around `makeOffer`. A request already makes at least one stream
 round trip and a reserve subscription, so this is negligible (inference).
@@ -491,7 +516,11 @@ restarts. It costs other nodes nothing.
    next 10 minutes; peers with zero are not named. The summary's
    `max_repeats_per_peer_chunk` (and `max_repeats_per_peer_range` in pullsync)
    equals the largest single-entry count, including one held by a peer that
-   is not among the five named; a window with no repeats writes no summary.
+   is not among the five named. In pushsync a span with no repeats writes no
+   summary. In pullsync a span with requests but no repeats writes the
+   summary and no peer line, and its `max_requests_per_peer` equals the
+   request count of the busiest peer, including a peer with no repeats; a
+   span with no requests writes nothing.
 7. **Pullsync histograms:** an offer of N chunks of which M are wanted records
    N in `offered_per_request` and M in `wanted_per_request`; an empty offer
    records 0 offered and no wanted; a completed request gives exactly one
@@ -524,16 +553,26 @@ whether the repeats come from a few peers or from many.
 
 **One-hour check before the run.** The pullsync bound depends on the reserve's
 arrival rate, which is not known (Design, part 4). Before the 3-day run, run
-the build on `bench-1` for one hour and read the `requests` field of the
-pullsync Info lines divided by `span`, which gives requests per second for
-the busiest peers, and the two dropped counters. If any dropped counter is
+the build on `bench-1` for one hour and read `max_requests_per_peer` from the
+pullsync summary lines divided by their `span`, which gives the busiest
+peer's requests per second whether or not there were repeats, and the two
+dropped counters. If any dropped counter is
 above zero, or the busiest peer starts more than 7 requests per second, the
 bounds are revisited before the 3-day run, so that the run is not wasted.
 
 Run the build for three days on `bench-1` and on `mainnet-canary`, both with
 the same configuration as before the deploy. The counters do not change what
 the node does, so the staking caution of the test-bench playbook is not
-triggered, but `mainnet-canary` stays unstaked as that playbook requires.
+triggered. The playbook says canary and bench nodes "should be unstaked, or
+staked only with an amount that is acceptable to lose"; `mainnet-canary` is
+run on those terms, as for any other build.
+
+Both repeat histograms include entries with zero repeats, so on a node that
+receives new data their p50 and p99 will mostly be 0. `measurement.md` must
+therefore also give the distribution of entries with at least one repeat,
+computed from the same buckets with the 0 bucket removed (the count in the
+bucket at 0 subtracted from every cumulative bucket count), so that #970 and
+#971 do not read a threshold of 0 or 1 from the full distribution.
 
 **Table: what the 3-day report gives per node**
 
@@ -541,12 +580,12 @@ triggered, but `mainnet-canary` stays unstaked as that playbook requires.
 |---|---|---|
 | Repeats already in the reserve | `bee_pushsync_repeat_held_total` | rate per second, and as a share of `bee_pushsync_storer` |
 | Same-peer repeats | `bee_pushsync_repeat_same_peer_total` | rate per second |
-| Repeats per peer and chunk | `bee_pushsync_repeats_per_peer_chunk`; the exact maximum from `max_repeats_per_peer_chunk` in the pushsync summary line | p50, p99 per day from the histogram; maximum per day from the summary lines |
+| Repeats per peer and chunk | `bee_pushsync_repeats_per_peer_chunk`; the exact maximum from `max_repeats_per_peer_chunk` in the pushsync summary line | the share of entries with zero repeats; p50 and p99 over all entries and over entries with at least one repeat, per day, from the histogram; maximum per day from the summary lines |
 | Want self below the radius | `bee_pushsync_want_self_out_of_radius_total` | rate, and share of `bee_pushsync_storer` |
 | Receipts signed | `bee_pushsync_receipts_signed_total` | rate |
 | Offered and wanted per request | the two pullsync histograms | p50, p99, maximum, and the share of requests with nothing wanted |
 | Offer wait | `bee_pullsync_offer_build_seconds` | p50, p99 |
-| Range repeats | `bee_pullsync_requests_same_range_total` and `bee_pullsync_range_repeats_per_peer_range`; the exact maximum from `max_repeats_per_peer_range` in the pullsync summary line | rate; p50, p99 per peer and range from the histogram; maximum from the summary lines |
+| Range repeats | `bee_pullsync_requests_same_range_total` and `bee_pullsync_range_repeats_per_peer_range`; the exact maximum from `max_repeats_per_peer_range` in the pullsync summary line | rate; the share of entries with zero repeats; p50 and p99 per peer and range over all entries and over entries with at least one repeat, from the histogram; maximum from the summary lines |
 | Range repeats per peer | the pullsync Info line | the five highest per report, normalised by `span`, maximum over the 3 days |
 | Inbound stream high water | `bee_libp2p_inbound_streams_per_peer_high_water` (#638), scraped every 15 s | `max_over_time` per day and over the 3 days |
 | Tracker overflow | the two dropped counters | total; any value above zero is reported with the time it happened |
