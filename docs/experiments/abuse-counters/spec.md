@@ -149,10 +149,13 @@ All of this is checked in code unless it says otherwise.
 
 ## Hypothesis
 
-The epic's hypothesis, corrected by the skip-window finding above: honest peers
-repeat a chunk to the same node rarely, and only after this node answered it
-with a valid receipt or after the sender restarted; abusive or looping peers
-repeat the same chunk many times. Repeats of a chunk already in the reserve are
+The epic's hypothesis, corrected by the skip-window finding above: an honest
+origin that pushes straight to this node repeats a chunk here rarely, and only
+after this node answered it with a valid receipt, after the sender restarted,
+or after its result was dropped when its push ended early; an honest forwarder
+relaying a looping origin can repeat a chunk here often, because it does not
+check receipts; abusive peers repeat the same chunk many times. Repeats of a
+chunk already in the reserve are
 the bulk of the store-path work on a flooded node. The two distributions, for
 pushsync per peer and chunk and for pull-sync per peer and range, are separable
 with counters alone. The counters in this spec measure both, so that #969 to
@@ -175,7 +178,7 @@ All new series use the existing `newMetrics` pattern in
 | `bee_pushsync_repeat_same_peer_total` | counter | In `handler`, right after the chunk type is established (`cac.Valid` or `soc.FromChunkValidate`, about line 265-276), on every path: the same peer delivered a chunk with the same identity address and the same stamp within the window. |
 | `bee_pushsync_repeats_per_peer_chunk` | histogram | When a (peer, chunk) entry leaves the tracker, or is reset in place after its window, its number of repeats, zero included. Buckets 0, 1, 2, 3, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000: the epic measured 722 to 1,348 repeats of one chunk in 2 minutes, so a 5-minute window can pass 2000. |
 | `bee_pushsync_repeat_tracker_dropped_total` | counter | A delivery that could not be tracked because the tracker was full. |
-| `bee_pushsync_want_self_out_of_radius_total` | counter | In the `topology.ErrWantSelf` case, before `store`: `swarm.Proximity(ps.address.Bytes(), chunkAddress.Bytes()) < rad`, the same proximity expression as at `pushsync.go:343`, with `rad` from `ps.radius()` as the handler already reads it. Line 343 compares the proximity with `committedDepth` (`rad + ps.capacityDoubling`); this counter compares it with `rad`, the storage radius, and must not use `committedDepth`. |
+| `bee_pushsync_want_self_out_of_radius_total` | counter | In the `topology.ErrWantSelf` case, before `store`: `swarm.Proximity(ps.address.Bytes(), chunkAddress.Bytes()) < rad`, the same proximity expression as at `pushsync.go:343`, with `rad` from `ps.radius()` as the handler already reads it. Line 343 compares the proximity with `committedDepth` (`rad + ps.capacityDoubling`); this counter compares it with `rad`, the storage radius, and must not use `committedDepth`. It is counted before `store`, so it counts attempts: it includes stores whose stamp then fails. The help text says "attempts". |
 | `bee_pushsync_receipts_signed_total` | counter | In `store`, after `ps.signer.Sign` returns without error. It counts signatures, not receipts written: the write can still fail. |
 
 The histogram and the dropped counter are additions to the list in #967. The
@@ -226,6 +229,14 @@ field (`pkg/postage/stamp.go:127-136`), so the `MarshalBinary` inside
 `Stamp.Hash` (`stamp.go:94-105`) cannot fail on that stamp. It is kept so that
 a future change to the stamp code cannot turn into a new error here.
 
+**A warning for #970.** "A different stamp is new data" holds only for valid
+stamps. The key is built before `validStamp`, so a sender that varies the
+bytes of an invalid stamp is never counted as a repeat, yet each delivery
+still costs a batch-store read and, when the batch exists, an ECDSA recovery.
+These counters do not measure that case. The existing signals for it are
+`bee_pushsync_total_handler_errors` and `bee_pushsync_invalid_stamps` (the
+invalid-stamp error, counted by `validStampWrapper`, `pushsync.go:735`).
+
 The reserve check in `store` uses that stamp hash and calls the storer. Its
 result and its error only decide whether a counter goes up: an error is
 ignored and counts nothing. Neither is used for any decision, so the
@@ -265,7 +276,10 @@ window had at least one repeat.
 
 So at most six lines every 10 minutes. The check runs on a delivery, not on a
 timer, so no goroutine is added; when no deliveries arrive there is nothing to
-report. The overlay is a public identifier that every peer sends in its
+report. Under the tracker mutex the report only copies out the summary values
+and the top five entries and clears the map. It logs after the mutex is
+released, so log output never blocks a handler. The pullsync report works
+the same way. The overlay is a public identifier that every peer sends in its
 handshake, the same one `streamwatch.go` logs.
 
 ### 2. pullsync
@@ -498,10 +512,15 @@ Per pushsync delivery, the new work is:
 1. one tracker update: one Keccak-256 over the 113-byte stamp (reused by the
    reserve check on the store path), for a single-owner chunk one Keccak-256
    over 64 bytes for the identity address, then a 32-byte key copy, one map
-   lookup or insert under one
-   mutex, and on a delivery after a 10-minute interval the top-5 sort of at
-   most 1,024 entries;
-2. on the store path only: one reserve index lookup (`IndexStore().Has`).
+   lookup or insert under one mutex, and on a delivery after a 10-minute
+   interval the top-5 selection of at most 1,024 entries;
+2. on the store path only: one reserve index lookup (`IndexStore().Has`),
+   and, when it finds the chunk, a second, short acquisition of the tracker
+   mutex to add one to that peer's "already in the reserve" count in the
+   per-peer report map. It is not merged into the first critical section,
+   because the reserve result is known only later, in `store`. The tracker
+   benchmark below runs the store path, so it includes this second
+   acquisition.
 
 The handler already does, per store-path delivery (code): a BMT (binary
 Merkle tree) hash of up to 4 KB (`cac.Valid`) or, for a SOC (single-owner
@@ -708,7 +727,7 @@ bucket at 0 subtracted from every cumulative bucket count), so that #970 and
 | Receipts signed | `bee_pushsync_receipts_signed_total` | rate |
 | Offered and wanted per request | the two pullsync histograms | p50, p99, maximum, and the share of requests with nothing wanted |
 | Offer wait | `bee_pullsync_offer_build_seconds` | p50, p99 |
-| Lookup cost on a disk-backed reserve | `bee_localstore_method_calls_duration{component="reserve", method="ReserveContains"}` | p50, p99 per day, next to the same figures for `method="ReserveHas"` |
+| Lookup cost on a disk-backed reserve | `bee_localstore_method_calls_duration{component="reserve", method="ReserveContains"}` | the mean per day from `_sum / _count`, next to the same figure for `method="ReserveHas"`. Not p50 or p99: the series uses the Prometheus default buckets (`pkg/storer/metrics.go:77-85`), whose lowest bound is 5 ms, so `histogram_quantile` would report about 2.5 ms and 5 ms for a lookup of a few microseconds. The benchmarks in Design, part 5 remain the gate |
 | Range repeats | `bee_pullsync_requests_same_range_total` and `bee_pullsync_range_repeats_per_peer_range`; the exact maximum from `max_repeats_per_peer_range` in the pullsync summary line | rate; the share of entries with zero repeats; p50 and p99 per peer and range over all entries and over entries with at least one repeat, from the histogram; maximum from the summary lines |
 | Range repeats per peer | the pullsync Info line | the five highest per report, normalised by `span`, maximum over the 3 days |
 | Inbound stream high water | `bee_libp2p_inbound_streams_per_peer_high_water` (#638), scraped every 15 s | `max_over_time` per day and over the 3 days |
