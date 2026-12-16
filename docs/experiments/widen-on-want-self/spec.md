@@ -174,6 +174,9 @@ hop keeps that property only if that peer is public in its own view
 (point 4); otherwise it can forward to a farther peer, as any forwarder can
 today.
 
+The canary watches for this residual case through the overdraft and
+received counters (see Measurement).
+
 **No forward-back test.** The pushsync tests use the topology mock, which
 does not model a node including itself; a test where the widened peer sends
 the chunk back would only check what the mock was told to answer. The
@@ -328,7 +331,8 @@ committed depth, which is what the storage lottery samples, because chunks
 there never reach `closestPeer` on a reachable node. It changes only which
 shallower chunks the node stores. The risk with it on is load: more waiting
 pushes. The risk with it off is the flood. The canary below is run on one
-staked node only, with the operator's approval, and has a fixed stop rule.
+staked node only, with the operator's approval, has a fixed stop rule and a
+maximum of 6 rounds.
 
 ## Tests
 
@@ -355,31 +359,91 @@ In `pkg/pushsync`, with the topology mock. The mock gains
    setting.
 7. **Failed store.** A want-self store that fails before its receipt is sent
    is not counted.
-8. **Mutation checks**, each failing a test with a message: widening only on
+8. **Peers gone between the two searches.** The reachable search returns
+   `ErrNotFound`: the original `ErrWantSelf` is kept, the forwarder stores
+   the chunk and `want_self_stored` grows.
+9. **Mutation checks**, each failing a test with a message: widening only on
    `ErrNotFound`; widening regardless of the setting; widening to the
-   unfiltered search on want self; the depth label taken against the radius
-   instead of the committed depth; counting before the store result; no
-   overdraft count.
+   unfiltered search on want self; returning the reachable search's
+   `ErrNotFound` instead of the original `ErrWantSelf`; the depth label
+   taken against the radius instead of the committed depth; counting before
+   the store result; no overdraft count.
 
 In `cmd/bee/cmd`: the setting is off by default and is read from the config
 file, the environment and the flag.
 
 ## Measurement
 
-The measurement uses only metrics that exist today and the three counters
-of this change:
+By operator decision (16 December 2026), the change goes straight to a
+canary on one flooded node. The bench is optional and comes after the
+canary.
+
+The measurement uses only metrics that exist today, the three counters of
+this change, and the `/rchash` endpoint:
 
 - `bee_pushsync_total_received`, deliveries received by the handler;
 - `bee_pushsync_want_self_stored_total{depth}`;
 - `bee_pushsync_want_self_widened_total`;
 - `bee_pushsync_want_self_overdraft_total`;
 - process CPU (`process_cpu_seconds_total`);
-- the reserve sample duration (`bee_storageincentives_reserve_sample_duration`).
+- the reserve sample time, measured with
+  `GET /rchash/{depth}/{anchor1}/{anchor2}`, which runs the same
+  `SampleWithProofs` as a real sample (**code:** `pkg/api/rchash.go` 125),
+  instead of waiting for the node to be selected in the storage lottery.
 
-`measurement.md` is written when the bench method is fixed. The pass rules
-below are fixed now, before any run.
+**Code and inference:** an `/rchash` run reads the whole reserve and competes
+with a real sample for the same CPU and disk. It is therefore never run while
+the node is selected for the current round or has a pending reveal.
 
-### 1. Bench
+The pass rules below are fixed now, before any run.
+
+### 1. Canary
+
+Only with the operator's approval.
+
+- **Canary node:** one flooded staked mainnet node, running this build with
+  the setting on.
+- **Comparison node:** another flooded node on the same host, with the same
+  `GOMEMLIMIT` and a similar push rate, running the same build with the
+  setting off.
+- **rchash runs:** before the switch, 2 runs per node, alternating between
+  the two nodes and never at the same time. After 3 rounds with the setting
+  on, 2 more runs per node, in the same way.
+
+The external flood changes over time, so every rate is taken as the ratio
+canary / comparison node, before and after the switch.
+
+Table: canary pass rules
+
+| Result | Rule |
+|---|---|
+| Positive | The canary's `want_self_stored{depth="outside"}` rate falls by at least 90 %, **and** the ratio of the canary's `bee_pushsync_total_received` rate to the comparison node's falls by at least 50 % |
+| Negative | After 3 rounds, the received-rate ratio has fallen by less than 20 % |
+| Inconclusive | Anything else |
+
+- **Context, not a pass condition:** the canary's rchash time, reported
+  against the comparison node's. The target is under 150 s; the pre-flood
+  range of the sample duration was 90 to 210 s (14 and 15 December 2026).
+- **Maximum duration:** 6 rounds. Then the setting is turned off unless the
+  result is positive.
+- **Stop rule:** turn the setting off at once if an rchash run on the canary
+  takes longer than 300 s, or if any of its commit or reveal transactions
+  fails.
+
+The overdraft counter is read alongside: if the canary's want-self stores
+continue at a high rate and most of them are matched by
+`want_self_overdraft`, the alternative explanation holds and the change is
+not the fix.
+
+**Watching for the residual cycle.** The canary observation also watches for
+the residual case described under Design: a peer that is reachable in this
+node's view but not public in its own, and sends the chunk back. Such a cycle
+shows as a rise of `want_self_overdraft` together with a rise of the
+received rate on the canary relative to the comparison node. That case
+already exists on today's healthy path; the observation checks that the
+setting does not make it frequent.
+
+### 2. Bench (optional, after the canary)
 
 Bench machines only. Three runs per arm (setting off, setting on), reported
 with the spread.
@@ -390,6 +454,10 @@ with the spread.
   duration check marks it.
 - A strict-receipt origin (stock Bee v2.8.4) that pushes a fixed set of
   chunks in that range through the forwarder.
+- **Precondition:** the origin's radius is greater than 0, and the chunks'
+  proximity to the forwarder is below the forwarder's committed depth.
+  Otherwise the origin accepts the forwarder's receipt, or the forwarder
+  stores directly, and the loop cannot appear.
 - `measurement.md` states, before the first run: the network radius, the
   chunks' proximity to the forwarder and to the storer, how the origin is
   limited to the forwarder as its only first hop, and the salud state of the
@@ -406,36 +474,10 @@ Table: bench pass rules
 
 | Result | Rule |
 |---|---|
-| Mechanism check | With the setting off, the increase of `want_self_stored{depth="outside"}` is at least 50 % of the repeated deliveries, in each run. If it is not, the hypothesis is rejected, whatever the setting does |
+| Mechanism check | With the setting off, repeated deliveries are above 0, and the increase of `want_self_stored{depth="outside"}` is at least 50 % of them, in each run. If there are no repeated deliveries, the bench did not reproduce the loop and the method is changed. If the share is below 50 %, the hypothesis is rejected, whatever the setting does |
 | Positive | In all 3 runs, deliveries per chunk with the setting on are at most half those with the setting off, **and** at least 90 % of receipts come from the closer peer |
 | Negative | In no run do deliveries per chunk fall by at least half |
 | Inconclusive | Anything else |
-
-### 2. Canary
-
-Only with the operator's approval. One flooded staked mainnet node with the
-setting on (the canary), compared with the other flooded nodes on the same
-host with the setting off (the comparison group), over at least 3 rounds.
-
-The external flood changes over time, so every rate is taken as the ratio
-canary / comparison group, before and after the switch. The comparison
-group's value is its median.
-
-- **Positive** after at least 3 rounds: the canary's
-  `want_self_stored{depth="outside"}` rate falls by at least 90 %, **and** the
-  ratio of the canary's `bee_pushsync_total_received` rate to the comparison
-  group's falls by at least 50 %.
-- **Stop rule:** set the setting off at once if the canary's reserve sample
-  takes longer than 300 s, or if any of its commit or reveal transactions
-  fails.
-- **Pre-flood range** of the reserve sample duration: 90 to 210 s, the
-  durations recorded on 14 and 15 December 2026. The issue is accepted when
-  the canary is positive and its sample duration is back in that range.
-
-The overdraft counter is read alongside: if the canary's want-self stores
-continue at a high rate and most of them are matched by
-`want_self_overdraft`, the alternative explanation holds and the change is
-not the fix.
 
 ## Upstream portability
 
