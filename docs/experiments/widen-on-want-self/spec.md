@@ -2,47 +2,56 @@
 
 Issue: [#979](https://github.com/crtahlin/wasp/issues/979). Part of the
 hardening epic [#966](https://github.com/crtahlin/wasp/issues/966). Related:
-the repeat counters of [#967](https://github.com/crtahlin/wasp/issues/967),
 the Bee v2.8.4 sync epic [#964](https://github.com/crtahlin/wasp/issues/964),
-and the committed-depth store gate of
+the overdraft wait of [#958](https://github.com/crtahlin/wasp/issues/958), and
+the committed-depth store gate of
 [#62](https://github.com/crtahlin/wasp/issues/62).
 
 Every claim below is labelled: **code** (read in the source at the stated
 commit or tag), **measured** (from a measurement, with its source), or
-**inference** (reasoned, not measured).
+**inference** (reasoned, not measured). Line numbers are at wasp
+`origin/main` `b5e7b896a` unless stated otherwise.
 
 ## Problem
 
 A full node that forwards a pushed chunk looks for the next peer in
-`closestPeer` (`pkg/pushsync/pushsync.go`, lines 563-575 at wasp `origin/main`
-`b5e7b896a`; the issue cites 603-616 at `0035efe1a`). **Code:**
+`closestPeer` (`pkg/pushsync/pushsync.go` 563-575; the issue cites 603-616
+at `0035efe1a`). **Code:**
 
 1. It asks Kademlia for the closest peer that is reachable and healthy, with
    the node itself included (`includeSelf = ps.fullNode && !origin`).
 2. Only when that call returns `topology.ErrNotFound` does it widen the
    search: reachable peers only, then any connected peer.
-3. With the node itself included, Kademlia never returns `ErrNotFound` while
-   the node is publicly reachable. It starts from the node's own address
-   (`kademlia.go` 1516) and returns `topology.ErrWantSelf` when no peer that
-   passes the filter is closer (`kademlia.go` 1555). So for a publicly
-   reachable full-node forwarder the search is never widened.
+3. With the node itself included, Kademlia returns `ErrNotFound` only when
+   the node has no connected peers at all (`kademlia.go` 1510-1511). With at
+   least one connected peer, a publicly reachable node starts the search
+   from its own address (`kademlia.go` 1516) and returns
+   `topology.ErrWantSelf` when no peer that passes the filter is closer
+   (`kademlia.go` 1555). So for a publicly reachable full-node forwarder
+   with peers, the search is never widened.
 
-The pushsync handler then takes the `ErrWantSelf` branch and stores the chunk
-with the reason "want self" (`pushsync.go` 348-351), and sends a receipt with
-its own storage radius. This happens although a closer peer exists, when
-that peer is only marked unhealthy or unreachable.
+The pushsync handler then takes the `ErrWantSelf` branch, stores the chunk
+with the reason "want self" (`pushsync.go` 348-351), and sends a receipt
+with its own storage radius. This happens although a closer peer exists,
+when that peer is only marked unhealthy.
 
-**Code:** "unhealthy" here is the salud verdict (`pkg/salud/salud.go`
-234-249). Among other checks, a peer is unhealthy when its status response
-took longer than the 40th percentile of all peers
-(`DefaultDurPercentile = 0.4`). By that rule alone, most peers are unhealthy
-at any time, by design.
+**Code:** "unhealthy" is the salud verdict (`pkg/salud/salud.go` 234-249).
+Among other checks, a peer is unhealthy when its status response took longer
+than the 40th percentile of all peers (`DefaultDurPercentile = 0.4`). By that
+rule alone, most peers are unhealthy at any time, by design.
+
+**Code:** "reachable" means that this node's reacher reached the peer: a
+successful ping records the peer as public, a failed one as private
+(`pkg/p2p/libp2p/internal/reacher/reacher.go` 158-163). The filter keeps only
+peers recorded as public (`pkg/topology/kademlia/internal/metrics/metrics.go`,
+`Reachability`), so a peer whose reachability is still unknown counts as
+unreachable.
 
 **Code:** Bee v2.8.4 (`pkg/pushsync/pushsync.go` 597-618 at tag `v2.8.4`)
-widens on both `ErrNotFound` and `ErrWantSelf`, with the comment: "A closer
-peer that is merely unhealthy or unreachable is still a better destination
-than this node, so the search is widened in that case as well." Its test is
-`TestForwardToUnhealthyCloserPeer` in `pushsync_test.go`.
+widens on both `ErrNotFound` and `ErrWantSelf`, down to an unfiltered search,
+with the comment: "A closer peer that is merely unhealthy or unreachable is
+still a better destination than this node, so the search is widened in that
+case as well." Its test is `TestForwardToUnhealthyCloserPeer`.
 
 ### Why it matters now
 
@@ -61,28 +70,40 @@ the issue; not re-measured for this spec):
   repeated up to about 1,300 times in 2 minutes.
 
 **Code:** a Bee 2.8.4 origin rejects a receipt whose storer is shallower than
-the origin's radius or the radius in the receipt
-(`checkReceipt`, `po < r || uint32(po) < receipt.StorageRadius`, 2.8.4
-lines 666-691). It then tries other first hops, up to `maxPushErrors` (32)
-errors per push.
+the origin's radius or the radius in the receipt (`checkReceipt`,
+`po < r || uint32(po) < receipt.StorageRadius`, 2.8.4 lines 666-691). It then
+tries other first hops, up to `maxPushErrors` (32) errors per push.
 
 ## Hypothesis
 
 **Inference, not yet measured:** wasp forwarders store these chunks as "want
-self" outside their storage radius, because most of their closer peers are
-marked unhealthy. Each such receipt is shallow by construction
-(`po < StorageRadius`), so a 2.8.4 origin rejects it and retries through
-another first hop. The other first hops route to the same wasp node, which
-stores the same chunk again and returns the same shallow receipt. That loop
-is the flood.
+self" below their committed depth, because most of their closer peers are
+marked unhealthy. Such a receipt is shallow for an origin whose radius is the
+network radius:
 
-If the hypothesis is right, a wasp forwarder that widens as Bee 2.8.4 does
-sends the chunk to the closer peer, which stores it within its radius and
-returns a receipt the origin accepts. The loop ends after one push.
+- **Without reserve capacity doubling**, the committed depth equals the
+  storage radius, and a want-self store happens only below it on a reachable
+  node, so the receipt fails `po < StorageRadius` as well.
+- **With doubling `d`**, the storage radius is lowered to `r_net - d` and the
+  committed depth is `r_net`. A chunk between the two passes the receipt's
+  own radius but fails `po < r` at an origin whose radius is `r_net`.
 
-The [#967](https://github.com/crtahlin/wasp/issues/967) counters and the new
-counters below are what tell the hypothesis apart from the alternatives (for
-example, a loop caused by something other than a shallow receipt).
+So a 2.8.4 origin rejects the receipt and retries through another first hop.
+The other first hops route to the same wasp node, which stores the same chunk
+again and returns the same shallow receipt. That loop is the flood.
+
+If the hypothesis is right, a wasp forwarder that widens sends the chunk to
+the closer peer, which stores it within its radius and returns a receipt the
+origin accepts. The loop ends after one push.
+
+**An alternative explanation: overdraft.** **Code:** when the forwarder
+cannot reserve credit with a closer peer, it skips that peer for 600 ms
+(`pushsync.go` 515-519). The next search then returns `ErrWantSelf`, and with
+no push in flight the forwarder stores the chunk itself (`pushsync.go`
+497-499). Bee 2.8.4 waits for the overdraft to clear in that case; wasp does
+not. If the want-self stores come from overdraft rather than from unhealthy
+peers, widening does not help. A separate counter below tells the two apart.
+Bee's overdraft wait is not part of this change; it stays with #958 and #964.
 
 ## Design
 
@@ -91,27 +112,73 @@ example, a loop caused by something other than a shallow receipt).
 A new setting `pushsync-widen-on-want-self`, a bool, **default `false`**,
 which keeps today's behaviour (rule 8). It reaches pushsync the way other
 start settings reach their package: a flag in `cmd/bee/cmd/cmd.go`, a field
-in `node.Options`, and a setter on `*PushSync` called by `pkg/node` before the
-protocol is added. A setter rather than another positional argument of
-`pushsync.New` keeps the constructor identical to upstream's, so the v2.8.4
-sync does not conflict on it.
+in `node.Options`, and a setter on `*PushSync` called by `pkg/node` before
+the protocol is added. A setter rather than another positional argument of
+`pushsync.New` adds no further divergence from upstream's constructor.
 
 ### The change in `closestPeer`
 
-When the setting is on, `closestPeer` treats `ErrWantSelf` like
-`ErrNotFound` at each step, in Bee 2.8.4's order:
+- The existing `ErrNotFound` path stays exactly as it is, including its last,
+  unfiltered step.
+- When the setting is on and the healthy search returns `ErrWantSelf`,
+  `closestPeer` searches once more with `Select{Reachable: true}`. If that
+  finds a peer, the chunk goes there. If it returns `ErrWantSelf`, the node
+  stores the chunk itself, as today. If peers disconnected between the two
+  searches and it returns `ErrNotFound`, the original `ErrWantSelf` is kept.
+- It **never** widens to an unfiltered search on `ErrWantSelf`.
+- When the setting is off, the function is unchanged.
 
-1. reachable and healthy;
-2. reachable only;
-3. any connected peer.
+**This deviates from Bee v2.8.4 on purpose.** Bee widens on `ErrWantSelf` to
+the unfiltered search as well. The reason for stopping at reachable peers is
+a forwarding cycle:
 
-The last step's result is returned as it is, so if no connected peer at all
-is closer than this node, the result is still `ErrWantSelf` and the node still
-stores the chunk. **Code:** Kademlia only ever returns a peer that is closer
-to the chunk than the node itself when the node is included, so widening never
-sends a chunk away from the chunk's neighbourhood.
+1. **Code:** a node includes itself in its own search only when its own
+   reachability is public (`kademlia.go` 1516). With itself included, the
+   search returns only a peer closer to the chunk than the node, or
+   `ErrWantSelf` (`kademlia.go` 1528-1556).
+2. **Code:** a node that is not publicly reachable never stores a pushed
+   chunk directly, even within its radius (`pushsync.go` 343 checks
+   `IsReachable`). It forwards, and its search, without itself, returns the
+   closest connected peer, which can be farther from the chunk than the node
+   itself.
+3. **Inference:** a peer chosen only because it is unreachable from here is
+   likely not public in its own view either. If its closest connected peer is
+   the forwarder that sent the chunk, it sends the chunk back. That gives
+   A to B to A, and each hop opens a new handler with its own 30-second
+   timeout. **Code:** the forwarder's per-chunk skip lists do not stop it,
+   because each delivery starts a new `pushToClosest` with an empty local
+   skip list (`pushsync.go` 449), and the shared error list only takes a
+   peer after a push to it failed (`pushsync.go` 545, 554). The cycle is
+   bounded only by credit: each hop reserves credit with the next
+   (`pushsync.go` 515), and the overdraft skip ends it.
+4. **Inference:** a reachable peer was reached by this node's reacher, so it
+   is very likely public in its own view too, includes itself, and by point 1
+   only forwards to a peer strictly closer to the chunk than itself. Each hop
+   then moves strictly closer, and the chunk cannot come back to A, which is
+   farther.
 
-When the setting is off, the function is unchanged.
+The guarantee in point 4 is not complete. **Code:** a node's own
+reachability comes from libp2p's address check (`libp2p.go` 676,
+`UpdateReachability`), while its peers' view comes from their reachers. The
+two can disagree: a peer that A reaches can still consider itself private or
+unknown, leave itself out, and send the chunk back. **Inference:** that
+exposure is not new. The healthy search already uses only reachable peers,
+so today's forwarding has the same residual case; this change does not add a
+new kind of next hop. **Inference:** Bee 2.8.4, by widening to unreachable
+peers, has the larger exposure described in point 3.
+
+**Where the chunk goes.** **Code:** with itself included, the widened search
+only returns a peer closer to the chunk than this node, so the first hop
+never moves the chunk away from its neighbourhood. **Inference:** the next
+hop keeps that property only if that peer is public in its own view
+(point 4); otherwise it can forward to a farther peer, as any forwarder can
+today.
+
+**No forward-back test.** The pushsync tests use the topology mock, which
+does not model a node including itself; a test where the widened peer sends
+the chunk back would only check what the mock was told to answer. The
+argument above, with its code references, stands in for it. The tests do
+check that an unreachable closer peer is never used on want self.
 
 ### Callers
 
@@ -127,15 +194,16 @@ Table: what the setting changes for each caller of `closestPeer`
 | Forwarder on a light node | false (`fullNode` is false) | No | None |
 | Forwarder on a bootnode | false (`node.go` passes `FullNodeMode && !BootnodeMode`) | No | None |
 | Forwarder on a full node that is not publicly reachable | true | No: Kademlia includes the node only when its reachability is public (`kademlia.go` 1516) | None |
-| Forwarder on a publicly reachable full node, chunk outside the committed depth | true | Yes | Widens to a closer unhealthy, then unreachable, peer before storing |
+| Forwarder on a publicly reachable full node, chunk below the committed depth | true | Yes | Tries a closer reachable peer that is not healthy before storing |
 
-A chunk within the committed depth of a reachable node never reaches
+A chunk at or beyond the committed depth of a reachable node never reaches
 `closestPeer`: the handler stores it directly (`pushsync.go` 342-346). That
 path is unchanged.
 
 ### Can widening send a chunk to a closer peer that never answers?
 
-Yes, and Bee 2.8.4 does the same. **Code:** what bounds it in wasp today:
+Yes; a reachable peer can still be slow or overloaded, which is often why it
+is unhealthy. **Code:** what bounds it:
 
 - Each push runs under its own 30-second timeout (`defaultTTL`, `push`), and
   the handler's own context has the same 30 seconds.
@@ -145,7 +213,7 @@ Yes, and Bee 2.8.4 does the same. **Code:** what bounds it in wasp today:
   pushes.
 - A peer that failed is put on the node-wide error skip list for that chunk
   for 5 minutes (`ps.errSkip`, `skiplistDur`). A repeated delivery of the same
-  chunk in that time widens past it: to the next closer peer, or to
+  chunk in that time skips it: to the next closer reachable peer, or to
   `ErrWantSelf` and a local store as today.
 - The origin's 32-error budget (`maxPushErrors`) applies to the origin only
   and does not change.
@@ -153,9 +221,13 @@ Yes, and Bee 2.8.4 does the same. **Code:** what bounds it in wasp today:
 What it costs (**inference**): a delivery that today ends at once with a
 local store can now take up to 30 seconds and end with an error to the
 previous hop, which then tries another first hop. During that time the node
-holds a stream, a goroutine and a credit reservation for the push. The closer
-peer receives chunks it did not receive from this node before. It is the
-peer the protocol meant to receive them; Bee 2.8.4 nodes already send them.
+holds a stream, a goroutine and a credit reservation for the push.
+
+**Accounting** (**code**, `pkg/pricer/pricer.go` 34-40, `pushsync.go` 278, 355 and 515): a
+forwarder is paid the price for its own proximity by the previous hop and
+pays the closer peer the lower price for that peer's proximity. For a chunk
+it now forwards instead of storing, it earns that price difference instead of
+the full price.
 
 ### Interaction with other wasp paths
 
@@ -163,34 +235,45 @@ peer the protocol meant to receive them; Bee 2.8.4 nodes already send them.
 - **Reserve capacity doubling:** the direct-store gate uses
   `committedDepth = radius + doubling` (#62). A chunk between the lowered
   radius and the committed depth goes through `closestPeer`. Today a doubling
-  node can store such a chunk as "want self" and return a receipt that a stock
-  origin finds shallow. With the setting on, it goes to a closer peer when one
-  is connected, which is what #62 intended (**inference**).
+  node can store such a chunk as "want self" and return a receipt that an
+  origin at the network radius finds shallow. With the setting on, it goes to
+  a closer reachable peer when one is connected, which is what #62 intended
+  (**inference**).
 - **Held chunks (`ErrChunkHeld`, #583):** the hold happens inside `store`,
   after the "want self" decision. The setting only makes that path less
   frequent; a chunk that is still stored as "want self" is held or refused
-  exactly as today.
-- **The out-of-radius "want self" store:** when no closer peer is connected
-  at all, the node still stores outside its radius and returns a shallow
-  receipt. Bee 2.8.4 also refuses that store (`ErrOutOfDepthStoring` in its
-  handler). That refusal is a separate change, not taken here: it belongs to
-  the v2.8.4 sync (#964) or its own issue.
+  exactly as today, and a held chunk is not counted as stored.
+- **The "want self" store below the committed depth:** when no closer
+  reachable peer is connected, the node still stores the chunk and returns a
+  shallow receipt. Bee 2.8.4 refuses that store when the chunk is outside its
+  radius (`ErrOutOfDepthStoring` in its handler). That refusal is a separate
+  change, not taken here: it belongs to the v2.8.4 sync (#964) or its own
+  issue.
 
 ### New counters
 
-Two counters, so the canary can test the hypothesis directly:
+Three counters, so the bench and the canary can test the hypothesis and its
+alternative directly:
 
 - `bee_pushsync_want_self_stored_total{depth="inside|outside"}`: the handler
-  stored a chunk on the "want self" path. `outside` means its proximity to
-  this node is below the storage radius, so every Bee 2.8.4 origin rejects
-  the receipt as shallow.
-- `bee_pushsync_want_self_widened_total{filter="reachable|any"}`: with the
-  setting on, the healthy search returned `ErrWantSelf` and a wider search
-  found a closer peer. The label names the filter that found it.
+  stored a chunk on the "want self" path and the store succeeded (the receipt
+  was sent and the debit applied). Counted after `store` returns without
+  error, so a held chunk or a failed store is not counted. `outside` means
+  the chunk's proximity to this node is below the committed depth
+  (`radius + reserve-capacity-doubling`), the direct-store gate, so the
+  receipt is shallow for an origin whose radius is the network radius.
+- `bee_pushsync_want_self_widened_total`: with the setting on, the healthy
+  search returned `ErrWantSelf` and the reachable search found a closer peer.
+- `bee_pushsync_want_self_overdraft_total`: a forwarded push ended in
+  `ErrWantSelf` while closer peers were skipped for overdraft (the local skip
+  list held entries that expire within the 600 ms overdraft refresh). Counted
+  with either setting. The check prunes those entries from the local skip
+  list, which is dropped on return anyway.
 
 ### Not changed
 
-- `closestPeer` with the setting off.
+- `closestPeer` with the setting off, and its `ErrNotFound` path with either
+  setting.
 - The origin's retry logic, the shallow-receipt tolerance, and the store
   path.
 - The other Bee 2.8.4 pushsync changes (the origin's first-hop tracking, the
@@ -202,7 +285,7 @@ Two counters, so the canary can test the hypothesis directly:
 None. **Code:** no message, protocol name or version changes, and nothing
 under `pkg/p2p/`, `pkg/swarm/` or `pkg/config/` is touched. The
 protocol-freeze lock is unchanged. Only the local choice of the next peer
-changes, and that choice is the one stock Bee 2.8.4 already makes.
+changes, and it is a choice stock Bee 2.8.4 also makes.
 
 ## Configuration
 
@@ -211,8 +294,9 @@ rule 8).
 
 - **Turning it on costs this node:** deliveries that today end in an
   immediate local store can wait up to 30 seconds on a closer peer that does
-  not answer, holding a stream, a goroutine and a credit reservation. It saves
-  the disk writes, CPU and receipts of out-of-radius stores, and, if the
+  not answer, holding a stream, a goroutine and a credit reservation, and it
+  earns the price difference instead of the full price for a forwarded chunk.
+  It saves the disk writes, CPU and receipts of those stores, and, if the
   hypothesis is right, the repeated deliveries.
 - **Turning it on costs other nodes:** the closer peers receive the chunks
   that belong to them, as from a Bee 2.8.4 forwarder. Origins and earlier
@@ -222,9 +306,11 @@ rule 8).
 
 It is a runtime setting; nothing on disk depends on it.
 
-When wasp syncs Bee v2.8.4 (#964), Bee's behaviour is the same as this
-setting on. That sync decides, from the measurement below, whether to keep the
-setting with default `true`, or to drop it and take Bee's code.
+When wasp syncs Bee v2.8.4 (#964), Bee's code widens on every
+`ErrWantSelf`, down to unreachable peers. That sync decides, from the
+measurement below and the cycle argument above, whether to keep wasp's
+reachable-only widening as a deliberate difference and whether to make it the
+default.
 
 ## Rollout and rollback
 
@@ -237,13 +323,12 @@ unset it, or set `false`, and restart; the node then behaves exactly as today.
 The issue carries the `stake-risk` label because the flood already cost one
 staked node a round (**measured**, above).
 
-**Inference:** the setting does not change the reserve within the committed
-depth, which is what the storage lottery samples, because chunks there never
-reach `closestPeer` on a reachable node. It changes only which out-of-depth
-chunks the node stores. The risk with it on is load: more waiting pushes.
-The risk with it off is the flood. The canary below is run on one staked node
-only, with the operator's approval, and is stopped if its sample duration
-grows.
+**Inference:** the setting does not change the reserve at or beyond the
+committed depth, which is what the storage lottery samples, because chunks
+there never reach `closestPeer` on a reachable node. It changes only which
+shallower chunks the node stores. The risk with it on is load: more waiting
+pushes. The risk with it off is the flood. The canary below is run on one
+staked node only, with the operator's approval, and has a fixed stop rule.
 
 ## Tests
 
@@ -251,74 +336,119 @@ In `pkg/pushsync`, with the topology mock. The mock gains
 `WithClosestPeerFunc`, the same option Bee 2.8.4 added to
 `pkg/topology/mock`, so a test can answer by filter:
 
-1. **Forwarder, closer peer unhealthy.** The healthy search returns
-   `ErrWantSelf`, the reachable search returns the storer. Setting off: the
-   forwarder stores the chunk itself. Setting on: the storer stores it and
-   the forwarder does not.
-2. **Closer peer unreachable.** Only the unfiltered search returns the
-   storer. Setting on: the storer is used, and the filters were asked in
-   Bee's order (healthy and reachable, reachable, any).
-3. **No closer peer.** Every search returns `ErrWantSelf`. With either
-   setting, the forwarder stores the chunk itself.
-4. **Origin push.** `includeSelf` is false and the result is the same with
-   either setting.
-5. **Mutation check:** with `closestPeer` reverted to widening only on
-   `ErrNotFound`, tests 1 and 2 fail with a message. The result is reported in
-   the pull request.
+1. **Forwarder, closer peer reachable but unhealthy.** Setting off: the
+   forwarder stores the chunk itself, `want_self_stored{depth="outside"}`
+   is 1. Setting on: only the storer has it, `want_self_widened` is 1.
+2. **Closer peer unreachable.** Only the unfiltered search would find it.
+   Setting on: the forwarder stores the chunk itself and asks exactly the
+   healthy and the reachable search, never the unfiltered one.
+3. **No closer peer.** With either setting, the forwarder stores the chunk
+   itself.
+4. **Origin push.** `includeSelf` is false; the result and the filters asked
+   are the same with either setting, and nothing is counted as widened.
+5. **Depth label.** A want-self store within the committed depth on a node
+   that is not reachable counts as `inside`; a chunk within the lowered
+   radius but below the committed depth of a doubling node counts as
+   `outside`.
+6. **Overdraft.** With credit to the closer peer refused, the forwarder
+   stores the chunk itself and `want_self_overdraft` is 1, with either
+   setting.
+7. **Failed store.** A want-self store that fails before its receipt is sent
+   is not counted.
+8. **Mutation checks**, each failing a test with a message: widening only on
+   `ErrNotFound`; widening regardless of the setting; widening to the
+   unfiltered search on want self; the depth label taken against the radius
+   instead of the committed depth; counting before the store result; no
+   overdraft count.
 
 In `cmd/bee/cmd`: the setting is off by default and is read from the config
 file, the environment and the flag.
 
 ## Measurement
 
-`measurement.md` is written when the bench method is fixed. Its pass rules
-are fixed here, before any run.
+The measurement uses only metrics that exist today and the three counters
+of this change:
 
-**1. Bench** (bench machines only). Three runs per condition, reported with
-the spread.
+- `bee_pushsync_total_received`, deliveries received by the handler;
+- `bee_pushsync_want_self_stored_total{depth}`;
+- `bee_pushsync_want_self_widened_total`;
+- `bee_pushsync_want_self_overdraft_total`;
+- process CPU (`process_cpu_seconds_total`);
+- the reserve sample duration (`bee_storageincentives_reserve_sample_duration`).
+
+`measurement.md` is written when the bench method is fixed. The pass rules
+below are fixed now, before any run.
+
+### 1. Bench
+
+Bench machines only. Three runs per arm (setting off, setting on), reported
+with the spread.
 
 - A wasp forwarder (`bench-1`) whose closer peers for a chosen address range
-  are all marked unhealthy. The simplest way is to delay the storer's status
-  responses (network delay on the storer), so salud's duration check marks it;
-  `measurement.md` fixes the method and records `bee_salud` state before each
-  run.
+  are reachable but marked unhealthy. The simplest way is to delay the
+  storer's status responses (network delay on the storer), so salud's
+  duration check marks it.
 - A strict-receipt origin (stock Bee v2.8.4) that pushes a fixed set of
-  chunks in that range through the forwarder only.
-- Count at the forwarder: deliveries per chunk (the #967 repeat counters),
-  `bee_pushsync_want_self_stored_total{depth="outside"}`, and
-  `bee_pushsync_want_self_widened_total`. Count at the origin: shallow
-  receipts.
+  chunks in that range through the forwarder.
+- `measurement.md` states, before the first run: the network radius, the
+  chunks' proximity to the forwarder and to the storer, how the origin is
+  limited to the forwarder as its only first hop, and the salud state of the
+  storer as the forwarder sees it.
+
+Definitions: **deliveries per chunk** is the increase of
+`bee_pushsync_total_received` at the forwarder during the run, divided by the
+number of chunks pushed. **Repeated deliveries** is that increase minus the
+number of chunks pushed. **Receipts from the closer peer** is the share of
+pushed chunks whose accepted receipt was signed by the storer, from the
+origin's debug log.
 
 Table: bench pass rules
 
 | Result | Rule |
 |---|---|
-| Positive | With the setting on, in each of three runs, the median deliveries per chunk at the forwarder is at most half that with the setting off, and at least 90 % of the chunks end with a receipt from the closer peer |
-| Negative | With the setting on, the deliveries per chunk do not fall by at least half in all three runs. That would mean the loop is not caused by "want self" stores, and the hypothesis is wrong |
-| Inconclusive | The setting-off runs show no repeats at all: the bench did not reproduce the loop, and the method is changed before any conclusion |
+| Mechanism check | With the setting off, the increase of `want_self_stored{depth="outside"}` is at least 50 % of the repeated deliveries, in each run. If it is not, the hypothesis is rejected, whatever the setting does |
+| Positive | In all 3 runs, deliveries per chunk with the setting on are at most half those with the setting off, **and** at least 90 % of receipts come from the closer peer |
+| Negative | In no run do deliveries per chunk fall by at least half |
+| Inconclusive | Anything else |
 
-**2. Canary** (only with the operator's approval): one flooded staked
-mainnet node with the setting on, compared with flooded nodes with it off,
-over at least 3 rounds. Compare pushsync deliveries per second, the #967
-repeat counters, the two new counters, CPU, and the reserve sample duration.
+### 2. Canary
 
-The issue is accepted if, on the canary, repeats drop and the reserve sample
-duration returns to the range recorded for that node before the flood began.
-If no such record exists, the comparison is the median of non-flooded nodes
-with the same reserve size on the same kind of host, fixed before the canary
-starts.
+Only with the operator's approval. One flooded staked mainnet node with the
+setting on (the canary), compared with the other flooded nodes on the same
+host with the setting off (the comparison group), over at least 3 rounds.
+
+The external flood changes over time, so every rate is taken as the ratio
+canary / comparison group, before and after the switch. The comparison
+group's value is its median.
+
+- **Positive** after at least 3 rounds: the canary's
+  `want_self_stored{depth="outside"}` rate falls by at least 90 %, **and** the
+  ratio of the canary's `bee_pushsync_total_received` rate to the comparison
+  group's falls by at least 50 %.
+- **Stop rule:** set the setting off at once if the canary's reserve sample
+  takes longer than 300 s, or if any of its commit or reveal transactions
+  fails.
+- **Pre-flood range** of the reserve sample duration: 90 to 210 s, the
+  durations recorded on 14 and 15 December 2026. The issue is accepted when
+  the canary is positive and its sample duration is back in that range.
+
+The overdraft counter is read alongside: if the canary's want-self stores
+continue at a high rate and most of them are matched by
+`want_self_overdraft`, the alternative explanation holds and the change is
+not the fix.
 
 ## Upstream portability
 
-Nothing to port: Bee v2.8.4 already widens on `ErrWantSelf` unconditionally.
-This change takes that fix early and behind a setting. The issue is not
-labelled `affects-upstream`, because the behaviour is fixed in the latest Bee
-release.
+Nothing to port for the widening itself: Bee v2.8.4 already widens on
+`ErrWantSelf`, further than this change. The forwarding-cycle exposure of
+widening to unreachable peers, described under Design, is an inference about
+Bee 2.8.4 and is not measured; the issue is not labelled `affects-upstream`.
 
 ## Docs
 
 - `docs/DIFFERENCES.md`: a row under *Settings wasp adds*, noting that Bee
-  v2.8.4 does this always and that wasp takes it early behind the setting.
+  v2.8.4 always widens, that wasp takes the fix early behind the setting and
+  stops at reachable peers, and a row for the three counters.
 - `docs/config-reference.yaml`, `packaging/bee.yaml` and its scoop and
   homebrew copies, `packaging/docker/env` and
   `packaging/docker/docker-compose.yml`: the setting, its default and its
