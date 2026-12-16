@@ -5,6 +5,7 @@
 package pushsync
 
 import (
+	"github.com/ethersphere/bee/v2/pkg/swarm"
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 )
@@ -30,4 +31,10 @@ func (ps *PushSync) WantSelfWidened() float64 {
 // WantSelfOverdraft reads bee_pushsync_want_self_overdraft_total (#979).
 func (ps *PushSync) WantSelfOverdraft() float64 {
 	return counterValue(ps.metrics.WantSelfOverdraft)
+}
+
+// ClosestPeer exposes the peer search a forwarder (origin false) or an
+// origin (origin true) makes (#979).
+func (ps *PushSync) ClosestPeer(chunk swarm.Address, origin bool, skip []swarm.Address) (swarm.Address, error) {
+	return ps.closestPeer(chunk, origin, skip)
 }

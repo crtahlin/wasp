@@ -176,9 +176,10 @@ type Options struct {
 	// PostageSyncBlockRange is the largest page of the postage listener's
 	// adaptive pager (postage-sync-block-range). Zero uses the default.
 	PostageSyncBlockRange uint64
-	// PushsyncWidenOnWantSelf makes a forwarder try a closer peer that is
-	// only unhealthy or unreachable before storing a pushed chunk as "want
-	// self", as Bee v2.8.4 does (#979). Off keeps the earlier behaviour.
+	// PushsyncWidenOnWantSelf makes a forwarder try a closer reachable peer
+	// that is not healthy before storing a pushed chunk as "want self"
+	// (#979). Unlike Bee v2.8.4 it never widens to unreachable peers, which
+	// may send the chunk back. Off keeps the earlier behaviour.
 	PushsyncWidenOnWantSelf bool
 	// StopWaitForReveal makes a stop wait for a pending storage-lottery
 	// reveal, bounded by the end of its reveal phase (#725).
