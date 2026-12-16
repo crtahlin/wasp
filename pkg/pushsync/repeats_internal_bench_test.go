@@ -6,6 +6,7 @@ package pushsync
 
 import (
 	"bytes"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -81,4 +82,72 @@ func BenchmarkTrackerUpdate(b *testing.B) {
 			})
 		})
 	}
+}
+
+// BenchmarkTrackerUpdateFullMap times the same work on a tracker that holds
+// its bound of 65,536 entries from 256 peers, each operation touching a
+// different entry, so that map lookups miss the CPU cache as on a busy
+// node. The parallel arm adds contention for the tracker mutex. Every
+// operation is a repeat of an existing entry: no entry is added or swept.
+func BenchmarkTrackerUpdateFullMap(b *testing.B) {
+	const peers = 256
+	now := time.Unix(1_000_000, 0)
+	stamp := postagetesting.MustNewStamp()
+	stampHash, err := stamp.Hash()
+	if err != nil {
+		b.Fatal(err)
+	}
+	peerAddrs := make([]swarm.Address, peers)
+	for i := range peerAddrs {
+		peerAddrs[i] = swarm.RandAddress(b)
+	}
+	addrs := make([]swarm.Address, 65536/peers)
+	for i := range addrs {
+		addrs[i] = swarm.RandAddress(b)
+	}
+	newFull := func() *PushSync {
+		ps := &PushSync{metrics: newMetrics()}
+		ps.repeats = newRepeatTracker(ps.metrics, func() time.Time { return now })
+		for _, p := range peerAddrs {
+			for _, a := range addrs {
+				ps.trackRepeat(p, a, nil, stampHash)
+			}
+		}
+		if n := ps.repeats.Len(); n != 65536 {
+			b.Fatalf("tracker holds %d entries, want 65536", n)
+		}
+		return ps
+	}
+	op := func(ps *PushSync, i int) {
+		p := peerAddrs[i%peers]
+		a := addrs[(i/peers)%len(addrs)]
+		h, err := stamp.Hash() // the handler hashes every delivery's stamp
+		if err != nil {
+			b.Error(err)
+			return
+		}
+		ps.trackRepeat(p, a, nil, h)
+		ps.repeats.AddExtra(p)
+	}
+	b.Run("sequential", func(b *testing.B) {
+		ps := newFull()
+		b.ReportAllocs()
+		i := 0
+		for b.Loop() {
+			op(ps, i)
+			i += 7919
+		}
+	})
+	b.Run("parallel", func(b *testing.B) {
+		ps := newFull()
+		b.ReportAllocs()
+		var seed atomic.Int64
+		b.RunParallel(func(pb *testing.PB) {
+			i := int(seed.Add(1)) * 104729
+			for pb.Next() {
+				op(ps, i)
+				i += 7919
+			}
+		})
+	})
 }

@@ -54,6 +54,10 @@ func (s *Syncer) trackRange(peer swarm.Address, bin uint8, start uint64) {
 // span had a request, then one line for each of the peers with the most
 // same-range repeats. It runs after the tracker lock is released.
 func (s *Syncer) logRangeReport(r *repeatwatch.Report) {
+	// The request that triggers a report is counted in the span that ends,
+	// so Events is at least 1 here and this guard is not reached today. It
+	// keeps "a span with no requests writes nothing" true should the report
+	// ever be triggered another way.
 	if r.Events == 0 {
 		return
 	}

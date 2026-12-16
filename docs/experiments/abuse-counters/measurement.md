@@ -63,7 +63,8 @@ every cumulative bucket count) for both repeat histograms.
 | Repeats per peer and chunk, p99 over all entries | `histogram_quantile(0.99, increase(bee_pushsync_repeats_per_peer_chunk_bucket[1d]))` |
 | Want self below the radius, share | `increase(bee_pushsync_want_self_out_of_radius_total[1d]) / increase(bee_pushsync_storer[1d])` |
 | Offered per request, p99 | `histogram_quantile(0.99, increase(bee_pullsync_offered_per_request_bucket[1d]))` |
-| Share of offers with nothing wanted | from the 0 bucket of `bee_pullsync_wanted_per_request_bucket` against `bee_pullsync_offered_per_request_count` |
+| Share of non-empty offers with nothing wanted (denominator: non-empty offers whose want was read and processed) | `increase(bee_pullsync_wanted_per_request_bucket{le="0"}[1d]) / increase(bee_pullsync_wanted_per_request_count[1d])` |
+| Share of empty offers (denominator: all offers written) | `increase(bee_pullsync_offered_per_request_bucket{le="0"}[1d]) / increase(bee_pullsync_offered_per_request_count[1d])` |
 | Range repeats per peer and range, p99 | `histogram_quantile(0.99, increase(bee_pullsync_range_repeats_per_peer_range_bucket[1d]))` |
 | Lookup cost (mean) | `increase(bee_localstore_method_calls_duration_sum{method="ReserveContains"}[1d]) / increase(bee_localstore_method_calls_duration_count{method="ReserveContains"}[1d])` |
 | Inbound stream high water | `max_over_time(bee_libp2p_inbound_streams_per_peer_high_water[1d])` |
@@ -71,6 +72,21 @@ every cumulative bucket count) for both repeat histograms.
 The quantiles over entries with at least one repeat are computed offline from
 the scraped bucket counts, since PromQL cannot drop the 0 bucket from a
 cumulative histogram.
+
+## How the log lines read
+
+- **pushsync.** A peer is named in the `pushsync peer repeats chunks` lines
+  when it has a same-peer repeat or a delivery already in the reserve in the
+  span. A peer whose only repeats were deliveries already in the reserve, with
+  no same-peer repeat, is therefore named, and on its own it causes the
+  `pushsync repeat window summary` line to be written, with
+  `max_repeats_per_peer_chunk=0`. Peers rank by same-peer repeats, ties
+  broken by deliveries already in the reserve.
+- **Both protocols.** The event that triggers a report, the first delivery or
+  request after 10 minutes, is counted in the span that ends, not in the next
+  one. So a pullsync report always has at least one request, and the guard
+  in `logRangeReport` against a span with no requests is not reached; it is
+  kept, with a comment, in case the report is ever triggered another way.
 
 ## Local checks in the implementation pull request
 
@@ -118,9 +134,40 @@ by all operations.
 |---|---|---|
 | `ReserveContains` at most 10 % of the handler's repeat path | 0.59 us against 99 to 102 us (CAC): 0.6 %; against 119 to 125 us (SOC): 0.5 % | pass |
 | Tracker at most 2 us per delivery | 0.29 us (CAC), 0.52 us (SOC); 0.55 and 0.68 us with 15 threads contending | pass |
-| Tracker at most 1 % of the handler time | from the direct measurement: 0.29 / 99 = 0.3 % (CAC), 0.52 / 119 = 0.4 % (SOC). The handler A/B difference (CAC +1.0 us, SOC +1.8 us sequential; CAC 0.0 us, SOC +0.4 us parallel) is smaller than the spread of the three runs of either arm, so the A/B comparison cannot resolve 1 % and neither confirms nor refutes it | pass, on the direct measurement |
+| Tracker at most 1 % of the handler time, sequential | from the direct measurement: 0.29 / 99 = 0.3 % (CAC), 0.52 / 119 = 0.4 % (SOC); on a full 65,536-entry map 0.30 / 99 = 0.3 % (CAC). The handler A/B difference (CAC +1.0 us, SOC +1.8 us) is smaller than the spread of the three runs of either arm, so the A/B comparison cannot resolve 1 % and neither confirms nor refutes it | pass, on the direct measurement |
+| Tracker at most 1 % of the handler time, under contention (15 threads) | 0.60 to 0.62 us on a full map against the parallel handler's 17.3 to 17.6 us (CAC): about 3.5 %. On the small map 0.55 to 0.68 us against 17.3 to 19.5 us: about 3 to 4 % | **not met**, see the deviation below |
 | Sweep at most 5 ms | 1.12 to 1.21 ms all expired, 0.35 to 0.37 ms none expired | pass |
 | Memory at most 16 MB in total | one full tracker keeps 7.35 MB, the same after each of ten fill-sweep-refill cycles; one full per-peer map keeps 132 KB; two of each: 14.96 MB | pass |
+
+**Deviation: the 1 % gate under contention.** The spec's tracker gate is
+met when deliveries arrive one at a time (0.3 to 0.4 %) and in absolute
+terms (at most 0.68 us against the 2 us limit), but it is not shown under
+contention: with 15 threads delivering as fast as they can, the tracker costs
+about 3.5 % of the parallel handler's time per delivery. Both parallel
+figures are wall time divided by all operations, so they compare like with
+like. The benchmark is not representative of a node in one way: the flooded
+nodes of #966 received about 950 deliveries per second, at which 0.6 us per
+delivery is about 0.06 % of one CPU core, and 15 threads never all wait on
+the tracker at once. That is an inference, not a measurement, and it does
+not turn the result into a pass. The spec says a failed tracker gate means
+sharding the tracker by key before merge; that has not been done, and the
+decision is left to the review.
+
+**The single-key benchmark is a lower bound.** `BenchmarkTrackerUpdate`
+repeats one key in a small map, so its lookups hit the CPU cache and it
+allocates once per delivery (twice for a single-owner chunk). A busy node
+touches many entries of a map of up to 65,536. `BenchmarkTrackerUpdateFullMap`
+covers that case: 65,536 entries from 256 peers, every operation a repeat of
+a different entry. Sequentially it costs about the same as the single-key
+case (0.30 against 0.29 us), so cache misses add little here; under
+contention it costs 0.60 to 0.62 us.
+
+**Table: tracker update on a full map, development machine (Apple M5 Pro), local, one process per arm, three runs, ns per operation**
+
+| Benchmark | Run 1 | Run 2 | Run 3 | Spread |
+|---|---|---|---|---|
+| Tracker update, full map, sequential | 309.0 | 302.2 | 302.7 | 302 to 309 |
+| Tracker update, full map, 15 threads | 618.9 | 605.9 | 601.7 | 602 to 619 |
 
 The memory figures come from `TestMemoryFillAndChurn` and
 `TestMemoryPeerMap` (`pkg/repeatwatch/memory_test.go`), which fail above the
