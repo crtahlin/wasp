@@ -491,3 +491,47 @@ func TestRepeatReportLines(t *testing.T) {
 		t.Fatalf("%d summary lines in total, want still 1", got)
 	}
 }
+
+// TestRepeatHeldCountedBeforeStampValidation checks that the reserve check
+// runs before stamp validation: a chunk already in the reserve, delivered
+// again with the same stamp, counts as held even when the stamp now fails
+// validation, and the answer is the same error receipt as without the
+// counters.
+func TestRepeatHeldCountedBeforeStampValidation(t *testing.T) {
+	t.Parallel()
+
+	var (
+		mu    sync.Mutex
+		calls int
+	)
+	stampErr := errors.New("stamp no longer valid")
+	n := newRepeatNode(t, repeatNodeOptions{validStamp: func(ch swarm.Chunk) (swarm.Chunk, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		calls++
+		if calls > 1 {
+			return nil, stampErr
+		}
+		return ch, nil
+	}})
+	ch := testingc.GenerateTestRandomChunk()
+
+	if r := deliver(t, n.ps, repeatPeer(0), ch); r.Err != "" {
+		t.Fatalf("first delivery: %s", r.Err)
+	}
+	r := deliver(t, n.ps, repeatPeer(1), ch)
+
+	if want := "invalid stamp: " + stampErr.Error(); r.Err != want || len(r.Signature) != 0 || len(r.Address) != 0 {
+		t.Fatalf("receipt %+v, want only the error %q", r, want)
+	}
+	m := n.ps.RepeatMetrics()
+	if m.Held != 1 {
+		t.Fatalf("repeat_held_total %v, want 1: the reserve check runs before stamp validation", m.Held)
+	}
+	if m.ReceiptsSigned != 1 {
+		t.Fatalf("receipts_signed_total %v, want 1 (the first delivery only)", m.ReceiptsSigned)
+	}
+	if got := n.storer.putVerifiedCalls(); got != 1 {
+		t.Fatalf("ReservePutVerified called %d times, want 1", got)
+	}
+}

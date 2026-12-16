@@ -7,6 +7,7 @@ package pullsync_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -271,5 +272,38 @@ func TestRangeReportLines(t *testing.T) {
 			_ = s.Reset()
 		}
 		synctest.Wait()
+	})
+}
+
+// writeRefusedStream fails every write, so the server cannot write its offer.
+type writeRefusedStream struct{ p2p.Stream }
+
+func (writeRefusedStream) Write([]byte) (int, error) { return 0, errors.New("write refused") }
+
+// TestOfferWriteFails: an offer that is built but cannot be written is
+// observed in offer_build_seconds and not in offered_per_request, which is
+// observed only after the write.
+func TestOfferWriteFails(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		server, _ := newPullSync(t, nil, 5, mock.WithSubscribeResp(results, nil), mock.WithChunks(chunks...))
+		refuse := func(h p2p.HandlerFunc) p2p.HandlerFunc {
+			return func(ctx context.Context, p p2p.Peer, s p2p.Stream) error {
+				return h(ctx, p, writeRefusedStream{s})
+			}
+		}
+		recorder := streamtest.New(streamtest.WithProtocols(server.Protocol()), streamtest.WithBaseAddr(peerA),
+			streamtest.WithMiddlewares(refuse))
+		client, _ := newPullSync(t, recorder, 0)
+		if _, _, err := client.Sync(context.Background(), swarm.ZeroAddress, 0, 0); err == nil {
+			t.Fatal("sync succeeded although the server could not write its offer")
+		}
+		synctest.Wait()
+
+		if n, _ := server.OfferBuildSeconds(); n != 1 {
+			t.Fatalf("offer_build_seconds: %d observations, want 1 (test setup)", n)
+		}
+		if n, _ := server.OfferedPerRequest(); n != 0 {
+			t.Fatalf("offered_per_request: %d observations for an offer whose write failed, want 0", n)
+		}
 	})
 }
