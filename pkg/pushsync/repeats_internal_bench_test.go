@@ -13,6 +13,7 @@ import (
 	"github.com/ethersphere/bee/v2/pkg/cac"
 	"github.com/ethersphere/bee/v2/pkg/crypto"
 	postagetesting "github.com/ethersphere/bee/v2/pkg/postage/testing"
+	"github.com/ethersphere/bee/v2/pkg/repeatwatch"
 	"github.com/ethersphere/bee/v2/pkg/soc"
 	"github.com/ethersphere/bee/v2/pkg/swarm"
 )
@@ -85,8 +86,8 @@ func BenchmarkTrackerUpdate(b *testing.B) {
 }
 
 // BenchmarkTrackerUpdateFullMap times the same work on a tracker that holds
-// its bound of 65,536 entries from 256 peers, each operation touching a
-// different entry, so that map lookups miss the CPU cache as on a busy
+// its bound of 65,536 entries (every shard full) from 256 peers, each
+// operation touching a different entry, so that map lookups miss the CPU cache as on a busy
 // node. The parallel arm adds contention for the tracker mutex. Every
 // operation is a repeat of an existing entry: no entry is added or swept.
 func BenchmarkTrackerUpdateFullMap(b *testing.B) {
@@ -101,51 +102,54 @@ func BenchmarkTrackerUpdateFullMap(b *testing.B) {
 	for i := range peerAddrs {
 		peerAddrs[i] = swarm.RandAddress(b)
 	}
-	addrs := make([]swarm.Address, 65536/peers)
-	for i := range addrs {
-		addrs[i] = swarm.RandAddress(b)
-	}
-	newFull := func() *PushSync {
+	// The tracker is filled with new chunks from the 256 peers until every
+	// shard is full. The pairs it took are the ones the benchmark repeats,
+	// so every operation repeats an existing entry.
+	type pair struct{ peer, addr swarm.Address }
+	newFull := func() (*PushSync, []pair) {
 		ps := &PushSync{metrics: newMetrics()}
 		ps.repeats = newRepeatTracker(ps.metrics, func() time.Time { return now })
-		for _, p := range peerAddrs {
-			for _, a := range addrs {
-				ps.trackRepeat(p, a, nil, stampHash)
+		bound := ps.repeats.ShardBound() * repeatwatch.DefaultShards
+		var taken []pair
+		for tries := 0; len(taken) < bound; tries++ {
+			if tries > 64*bound {
+				b.Fatalf("tracker took %d of %d entries", len(taken), bound)
+			}
+			p, a := peerAddrs[tries%peers], swarm.RandAddress(b)
+			before := ps.repeats.Len()
+			ps.trackRepeat(p, a, nil, stampHash)
+			if ps.repeats.Len() > before {
+				taken = append(taken, pair{p, a})
 			}
 		}
-		if n := ps.repeats.Len(); n != 65536 {
-			b.Fatalf("tracker holds %d entries, want 65536", n)
-		}
-		return ps
+		return ps, taken
 	}
-	op := func(ps *PushSync, i int) {
-		p := peerAddrs[i%peers]
-		a := addrs[(i/peers)%len(addrs)]
+	op := func(ps *PushSync, pr pair) {
 		h, err := stamp.Hash() // the handler hashes every delivery's stamp
 		if err != nil {
 			b.Error(err)
 			return
 		}
-		ps.trackRepeat(p, a, nil, h)
-		ps.repeats.AddExtra(p)
+		ps.trackRepeat(pr.peer, pr.addr, nil, h)
+		ps.repeats.AddExtra(pr.peer)
 	}
 	b.Run("sequential", func(b *testing.B) {
-		ps := newFull()
+		ps, taken := newFull()
 		b.ReportAllocs()
 		i := 0
 		for b.Loop() {
-			op(ps, i)
+			op(ps, taken[i%len(taken)])
 			i += 7919
 		}
 	})
 	b.Run("parallel", func(b *testing.B) {
-		ps := newFull()
+		ps, taken := newFull()
 		b.ReportAllocs()
 		var seed atomic.Int64
 		b.RunParallel(func(pb *testing.PB) {
 			i := int(seed.Add(1)) * 104729
 			for pb.Next() {
-				op(ps, i)
+				op(ps, taken[i%len(taken)])
 				i += 7919
 			}
 		})

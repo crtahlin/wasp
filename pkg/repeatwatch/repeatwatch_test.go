@@ -376,6 +376,15 @@ func TestPeerBound(t *testing.T) {
 	if r.MaxRepeats != 1 {
 		t.Fatalf("max repeats %d, want 1: the entry is tracked even when the peer is not counted", r.MaxRepeats)
 	}
+
+	// The report frees the peer places: the next span counts two new peers.
+	tr.Observe(peer(3), key(5))
+	tr.Observe(peer(4), key(6))
+	c.Add(repeatwatch.DefaultReportInterval)
+	_, r = tr.Observe(peer(3), key(7))
+	if r == nil || r.PeersWithEvents != 2 {
+		t.Fatalf("next report %+v, want 2 counted peers", r)
+	}
 }
 
 // TestReportTieBrokenByExtra checks that of two peers with the same number
