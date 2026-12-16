@@ -271,7 +271,11 @@ alternative directly:
   `ErrWantSelf` while closer peers were skipped for overdraft (the local skip
   list held entries that expire within the 600 ms overdraft refresh). Counted
   with either setting. The check prunes those entries from the local skip
-  list, which is dropped on return anyway.
+  list, which is dropped on return anyway. `PruneExpiresAfter` also counts
+  an overdraft entry that has already expired but was not yet pruned, which
+  can happen after a wait for a push in flight; the counter can then
+  overcount slightly. Behaviour is not affected, and counting only live
+  entries would need a change to the upstream `skippeers` package.
 
 ### Not changed
 
@@ -351,7 +355,8 @@ In `pkg/pushsync`, with the topology mock. The mock gains
 4. **Origin push.** `includeSelf` is false; the result and the filters asked
    are the same with either setting, and nothing is counted as widened.
 5. **Depth label.** A want-self store within the committed depth on a node
-   that is not reachable counts as `inside`; a chunk within the lowered
+   that is not reachable counts as `inside`, also at a proximity exactly
+   equal to the committed depth; a chunk within the lowered
    radius but below the committed depth of a doubling node counts as
    `outside`.
 6. **Overdraft.** With credit to the closer peer refused, the forwarder
@@ -366,7 +371,8 @@ In `pkg/pushsync`, with the topology mock. The mock gains
    `ErrNotFound`; widening regardless of the setting; widening to the
    unfiltered search on want self; returning the reachable search's
    `ErrNotFound` instead of the original `ErrWantSelf`; the depth label
-   taken against the radius instead of the committed depth; counting before
+   taken against the radius instead of the committed depth; `<` replaced by
+   `<=` in the depth label; counting before
    the store result; no overdraft count.
 
 In `cmd/bee/cmd`: the setting is off by default and is read from the config
@@ -385,15 +391,29 @@ this change, and the `/rchash` endpoint:
 - `bee_pushsync_want_self_stored_total{depth}`;
 - `bee_pushsync_want_self_widened_total`;
 - `bee_pushsync_want_self_overdraft_total`;
-- process CPU (`process_cpu_seconds_total`);
-- the reserve sample time, measured with
-  `GET /rchash/{depth}/{anchor1}/{anchor2}`, which runs the same
-  `SampleWithProofs` as a real sample (**code:** `pkg/api/rchash.go` 125),
-  instead of waiting for the node to be selected in the storage lottery.
+- `bee_process_cpu_seconds_total`, `bee_process_resident_memory_bytes` and
+  `go_goroutines`;
+- the reserve sample throughput, measured with
+  `GET /rchash/{depth}/{anchor1}/{anchor2}` instead of waiting for the node
+  to be selected in the storage lottery.
 
-**Code and inference:** an `/rchash` run reads the whole reserve and competes
-with a real sample for the same CPU and disk. It is therefore never run while
-the node is selected for the current round or has a pending reveal.
+**What rchash measures** (**code**): the handler calls the agent's
+`SampleWithProofs` (`pkg/api/rchash.go` 125), which builds the reserve sample
+and its inclusion proofs. It does so without `WithLotterySample`, so unlike
+the lottery's own sample (`pkg/storageincentives/agent.go` 1034) it shares
+the bounded eviction-pause budget of `pkg/storer/pausebudget.go` and takes
+the non-lottery branch of `minBatchBalance`, and it also builds proofs. Its
+time is therefore not the time of a real sample. It is a relative measure,
+taken the same way on both nodes.
+
+**Why throughput, not completion time.** **Measured** (by the operator, on a
+flooded mainnet node, 16 December 2026, 18:43 UTC, host load about 125): an
+rchash at the committed depth had iterated 351,180 chunks after 404.9 s,
+about 870 chunks per second, when it was cancelled. A real lottery sample on
+the same host that morning, at a load of 25 to 40, iterated 3,700 chunks per
+second. A full sample on that node is about 2.32 million chunks. A 300 s
+rchash therefore cannot finish on a flooded node, so the canary measures how
+many chunks a run iterates per second, not how long a full run takes.
 
 The pass rules below are fixed now, before any run.
 
@@ -406,29 +426,81 @@ Only with the operator's approval.
 - **Comparison node:** another flooded node on the same host, with the same
   `GOMEMLIMIT` and a similar push rate, running the same build with the
   setting off.
-- **rchash runs:** before the switch, 2 runs per node, alternating between
-  the two nodes and never at the same time. After 3 rounds with the setting
-  on, 2 more runs per node, in the same way.
 
-The external flood changes over time, so every rate is taken as the ratio
-canary / comparison node, before and after the switch.
+**Windows.**
+
+- Round 0 is the round in which the setting is switched on.
+- The **before** window is the 3 rounds before round 0. The **after** window
+  is rounds 4 to 6; rounds 1 to 3 let the network settle. The decision is
+  taken at the end of round 6, which is also the maximum duration.
+- Every rate is the mean, over the rounds of the window, of `rate()` taken
+  over 1-minute samples.
+- The external flood changes over time, so every push rate is taken as the
+  ratio canary / comparison node, in each window.
+
+**rchash runs.**
+
+- Each run uses `depth` = the node's committed depth (storage radius plus
+  `reserve-capacity-doubling`), and the same two fixed anchors for every run
+  on both nodes, chosen before the first run.
+- Each run lasts a fixed 300 s and is then cancelled: the HTTP client
+  timeout is 300 s, and **code:** the handler passes the request's context
+  to `SampleWithProofs` (`pkg/api/rchash.go` 125), so the sample stops with
+  the request.
+- **Throughput of a run** (**code**, `pkg/storer/sample.go` 588 and 705): on
+  cancel the node logs `reserve sampler finished with error` with the run's
+  `duration` and its stats, including `TotalIterated`, the chunks iterated
+  before any filter. Throughput is `TotalIterated / duration`, in chunks per
+  second.
+- 2 runs per node in the before window and 2 per node in the after window,
+  alternating between the two nodes and never at the same time.
+- **When a run may start** (**code**: the lottery's sample starts when the
+  claim phase begins and may run until the end of the next commit phase,
+  `pkg/storageincentives/agent.go` 237 and 280-291): a run starts only at the
+  start of a commit phase, at block 0 to 5 of the round, so that it ends
+  before the claim phase, when the next lottery sample may start. At
+  5-second blocks the claim phase begins 380 s into the round; if the
+  round's timing leaves less than 330 s between the start of the commit
+  phase and the claim phase, no window exists.
+- **Before each run**, check that no staked node on the same host is
+  selected for the round, has a pending reveal, or is computing a sample for
+  a round it plays. If any is, skip that round.
+- **Reason:** an rchash run reads the reserve and competes with a real
+  sample for the same CPU and disk (**inference**), on this node and on the
+  other nodes of the host.
+- If no window is found for the planned runs within the 6 rounds, the rchash
+  part is reported as **not measured**. That does not block the push-rate
+  rules.
+
+**Sample rule against the issue.** The issue accepts the change when the
+canary's sample time returns to the pre-flood range. That is made numeric
+here as a throughput rule: the canary's median rchash throughput, relative
+to the comparison node's median, rises by at least 1.5 times from the before
+window to the after window (canary / comparison after, divided by canary /
+comparison before, is at least 1.5).
+
+**Context, not a pass condition** (**inference**): to finish a full sample
+of about 2.32 million chunks within the sample window of about 570 s, a node
+needs about 4,100 chunks per second. Reaching that is the operator's real
+goal, that the flooded nodes play the lottery again, but it is not a pass
+condition of this change alone.
 
 Table: canary pass rules
 
 | Result | Rule |
 |---|---|
-| Positive | The canary's `want_self_stored{depth="outside"}` rate falls by at least 90 %, **and** the ratio of the canary's `bee_pushsync_total_received` rate to the comparison node's falls by at least 50 % |
-| Negative | After 3 rounds, the received-rate ratio has fallen by less than 20 % |
+| Positive | The canary's `want_self_stored{depth="outside"}` rate falls by at least 90 % from the before window to the after window, **and** the ratio of the canary's `bee_pushsync_total_received` rate to the comparison node's falls by at least 50 %, **and** the throughput rule above holds. If the rchash part is not measured, Positive rests on the two push-rate rules alone, and the report says so |
+| Negative | In the after window, the received-rate ratio has fallen by less than 20 % |
 | Inconclusive | Anything else |
 
-- **Context, not a pass condition:** the canary's rchash time, reported
-  against the comparison node's. The target is under 150 s; the pre-flood
-  range of the sample duration was 90 to 210 s (14 and 15 December 2026).
 - **Maximum duration:** 6 rounds. Then the setting is turned off unless the
   result is positive.
-- **Stop rule:** turn the setting off at once if an rchash run on the canary
-  takes longer than 300 s, or if any of its commit or reveal transactions
-  fails.
+- **Stop rule:** turn the setting off at once if any of these happens:
+  - the canary or the comparison node misses a commit it was selected for,
+    or any of their commit or reveal transactions fails;
+  - the canary's `go_goroutines` exceeds twice its before-window mean;
+  - the canary's resident memory stays above 90 % of its `GOMEMLIMIT` for
+    5 minutes.
 
 The overdraft counter is read alongside: if the canary's want-self stores
 continue at a high rate and most of them are matched by
