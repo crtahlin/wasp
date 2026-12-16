@@ -112,6 +112,11 @@ type PushSync struct {
 	shallowReceiptTolerance uint8
 	capacityDoubling        uint8
 	overDraftRefreshLimiter *rate.Limiter
+
+	// widenOnWantSelf makes closestPeer widen its search on ErrWantSelf as
+	// well as on ErrNotFound, as Bee v2.8.4 does (#979). Off keeps the
+	// behaviour of Bee v2.8.3.
+	widenOnWantSelf bool
 }
 
 type receiptResult struct {
@@ -125,6 +130,14 @@ type receiptResult struct {
 // yet while its batch store is stale (#583).
 func (ps *PushSync) SetChunkHolder(h postage.ChunkHolder) {
 	ps.holder = h
+}
+
+// SetWidenOnWantSelf sets pushsync-widen-on-want-self: a forwarder that
+// finds no healthy peer closer than itself tries a closer peer that is only
+// unhealthy, then one that is only unreachable, before storing the chunk
+// itself (#979). Call it before the protocol starts serving.
+func (ps *PushSync) SetWidenOnWantSelf(on bool) {
+	ps.widenOnWantSelf = on
 }
 
 func New(
@@ -347,6 +360,11 @@ func (ps *PushSync) handler(ctx context.Context, p p2p.Peer, stream p2p.Stream) 
 
 	switch receipt, err := ps.pushToClosest(ctx, chunk, false); {
 	case errors.Is(err, topology.ErrWantSelf):
+		depth := "inside"
+		if swarm.Proximity(ps.address.Bytes(), chunkAddress.Bytes()) < rad {
+			depth = "outside"
+		}
+		ps.metrics.WantSelfStored.WithLabelValues(depth).Inc()
 		stored, reason = true, "want self"
 		return store(ctx)
 	case err == nil:
@@ -563,11 +581,28 @@ func (ps *PushSync) pushToClosest(ctx context.Context, ch swarm.Chunk, origin bo
 func (ps *PushSync) closestPeer(chunkAddress swarm.Address, origin bool, skipList []swarm.Address) (swarm.Address, error) {
 	includeSelf := ps.fullNode && !origin
 
+	// With self included, ErrWantSelf only says that no peer passing the
+	// filter is closer than this node. With pushsync-widen-on-want-self on,
+	// a closer peer that is merely unhealthy or unreachable is still a better
+	// destination than this node, so the search is widened in that case as
+	// well, as in Bee v2.8.4 (#979).
+	widen := func(err error) bool {
+		return errors.Is(err, topology.ErrNotFound) || (ps.widenOnWantSelf && errors.Is(err, topology.ErrWantSelf))
+	}
+
 	peer, err := ps.topologyDriver.ClosestPeer(chunkAddress, includeSelf, topology.Select{Reachable: true, Healthy: true}, skipList...)
-	if errors.Is(err, topology.ErrNotFound) {
+	if widen(err) {
+		wantSelf := errors.Is(err, topology.ErrWantSelf)
 		peer, err := ps.topologyDriver.ClosestPeer(chunkAddress, includeSelf, topology.Select{Reachable: true}, skipList...)
-		if errors.Is(err, topology.ErrNotFound) {
-			return ps.topologyDriver.ClosestPeer(chunkAddress, includeSelf, topology.Select{}, skipList...)
+		if widen(err) {
+			peer, err := ps.topologyDriver.ClosestPeer(chunkAddress, includeSelf, topology.Select{}, skipList...)
+			if wantSelf && err == nil {
+				ps.metrics.WantSelfWidened.WithLabelValues("any").Inc()
+			}
+			return peer, err
+		}
+		if wantSelf && err == nil {
+			ps.metrics.WantSelfWidened.WithLabelValues("reachable").Inc()
 		}
 		return peer, err
 	}

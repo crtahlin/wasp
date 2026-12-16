@@ -30,6 +30,9 @@ type metrics struct {
 	ShallowReceiptDepth *prometheus.CounterVec
 	ShallowReceipt      prometheus.Counter
 	OverdraftRefresh    prometheus.Counter
+
+	WantSelfStored  *prometheus.CounterVec
+	WantSelfWidened *prometheus.CounterVec
 }
 
 func newMetrics() metrics {
@@ -160,6 +163,24 @@ func newMetrics() metrics {
 			Name:      "overdraft_refresh",
 			Help:      "Total number of times peers were skipped due to overdraft, requiring a wait to refresh balance.",
 		}),
+		WantSelfStored: prometheus.NewCounterVec(
+			prometheus.CounterOpts{
+				Namespace: m.Namespace,
+				Subsystem: subsystem,
+				Name:      "want_self_stored_total",
+				Help:      "Pushed chunks this node stored because no closer peer was found (want self), by depth: outside means the chunk is shallower than the storage radius, so the receipt is shallow.",
+			},
+			[]string{"depth"},
+		),
+		WantSelfWidened: prometheus.NewCounterVec(
+			prometheus.CounterOpts{
+				Namespace: m.Namespace,
+				Subsystem: subsystem,
+				Name:      "want_self_widened_total",
+				Help:      "Peer searches where no healthy peer was closer than this node and a wider search found a closer peer (pushsync-widen-on-want-self), by the filter that found it.",
+			},
+			[]string{"filter"},
+		),
 	}
 }
 

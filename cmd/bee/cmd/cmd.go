@@ -121,6 +121,7 @@ const (
 	optionNameSleepAfter                   = "sleep-after"
 	optionNameStorageIncentivesEnable      = "storage-incentives-enable"
 	optionNameStopWaitForReveal            = "stop-wait-for-reveal"
+	optionNamePushsyncWidenOnWantSelf      = "pushsync-widen-on-want-self"
 	optionNameStateStoreCacheCapacity      = "statestore-cache-capacity"
 	optionNameTargetNeighborhood           = "target-neighborhood"
 	optionNameNeighborhoodSuggester        = "neighborhood-suggester"
@@ -491,6 +492,7 @@ func (c *command) setAllFlags(cmd *cobra.Command) {
 	cmd.Flags().Bool(optionNameAllowPrivateCIDRs, false, "allow to advertise private CIDRs to the public network")
 	cmd.Flags().Bool(optionNameStorageIncentivesEnable, true, "enable storage incentives feature")
 	cmd.Flags().Bool(optionNameStopWaitForReveal, true, "on a stop, wait for a pending storage-lottery reveal until it is mined or the round's reveal phase ends (up to about 200 s at 5-second blocks); a second signal ends the wait. Off, a stop right after a commit misses the reveal and the stake is frozen for twice as long as for a wrong reveal")
+	cmd.Flags().Bool(optionNamePushsyncWidenOnWantSelf, false, "when forwarding a pushed chunk and no healthy peer is closer than this node, try a closer peer that is only unhealthy, then one that is only unreachable, before storing the chunk here, as Bee v2.8.4 does. Off keeps the earlier behaviour: such a chunk is stored here outside the storage radius and its receipt is shallow, which a Bee v2.8.4 uploader rejects and retries. On, a delivery can wait up to 30 s on a closer peer that does not answer, holding a stream and a credit reservation; the closer peer receives the chunks that belong to it. See docs/experiments/widen-on-want-self/spec.md")
 	cmd.Flags().Uint64(optionNameStateStoreCacheCapacity, 100_000, "lru memory caching capacity in number of statestore entries")
 	cmd.Flags().String(optionNameTargetNeighborhood, "", "neighborhood to target in binary format (ex: 111111001) for mining the initial overlay")
 	cmd.Flags().String(optionNameNeighborhoodSuggester, "https://api.swarmscan.io/v1/network/neighborhoods/suggestion", "suggester for target neighborhood")

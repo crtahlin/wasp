@@ -360,6 +360,7 @@ func buildBeeNode(ctx context.Context, c *command, cmd *cobra.Command, logger lo
 		PostageSyncBlockRange:           c.config.GetUint64(optionNamePostageSyncBlockRange),
 		StopWaitForReveal:               c.config.GetBool(optionNameStopWaitForReveal),
 		BlockSyncInterval:               c.config.GetUint64(optionNameBlockSyncInterval),
+		PushsyncWidenOnWantSelf:         c.config.GetBool(optionNamePushsyncWidenOnWantSelf),
 		BootnodeMode:                    bootNode,
 		Bootnodes:                       networkConfig.bootNodes,
 		CacheCapacity:                   c.config.GetUint64(optionNameCacheCapacity),
