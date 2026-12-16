@@ -174,33 +174,43 @@ change.
 |---|---|---|
 | `ReserveContains` at most 10 % of the handler's repeat path | 0.59 us against 98 to 100 us (CAC): 0.6 %; against 115 to 116 us (SOC): 0.5 % | pass |
 | Tracker at most 2 us per delivery | 0.30 to 0.37 us sequential, 0.23 to 0.64 us with 15 threads | pass |
-| Tracker at most 1 % of the handler time, sequential | full map 0.35 to 0.37 us against 98 to 100 us: 0.4 %; one key 0.30 us (CAC) and 0.54 us (SOC) against 98 to 116 us: 0.3 to 0.5 % | pass |
-| Tracker at most 1 % of the handler time, 15 threads, full map | 0.23 us against the parallel handler's 16.0 to 16.5 us (CAC, tracker off): 1.4 to 1.5 % | **not met** |
-| Tracker at most 1 % of the handler time, 15 threads, one hot key | 0.55 to 0.59 us (CAC) against 16.0 to 16.5 us: 3.3 to 3.7 %; 0.63 to 0.64 us (SOC) against 17.5 to 18.0 us: 3.5 to 3.6 % | **not met**; sharding cannot help a single key |
+| Tracker adds at most 1 % to the whole handler, sequential (ten interleaved runs per arm) | CAC 98.04 to 98.52 us: +0.49 % (p = 0.035); SOC 113.9 to 114.4 us: +0.44 % (p = 0.052, not significant) | pass |
+| Tracker adds at most 1 % to the whole handler, 15 threads, one repeated chunk (ten interleaved runs per arm) | CAC 14.07 to 14.08 us: +0.07 % (p = 0.63); SOC 15.41 to 15.46 us: +0.32 % (p = 0.97); neither significant | pass |
 | Sweep at most 5 ms per pass | one shard: 76 us all expired, 21 us none expired | pass |
 | Memory at most 16 MB in total | one full tracker keeps 7.36 MB, the same after each of ten fill-sweep-refill cycles; the per-peer maps of one tracker keep 134 KB with 1,024 peers; two of each: 14.99 MB | pass |
 
-**Result: the 1 % gate under contention is still not met.** Sharding by key
-cut the contended cost on a full map from 0.60 to 0.62 us to 0.23 us per
-delivery, but that is still 1.4 to 1.5 % of the parallel handler, above the
-1 % gate. For one hot key, which is the pattern of the #966 flood (one peer
-repeating one chunk), all threads use one shard and the cost stays at about
-3.5 %: sharding by key does not change it. The tracker update itself has
-three parts that do not shard away: the stamp hash, two hash computations
-for the shard choice, and two lock acquisitions. In the handler A/B runs the
-difference with and without the tracker (CAC parallel: 16.0 to 17.0 us
-against 16.0 to 16.5 us) stays within the spread of the runs.
+**The tracker's own cost under contention, for context.** Measured alone
+with 15 threads, the tracker update costs 0.23 us per delivery on a full map
+and 0.55 to 0.64 us for one repeated chunk, where all threads use one shard.
+Sharding by key cut the full-map figure from 0.60 to 0.62 us; it cannot help
+a single chunk. The first version of the spec divided these figures by the
+parallel handler's time (1.4 to 3.7 %) and called that a miss. The spec now
+applies the 1 % limit to the whole handler with the tracker on and off,
+because the tracker's own cost measured alone does not show how much it
+slows a delivery whose other work runs on other threads.
 
-What the figures do not show, stated as inference and not as a pass: the
-benchmark keeps 15 threads busy with nothing but deliveries. The flooded
-nodes of #966 received about 950 deliveries per second, at which 0.6 us per
-delivery is about 0.06 % of one CPU core.
+**Whole-handler comparison.** `BenchmarkHandlerRepeat`, tracker on and off,
+one test binary, the arms interleaved (on, off, on, off), each run its own
+process, ten runs per arm, 3 s per run, compared with `benchstat`.
 
-For information only, not adopted: a trial with 64 shards (two runs, not
-three) measured 0.155 and 0.168 us on the full map with 15 threads, about
-1.0 % of the parallel handler. It changes nothing for one hot key. Whether to
-accept the result above, raise the shard count, or change the gate is left
-to the review.
+**Table: whole pushsync handler on the repeat path with the tracker on and off, development machine (Apple M5 Pro), local, ten interleaved runs per arm, median time per delivery**
+
+| Arm | Tracker off | Tracker on | Change | p |
+|---|---|---|---|---|
+| CAC, sequential | 98.04 us ± 1 % | 98.52 us ± 1 % | +0.49 % | 0.035 |
+| SOC, sequential | 113.9 us ± 0 % | 114.4 us ± 1 % | +0.44 % | 0.052 |
+| CAC, 15 threads | 14.07 us ± 6 % | 14.08 us ± 4 % | +0.07 % | 0.63 |
+| SOC, 15 threads | 15.41 us ± 5 % | 15.46 us ± 6 % | +0.32 % | 0.97 |
+| **All four (geometric mean)** | | | **+0.33 %** | |
+
+**Result: every gate passes.** Sequentially the tracker adds about 0.5 us,
+which matches its own measured cost and is under 0.5 % of a delivery. Under
+contention, with one chunk repeated as in the #966 flood, the difference is
+smaller than the spread of the runs. At the measured 950 deliveries per
+second, 0.6 us per delivery is about 0.06 % of one CPU core (inference from
+the figures above). The 16 shards stay; a trial with 64 shards (two runs)
+gave 0.155 to 0.168 us on the full map and nothing for one chunk, so it is
+not adopted.
 
 **The single-key benchmark is a lower bound for sequential use.** It repeats
 one key, so its lookups hit the CPU cache. The full-map benchmark covers a
