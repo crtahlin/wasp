@@ -27,7 +27,7 @@ Every claim below carries one of three labels:
   the batch store is stale. Where the two could be confused, this spec says
   "already in the reserve".
 - **Identity address:** the key `storage.IdentityAddress` gives a chunk
-  (`pkg/storage/storage.go:324-351`): the chunk address for a
+  (`pkg/storage/storage.go:324-353`): the chunk address for a
   content-addressed chunk, and a Keccak-256 hash of the SOC (single-owner
   chunk) address and the wrapped chunk's address for a single-owner chunk. A
   SOC address alone does not identify the content: GSOC (single-owner chunk
@@ -41,7 +41,9 @@ Every claim below carries one of three labels:
     The sender's skip list is keyed on the chunk's identity address
     (`storage.IdentityAddress`, `pushsync.go:425`, used at `:545` and `:554`),
     and the tracker in this spec uses the same key, so the window applies to
-    exactly the unit a stock sender skips.
+    exactly the unit a stock sender skips. This holds for an origin that
+    pushed straight to this node; a forwarder does not skip this node after a
+    shallow receipt (see the premises table).
   - pullsync: the code gives no single interval at which an honest client asks
     again for the same bin and start, so here 5 minutes is a measurement
     choice. What the code does say (code): stock Bee v2.8.4's puller asks again
@@ -87,7 +89,7 @@ again on this branch.
 | One index lookup | `Reserve.Has` (`pkg/storer/internal/reserve/reserve.go:395-398`) computes the bin with `swarm.Proximity` and makes one `IndexStore().Has`. The caller must also compute the stamp hash: `Stamp.Hash` is a Keccak-256 over the 113-byte stamp (`pkg/postage/stamp.go:94-105`). So the extra work is one hash of 113 bytes plus one index lookup. | code |
 | `Reserve.put` notices the duplicate at `reserve.go` 182-197 and returns nil | The function now starts at line 180; the stamp hash and the `Has` check are at 185-197. It returns nil for a duplicate. The extra lookup in this spec repeats exactly this check, earlier and outside the batch lock. | code |
 | The stamp is the same before and after `validStamp` | `postage.ValidStamp` returns `chunk.WithStamp(stamp)` with the same stamp (`pkg/postage/stamp.go:206`), so the stamp hash computed before validation is the one `Reserve.put` uses. | code |
-| The 5-minute skip window | `skiplistDur = 5 * time.Minute` (`pushsync.go:50`). A sender adds the peer to `errSkip` for that chunk for 5 minutes after any failed push to it, including a shallow receipt at the origin (`pushsync.go:545`, `:554`; the same in upstream v2.8.3 and v2.8.4). **Deviation from the hypothesis in #967:** the issue says honest peers repeat a chunk to the same node "only after a shallow receipt or an error, a few times within the 5-minute skip window". The code says the opposite: after an error or a shallow receipt from this node, a stock sender skips this node for that chunk for 5 minutes. An honest repeat from the same direct peer within 5 minutes therefore follows a push that this node answered with a valid receipt, or a restart of the sender, which empties its in-memory skip list. **Exception (code):** `push()` hands its result to the `pushToClosest` loop in a `select` that gives up when the parent context ends (`pushsync.go:601-604`). That context ends when `pushToClosest` returns, for example after another peer's valid receipt or at the request timeout. A result dropped that way is never seen by the loop, so this node is not added to the skip list, and an honest origin can push the same chunk here again within 5 minutes without a valid receipt and without a restart. The 5-minute window in this spec is chosen to match `skiplistDur` for that reason: a stock sender that saw a failure here cannot cause a same-peer repeat inside it. | code; the consequence for honest traffic is inference, checked by the measurement |
+| The 5-minute skip window | `skiplistDur = 5 * time.Minute` (`pushsync.go:50`). A sender adds the peer to `errSkip` for that chunk for 5 minutes after any failed push to it, including a shallow receipt at the origin (`pushsync.go:545`, `:554`; the same in upstream v2.8.3 and v2.8.4). **Deviation from the hypothesis in #967, for an origin that is the direct peer:** the issue says honest peers repeat a chunk to the same node "only after a shallow receipt or an error, a few times within the 5-minute skip window". When the sender is the origin and this node is its first hop, the code says the opposite: after an error or a shallow receipt from this node, the origin skips this node for that chunk for 5 minutes. An honest repeat from such a peer within 5 minutes therefore follows a push that this node answered with a valid receipt, or a restart of the sender, which empties its in-memory skip list. **A forwarder behaves differently (code):** it does not check receipts (`pushsync.go:537-538`, `if !origin { return result.receipt, nil }`; upstream v2.8.4 `:554-555`), so a shallow receipt from this node is passed back as a success and the forwarder never puts this node in its own `errSkip`; it adds this node only when the push itself fails (`:554`). At the origin, `errSkip` is keyed on `result.peer`, the origin's first hop, not on this storer. A looping origin therefore skips its first hop and tries another, and every route into this neighbourhood can end at the same last forwarder, which relays each new attempt here again (inference from the code). Honest looping origins thus appear here as same-peer repeats from a forwarder, which is the pattern the epic measured. **Exception (code):** `push()` hands its result to the `pushToClosest` loop in a `select` that gives up when the parent context ends (`pushsync.go:601-604`). That context ends when `pushToClosest` returns, for example after another peer's valid receipt or at the request timeout. A result dropped that way is never seen by the loop, so this node is not added to the skip list, and an honest origin can push the same chunk here again within 5 minutes without a valid receipt and without a restart. The 5-minute window in this spec is chosen to match `skiplistDur` for that reason: a stock origin that saw a failure here directly cannot cause a same-peer repeat inside it. **Limit of these counters:** the push-sync delivery does not say whether the sender is the origin or a forwarder, so neither the metrics nor the Info lines can tell the two cases apart; both are counted per direct peer. **What #970 must do about it:** a cap per (peer, chunk) will hit honest forwarders that relay a looping origin. #970 must therefore take its threshold from the forwarder case measured here, must refuse an over-cap repeat with an error receipt (an error is the only answer that makes a stock forwarder skip this node for 5 minutes, `:554`; a valid or cached receipt keeps it relaying), and must not treat the count alone as proof of abuse for the blocklist of #973. | code; the consequence for honest traffic is inference, checked by the measurement |
 | The "want self" path | `pushsync.go:349-351`: `pushToClosest` returns `topology.ErrWantSelf` and the handler stores. `pushToClosest` returns it only on a full node with no closer peer left (`pushsync.go:466-476`). The storage radius in the handler is `ps.radius()`, which in `pkg/node/node.go:1653-1667` is the local storage radius (lowered by reserve capacity doubling) or the network radius when the local one is at or below the minimum. | code |
 | Building an offer is never rate limited; an empty offer costs nothing; an offer of which nothing is wanted costs one limiter token | `pkg/pullsync/pullsync.go:247` (`makeOffer`), `:285-287` (return on an empty offer before the limiter), `:302` (`s.limiter.Wait(..., max(1, len(chs)))`). Confirmed. | code |
 | An offer build time | `makeOffer` (`pullsync.go:576-589`) calls `collectAddrs`, which waits without limit for the first chunk and then up to 250 ms (`pageTimeout`) between chunks (`:600-656`). **Deviation:** the wall time of `makeOffer` is mostly waiting, not work. `offer_build_seconds` is kept, but documented as the time a request is held, which bounds the work from above. See Design, part 2. | code |
@@ -135,9 +137,15 @@ histogram undercounts.
 tracker is updated after the chunk type is established, because only then is
 the identity address known. For a content-addressed chunk it is the chunk
 address, at no cost. For a single-owner chunk it is computed from the `sch`
-that `soc.FromChunkValidate` already returned: one Keccak-256 over 64 bytes
-(the SOC address and the wrapped chunk's address), exactly as
-`storage.IdentityAddress` does. Keying on the SOC address alone would count
+that `soc.FromChunkValidate` already returned: one Keccak-256 over 64 bytes,
+`chunkAddress` (which `FromChunkValidate` has just checked to be the SOC
+address) followed by `sch.WrappedChunk().Address()`, the same value
+`storage.IdentityAddress` gives. The handler does not call
+`storage.IdentityAddress` itself, because that repeats `cac.Valid`, a BMT hash
+of up to 4 KB. `sch` is moved out of the `else if` scope so that it can be
+used after the type check. If computing the identity address fails, the
+delivery is not tracked and the handler continues as today; no new error is
+returned. Keying on the SOC address alone would count
 different GSOC messages under one SOC address as repeats and inflate the
 threshold #970 takes from this histogram. A delivery that ends before that
 point is not tracked: a read error, a stamp that does not unmarshal (line 258)
@@ -160,17 +168,20 @@ with the most same-peer repeats (ties broken by repeats already in the reserve),
 only peers with a count above zero, and then clears the map:
 
 ```
-pushsync peer repeats chunks   rank=1 peer_address=<overlay> repeats_same_peer=<n> repeats_in_reserve=<n> window=10m0s
+pushsync peer repeats chunks   rank=1 peer_address=<overlay> repeats_same_peer=<n> repeats_in_reserve=<n> span=<duration>
 ```
 
 Before those lines, the same report writes one summary line:
 
 ```
-pushsync repeat window summary   max_repeats_per_peer_chunk=<n> peers_with_repeats=<n> window=10m0s
+pushsync repeat window summary   max_repeats_per_peer_chunk=<n> peers_with_repeats=<n> span=<duration>
 ```
 
-`max_repeats_per_peer_chunk` is the highest `repeats` value any single
-(peer, chunk) entry reached during the 10-minute window, over all peers, not
+`span` is the time since the previous report, not a fixed 10 minutes: the
+report is written on the first event after 10 minutes, so after a quiet
+period it covers more. Counts per peer are divided by `span` when rates are
+compared. `max_repeats_per_peer_chunk` is the highest `repeats` value any
+single (peer, chunk) entry reached during the report's span, over all peers, not
 only the five named. It is the exact maximum the measurement needs; the
 histogram gives only a bucket bound. The summary is written only when the
 window had at least one repeat.
@@ -222,8 +233,8 @@ one summary line, then one line for each of the five peers with the most
 same-range repeats:
 
 ```
-pullsync range repeat window summary   max_repeats_per_peer_range=<n> peers_with_repeats=<n> window=10m0s
-pullsync peer repeats range requests   rank=1 peer_address=<overlay> range_repeats=<n> requests=<n> window=10m0s
+pullsync range repeat window summary   max_repeats_per_peer_range=<n> peers_with_repeats=<n> span=<duration>
+pullsync peer repeats range requests   rank=1 peer_address=<overlay> range_repeats=<n> requests=<n> span=<duration>
 ```
 
 `max_repeats_per_peer_range` is, like its pushsync counterpart, the highest
@@ -294,15 +305,21 @@ not logged; at most one window of data is lost per restart.
 | Tracker | Entry bound | Window | Sweep at most every |
 |---|---|---|---|
 | pushsync (peer, chunk) | 65,536 | 5 minutes | 30 seconds |
-| pullsync (peer, bin, start) | 16,384 | 5 minutes | 30 seconds |
+| pullsync (peer, bin, start) | 65,536 | 5 minutes | 30 seconds |
 | per-peer report maps (each) | 1,024 peers | 10 minutes, then cleared | not swept |
 
 - **Sweep.** When an event needs a new entry and 30 seconds or more have passed
   since the last sweep, the tracker first deletes every entry older than the
   window, observing each deleted entry's `repeats` in the histogram. No
   goroutine is needed. The sweep is a full pass over at most 65,536 entries,
-  at most once every 30 seconds (inference: a few milliseconds per pass,
-  measured in stage 2 with a benchmark).
+  at most once every 30 seconds, and it runs under the tracker mutex, so
+  every pushsync (or pullsync) handler that reaches the tracker waits for it.
+  Stage 2 benchmarks a full pass in its two extreme cases, all 65,536 entries
+  expired (delete and observe each) and none expired (scan only), three runs
+  each with the spread. Gate: a pass must take at most 5 ms, which is a
+  handler delay of at most 5 ms once every 30 seconds. If it takes longer,
+  the sweep is split into slices of 4,096 entries, one slice per event, before
+  the code is merged (inference: a few milliseconds per full pass).
 - **Full.** When a new entry is needed and the map holds the bound, the event is
   not tracked and the dropped counter goes up. Existing entries are never
   evicted early, so an attacker cannot push its own repeats out by filling the
@@ -320,28 +337,44 @@ at a load of 7/8. A pushsync slot is a 32-byte key plus a 16-byte value
 (8 + 4, padded), 48 bytes, so a group costs 8 + 8 x 48 = 392 bytes, 49 bytes
 per slot. At the bound that is 65,536 x 49 / (7/8), about 3.7 MB; just after a
 table grows the load is about half, so up to about 7.3 MB. The pullsync slot is
-also 48 bytes: 16,384 entries cost about 0.9 to 1.8 MB. Each per-peer map holds
+also 48 bytes, and its bound is also 65,536: about 3.7 to 7.3 MB. Each per-peer map holds
 at most 1,024 entries of a 32-byte overlay and its counts, 48 bytes per slot
 with padding: about 57 KB at a load of 7/8 and about 115 KB at half load just
-after growth, so about 230 KB for the two maps. Total worst case: about 9.3 MB
-per node (7.3 + 1.8 + 0.23), kept until the node restarts. Stage 2 adds a test
-that fills each tracker to its bound and reports the heap growth from `runtime.ReadMemStats`;
-if it exceeds 10 MB the bound is halved before the pull request.
+after growth, so about 230 KB for the two maps. Total worst case: about
+14.8 MB per node (7.3 + 7.3 + 0.23), kept until the node restarts. Stage 2
+adds a test that fills each tracker to its bound and reports the heap growth
+from `runtime.ReadMemStats`; if the total exceeds 16 MB the spec is revisited
+before the pull request.
 
-**Is 16,384 enough for pullsync?** A request whose offer is not empty
-takes at least one token from the per-peer limiter, which refills at
-`pullsync-max-chunks-per-second`, 250 per second by default
-(`DefaultMaxChunksPerSecond`, `pullsync.go:64`), and an honest requester asks
-for a full page of up to 250 chunks (`DefaultMaxPage`, `:56`) at a time. So an
-honest peer that is filling its reserve from this node starts about one new
-(bin, start) per second, 300 in a 5-minute window, and fewer once it has
-caught up, when its requests wait for new chunks (inference from the code
-constants). With 30 sync peers that is about 9,000 entries, inside the bound
-(the number of sync peers is an inference: the neighbours within the storage
-radius, typically tens). A peer that takes one token per request can open up
-to 250 new keys per second, 75,000 in a window; it fills the tracker, the
-dropped counter shows it, and the entries already there, its own repeats
+**Sizing the pullsync bound (65,536).** An earlier version of this spec
+sized it at 16,384 on the assumption that a caught-up peer asks less often.
+The code says otherwise. `collectAddrs` waits for the first new chunk in the
+bin, then returns 250 ms (`pageTimeout`) after the last chunk of a burst, or
+at 250 chunks (`pullsync.go:600-656`), and a puller that made progress asks
+again at `top + 1` at once (wasp `pkg/puller/puller.go:515-568`; upstream
+v2.8.4 `puller.go:410-444`). So a caught-up peer starts one new (bin, start)
+for every arrival burst in every bin it syncs from this node, and every such
+key needs at least one new chunk. Per peer, new keys per second are at most
+the number of arrival bursts per second in this node's reserve, which is at
+most its new chunks per second; one bin gives at most about four bursts per
+second (one per 250 ms gap plus a round trip); and the per-peer limiter caps
+everything at 250 per second (`DefaultMaxChunksPerSecond`, `pullsync.go:64`).
+These bounds are code; the arrival rate of a real reserve is not known here.
+
+The tracker holds peers x new keys per second x 300 seconds. With 30 sync
+peers (an inference: the neighbours within the storage radius, typically
+tens), a bound of 16,384 would overflow on honest traffic above about 1.8 new
+keys per second per peer, so at a reserve that takes in more than about two
+separate chunk bursts per second; that is plausible on a busy neighbourhood
+(inference). At 65,536 honest traffic overflows above about 7.3 new keys per
+second per peer at 30 peers. The bound is raised for that reason, at the
+memory cost given above. A peer that takes one token per request can still
+open up to 250 new keys per second, 75,000 in a window; it fills the tracker,
+the dropped counter shows it, and the entries already there, its own repeats
 included, are kept.
+
+Because the arrival rate is not known, the 3-day run starts with a one-hour
+check on `bench-1` (see Measurement).
 
 **Is 65,536 enough?** On the flooded nodes, 950 deliveries per second carried
 12 to 54 distinct chunks in 2 minutes (measured, epic #966), so the map stays
@@ -377,11 +410,17 @@ chunk the store's bloom filter answers most misses without a disk read
 Why this is acceptable for "no behaviour change": behaviour here means what
 the node answers, stores and pays, and none of that changes. The added latency
 is one lookup out of the several the handler already makes. Stage 2 measures
-it, rather than asserting it: a benchmark of `ReserveContains` against the
-existing `BenchmarkReservePutter` on the same machine, each in its own process,
-three runs, with the spread (test-bench playbook). If the lookup costs more
-than 10 % of one `ReservePutter` put, the spec is revisited before code is
-merged.
+it, rather than asserting it, against the work it adds to: the whole pushsync
+handler on the repeat path. A new benchmark drives `handler` through
+`streamtest` with a repeat of a chunk already in a real in-memory
+`storer.DB`, with real stamp validation (a mock batch store) and a real
+signer, so it includes both ECDSA operations and the duplicate put. A second
+benchmark measures `ReserveContains`, including the stamp hash. Each runs in
+its own process on the same machine, three runs, with the spread (test-bench
+playbook). A writing put is not the reference: a repeat never writes. Gate: if
+`ReserveContains` costs more than 10 % of the handler's repeat path, the spec
+is revisited before the code is merged. The report also gives a duplicate
+`ReservePutVerified` (the same check under the batch lock) for context.
 
 Per pullsync request: one tracker update, three histogram observations and one
 clock read around `makeOffer`. A request already makes at least one stream
@@ -412,7 +451,7 @@ If the measurement shows that a bound is too small (the dropped counters grow
 on ordinary nodes), the follow-up is a larger constant or, if nodes differ
 widely, a setting with its own issue, measured first as rule 8 requires.
 
-The memory these counters use (up to about 9.3 MB, part 4) is always on and,
+The memory these counters use (up to about 14.8 MB, part 4) is always on and,
 because Go maps do not shrink, stays allocated once reached until the node
 restarts. It costs other nodes nothing.
 
@@ -464,13 +503,32 @@ restarts. It costs other nodes nothing.
 9. **`ReserveContains`:** true for a stored chunk, false otherwise, false and no
    error without a reserve, and it returns while every `reserve-has-concurrency`
    slot is held (so it does not share pullsync's bound).
-10. **Memory and cost:** the fill test and the benchmarks of part 4 and part 5.
+10. **Memory and cost:** the fill test and the sweep benchmark of part 4, and
+    the handler and `ReserveContains` benchmarks of part 5, each with its
+    gate.
 
 Each new test is mutation-checked: remove the increment, the window check, the
 bound check or the sweep, and the test must fail with a message, not a
 timeout.
 
 ### Real nodes (3 days)
+
+**What is not available per peer.** Range repeats come in two forms only: per
+(peer, range), as the histogram and the exact maximum of the summary line,
+and per peer for the five peers with the most repeats in each report. There
+is no distribution of range repeats per peer over all peers, because a peer
+cannot be a metric label and logging every peer would not be rate limited.
+That is enough for #971: it limits repeated identical requests, which is the
+(peer, range) unit the histogram measures exactly, and the top five show
+whether the repeats come from a few peers or from many.
+
+**One-hour check before the run.** The pullsync bound depends on the reserve's
+arrival rate, which is not known (Design, part 4). Before the 3-day run, run
+the build on `bench-1` for one hour and read the `requests` field of the
+pullsync Info lines divided by `span`, which gives requests per second for
+the busiest peers, and the two dropped counters. If any dropped counter is
+above zero, or the busiest peer starts more than 7 requests per second, the
+bounds are revisited before the 3-day run, so that the run is not wasted.
 
 Run the build for three days on `bench-1` and on `mainnet-canary`, both with
 the same configuration as before the deploy. The counters do not change what
@@ -489,10 +547,10 @@ triggered, but `mainnet-canary` stays unstaked as that playbook requires.
 | Offered and wanted per request | the two pullsync histograms | p50, p99, maximum, and the share of requests with nothing wanted |
 | Offer wait | `bee_pullsync_offer_build_seconds` | p50, p99 |
 | Range repeats | `bee_pullsync_requests_same_range_total` and `bee_pullsync_range_repeats_per_peer_range`; the exact maximum from `max_repeats_per_peer_range` in the pullsync summary line | rate; p50, p99 per peer and range from the histogram; maximum from the summary lines |
-| Range repeats per peer | the pullsync Info line | the five highest per 10-minute window, maximum over the 3 days |
+| Range repeats per peer | the pullsync Info line | the five highest per report, normalised by `span`, maximum over the 3 days |
 | Inbound stream high water | `bee_libp2p_inbound_streams_per_peer_high_water` (#638), scraped every 15 s | `max_over_time` per day and over the 3 days |
 | Tracker overflow | the two dropped counters | total; any value above zero is reported with the time it happened |
-| Memory | process resident memory before and after the deploy | difference, against the 9.3 MB estimate |
+| Memory | process resident memory before and after the deploy | difference, against the 14.8 MB estimate |
 
 Counters and histograms are sampled every 15 minutes, which loses nothing
 while the node runs because they only grow; rates are given per day with the
