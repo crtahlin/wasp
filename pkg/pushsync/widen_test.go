@@ -65,6 +65,9 @@ type widenForwarder struct {
 	// unless set.
 	po   int
 	acct accounting.Interface
+	// skippedErr is what the forwarder's search answers once the storer is
+	// skipped; ErrWantSelf unless set.
+	skippedErr error
 }
 
 // widenSetup is an origin, a forwarder and a storer within the chunk's AOR.
@@ -136,6 +139,9 @@ func newWidenSetup(t *testing.T, fw widenForwarder, closest func(storer swarm.Ad
 	var driver topology.Driver = mock.NewTopologyDriver(
 		mock.WithClosestPeerFunc(func(_ swarm.Address, wantSelf bool, filter topology.Select, skipPeers ...swarm.Address) (swarm.Address, error) {
 			if swarm.ContainsAddress(skipPeers, storer) {
+				if fw.skippedErr != nil {
+					return swarm.ZeroAddress, fw.skippedErr
+				}
 				return swarm.ZeroAddress, topology.ErrWantSelf
 			}
 			return closest(storer, wantSelf, filter, skipPeers...)
@@ -227,10 +233,34 @@ func TestWidenOnWantSelfUnhealthyCloserPeer(t *testing.T) {
 	t.Run("setting on forwards to the closer peer", func(t *testing.T) {
 		t.Parallel()
 
-		s := newWidenSetup(t, widenForwarder{widen: true}, unhealthyCloser)
+		var (
+			mu          sync.Mutex
+			widenedSelf []bool
+		)
+		s := newWidenSetup(t, widenForwarder{widen: true}, func(storer swarm.Address, wantSelf bool, filter topology.Select, skip ...swarm.Address) (swarm.Address, error) {
+			if filter.Reachable && !filter.Healthy {
+				mu.Lock()
+				widenedSelf = append(widenedSelf, wantSelf)
+				mu.Unlock()
+			}
+			return unhealthyCloser(storer, wantSelf, filter, skip...)
+		})
 		s.push(t)
 		s.wantStoredAt(t, true)
 		s.wantCounters(t, 0, 0, 1, 0)
+
+		// the widened search must still include the forwarder itself, so
+		// it only returns a peer closer than the forwarder
+		mu.Lock()
+		defer mu.Unlock()
+		if len(widenedSelf) == 0 {
+			t.Fatal("no widened search")
+		}
+		for _, self := range widenedSelf {
+			if !self {
+				t.Fatal("widened search left the forwarder itself out")
+			}
+		}
 	})
 }
 
@@ -441,6 +471,24 @@ func TestWantSelfStoredOnlyOnSuccess(t *testing.T) {
 	})
 	if _, err := s.origin.PushChunkToClosest(context.Background(), s.chunk); err == nil {
 		t.Fatal("got no error, want the forwarder's store to fail")
+	}
+	s.wantCounters(t, 0, 0, 0, 0)
+}
+
+// TestWantSelfOverdraftOtherError: a search that fails with an error other
+// than ErrWantSelf while closer peers are skipped for overdraft is not
+// counted as an overdraft want self (#979).
+func TestWantSelfOverdraftOtherError(t *testing.T) {
+	t.Parallel()
+
+	acct := accountingmock.NewAccounting(accountingmock.WithPrepareCreditFunc(func(swarm.Address, uint64, bool) (accounting.Action, error) {
+		return nil, errOverdraft
+	}))
+	s := newWidenSetup(t, widenForwarder{acct: acct, skippedErr: errors.New("search failed")}, func(storer swarm.Address, _ bool, _ topology.Select, _ ...swarm.Address) (swarm.Address, error) {
+		return storer, nil
+	})
+	if _, err := s.origin.PushChunkToClosest(context.Background(), s.chunk); err == nil {
+		t.Fatal("got no error, want the forwarder's search error")
 	}
 	s.wantCounters(t, 0, 0, 0, 0)
 }
