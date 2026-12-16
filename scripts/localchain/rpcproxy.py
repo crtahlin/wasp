@@ -18,6 +18,11 @@ CONTROL is a JSON file read again whenever it changes:
   {"mode": "nocall-silent", "hold": S}
                                       eth_call gets no answer for S seconds
                                       (default 60), then the connection closes
+
+Every eth_sendRawTransaction passed on, in any mode, is written to LOG as
+one line: "<unix time> sent" with the transaction hash the upstream
+answered (or its error), the nonce, the target, the method selector and,
+for a commit(bytes32,uint64), its round argument.
 """
 import json
 import os
@@ -58,6 +63,66 @@ class Control:
             except (OSError, ValueError):
                 pass
             return dict(self.value)
+
+
+SEL_COMMIT = "0x5838d673"  # commit(bytes32,uint64)
+
+
+def rlp_item(b, i):
+    """Decodes the RLP item at offset i: (value, next offset). A value is
+    bytes, or a list of values."""
+    p = b[i]
+    if p < 0x80:
+        return b[i:i + 1], i + 1
+    if p < 0xb8:
+        n = p - 0x80
+        return b[i + 1:i + 1 + n], i + 1 + n
+    if p < 0xc0:
+        ln = p - 0xb7
+        n = int.from_bytes(b[i + 1:i + 1 + ln], "big")
+        return b[i + 1 + ln:i + 1 + ln + n], i + 1 + ln + n
+    if p < 0xf8:
+        n, start = p - 0xc0, i + 1
+    else:
+        ln = p - 0xf7
+        n, start = int.from_bytes(b[i + 1:i + 1 + ln], "big"), i + 1 + ln
+    out, j = [], start
+    while j < start + n:
+        v, j = rlp_item(b, j)
+        out.append(v)
+    return out, start + n
+
+
+def decode_raw_tx(raw):
+    """Nonce, target and input of a signed transaction (legacy, EIP-2930 or
+    EIP-1559) given as 0x hex. No signature check."""
+    b = bytes.fromhex(raw[2:] if raw.startswith("0x") else raw)
+    if b and b[0] < 0x7f:  # typed: the type byte, then the RLP list
+        fields, _ = rlp_item(b, 1)
+        nonce_i, to_i, data_i = (1, 5, 7) if b[0] == 2 else (1, 4, 6)
+    else:
+        fields, _ = rlp_item(b, 0)
+        nonce_i, to_i, data_i = 0, 3, 5
+    nonce = int.from_bytes(fields[nonce_i], "big")
+    to = "0x" + fields[to_i].hex() if fields[to_i] else ""
+    return nonce, to, "0x" + fields[data_i].hex()
+
+
+def sent_line(raw, resp):
+    """The LOG line of a passed-on eth_sendRawTransaction."""
+    try:
+        nonce, to, data = decode_raw_tx(raw)
+    except (ValueError, IndexError, TypeError):
+        nonce, to, data = "?", "?", ""
+    sel = data[:10]
+    rnd = ""
+    if sel == SEL_COMMIT and len(data) >= 10 + 128:
+        rnd = str(int(data[10 + 64:10 + 128], 16))
+    if "error" in resp:
+        res = "error:" + str(resp["error"].get("message", "")).replace(" ", "_")
+    else:
+        res = str(resp.get("result"))
+    return f"{time.time():.3f} sent hash={res} nonce={nonce} to={to} selector={sel} round={rnd}\n"
 
 
 def error(req_id, message, code=-32000):
@@ -165,7 +230,11 @@ class Proxy:
         m = req.get("method")
         if mode == "lag":
             h = max(0, self.real_head() - int(ctl.get("lag", 0)))
-            return apply_lag(req, h, self.forward)
+            resp = apply_lag(req, h, self.forward)
+            if m == "eth_sendRawTransaction":
+                p = req.get("params") or [""]
+                self.log.write(sent_line(p[0] if p else "", resp))
+            return resp
         if mode == "nocall-error" and m == "eth_call":
             self.log.write(f"{time.time():.3f} refused eth_call\n")
             return error(req.get("id"), "localchain proxy: eth_call refused", -32603)
@@ -173,7 +242,11 @@ class Proxy:
             self.log.write(f"{time.time():.3f} held eth_call\n")
             time.sleep(float(ctl.get("hold", 60)))
             return None
-        return self.forward(req)
+        resp = self.forward(req)
+        if m == "eth_sendRawTransaction":
+            p = req.get("params") or [""]
+            self.log.write(sent_line(p[0] if p else "", resp))
+        return resp
 
 
 def make_handler(proxy):

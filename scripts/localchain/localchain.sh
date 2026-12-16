@@ -13,6 +13,15 @@
 #                    stepback NAME | lag NODE N | nocall NODE [silent] |
 #                    pass NODE | blocktime SECONDS
 #   wait-round R     return once the contract round is at least R
+#   wait-block B     return once the head is at least B
+#   node stop NODE   stop one node (SIGTERM, as the other commands do)
+#   node start NODE [--resync] [--reset-nonce-floor]
+#                    start one node again, with those start options for
+#                    this start only, and connect it to the others
+#   anchor [BLOCK]   currentRoundAnchor() at BLOCK (default the head), also
+#                    written to faults.log
+#   lottery NODE off|on
+#                    PATCH /redistributionstate on that node
 #   report           scan the chain and write rounds.tsv and summary.md
 #   down             stop everything this run started
 #   selftest         chain-only checks: block rate, contract round length,
@@ -360,7 +369,7 @@ bins = sys.argv[6:]
 def describe(path):
     version = subprocess.run([path, "version"], capture_output=True, text=True).stdout.strip()
     return {"version": version, "commit": version.split("-")[-1].split(" ")[0],
-            "sha256": hashlib.sha256(open(path, "rb").read()).hexdigest()[:16]}
+            "sha256": hashlib.sha256(open(path, "rb").read()).hexdigest()[:16], "path": path}
 
 m = json.load(open(r + "/run.json"))
 m["node_block_time"] = nbt if nbt == "unset" else int(nbt)
@@ -511,7 +520,7 @@ cmd_fault() {
 		stop_pid "$R/chain/anvil.pid" INT 30
 		BT=$(json_get "$R/run.json" block_time)
 		start_anvil "$R" "$f"
-		echo "step back: $before -> $("$PY" "$HERE/chainctl.py" head "$URL" "$len")" | tee -a "$R/faults.log"
+		echo "$(date -u +%FT%TZ) step back: $before -> $("$PY" "$HERE/chainctl.py" head "$URL" "$len")" | tee -a "$R/faults.log"
 		;;
 	lag) set_proxy "$R" "${1:?node}" "{\"mode\": \"lag\", \"lag\": ${2:?blocks}}" ;;
 	nocall)
@@ -532,6 +541,85 @@ cmd_wait_round() {
 	R=$(run_dir)
 	len=$(json_get "$R/run.json" round_length)
 	"$PY" "$HERE/chainctl.py" wait-block "$URL" $((${1:?round} * len))
+}
+
+cmd_wait_block() {
+	"$PY" "$HERE/chainctl.py" wait-block "$URL" "${1:?block}"
+}
+
+# run_node_bin RUN INDEX: the binary of node INDEX: LC_BIN_N<INDEX> or
+# LC_BIN when set, otherwise the one the run started it with.
+run_node_bin() {
+	local v=LC_BIN_N$2
+	if [ -n "${!v:-${LC_BIN:-}}" ]; then
+		echo "${!v:-${LC_BIN:-}}"
+		return
+	fi
+	"$PY" -c 'import json,sys; print(json.load(open(sys.argv[1]))["node_binaries"]["n" + sys.argv[2]]["path"])' "$1/run.json" "$2"
+}
+
+cmd_node() {
+	local R act node i nd flags=() f
+	R=$(run_dir)
+	act=${1:?stop or start}
+	node=${2:?node}
+	i=${node#n}
+	nd=$R/nodes/$node
+	[ -f "$nd/bee.yaml" ] || die "no node $node in $R"
+	case $act in
+	stop)
+		stop_pid "$nd/bee.pid" TERM 60
+		echo "$(date -u +%FT%TZ) $node stopped" >>"$R/faults.log"
+		echo "$node stopped"
+		;;
+	start)
+		alive "$nd/bee.pid" && die "$node is running"
+		shift 2
+		for f in "$@"; do
+			case $f in
+			--resync) flags+=(--resync) ;;
+			--reset-nonce-floor) flags+=(--transaction-reset-nonce-floor) ;;
+			*) die "unknown start option $f" ;;
+			esac
+		done
+		local bin
+		bin=$(run_node_bin "$R" "$i")
+		[ -x "$bin" ] || die "binary for $node is not executable: $bin"
+		bg "$nd/bee.pid" "$nd/bee.log" "$bin" start --config "$nd/bee.yaml" ${flags[@]+"${flags[@]}"}
+		echo "$(date -u +%FT%TZ) $node started ${flags[*]-}" >>"$R/faults.log"
+		wait_api "$i" 120
+		api "$i" "/loggers/$(printf node/storageincentives | base64 | tr '+/' '-_')/debug" -X PUT >/dev/null || echo "$node: could not raise the storageincentives log level"
+		local j under
+		for j in $(span 1 "$N"); do
+			[ "$j" = "$i" ] && continue
+			[ -f "$R/nodes/n$j/bee.yaml" ] || continue
+			under=$(api "$j" /addresses 2>/dev/null | "$PY" -c 'import json,sys; print([a for a in json.load(sys.stdin)["underlay"] if a.startswith("/ip4/127.0.0.1/")][0])' 2>/dev/null || true)
+			[ -n "$under" ] && api "$i" "/connect$under" -X POST >/dev/null 2>&1 || true
+		done
+		echo "$node started ${flags[*]-}"
+		;;
+	*) die "node stop|start NODE" ;;
+	esac
+}
+
+cmd_anchor() {
+	local R
+	R=$(run_dir)
+	"$PY" "$HERE/chainctl.py" anchor "$URL" "$R" ${1:+"$1"} | tee -a "$R/faults.log"
+}
+
+cmd_lottery() {
+	local R node i v
+	R=$(run_dir)
+	node=${1:?node}
+	i=${node#n}
+	case ${2:?off or on} in
+	off) v=false ;;
+	on) v=true ;;
+	*) die "lottery NODE off|on" ;;
+	esac
+	api "$i" /redistributionstate -X PATCH -H "Content-Type: application/json" -d "{\"enabled\": $v}" >/dev/null || die "PATCH /redistributionstate on $node failed"
+	echo "$(date -u +%FT%TZ) $node lottery $2" | tee -a "$R/faults.log"
 }
 
 cmd_report() {
@@ -611,11 +699,18 @@ fault)
 	cmd_fault "$@"
 	;;
 wait-round) cmd_wait_round "${2:-}" ;;
+wait-block) cmd_wait_block "${2:-}" ;;
+node)
+	shift
+	cmd_node "$@"
+	;;
+anchor) cmd_anchor "${2:-}" ;;
+lottery) cmd_lottery "${2:-}" "${3:-}" ;;
 report) cmd_report ;;
 down) cmd_down ;;
 selftest) cmd_selftest ;;
 *)
-	sed -n '2,38p' "$0"
+	sed -n '2,48p' "$0"
 	exit 2
 	;;
 esac
