@@ -321,6 +321,15 @@ func TestWantSelfStoredDepth(t *testing.T) {
 		s.wantCounters(t, 0, 1, 0, 0)
 	})
 
+	t.Run("exactly at the committed depth on a node that is not reachable is inside", func(t *testing.T) {
+		t.Parallel()
+
+		s := newWidenSetup(t, widenForwarder{unreachable: true, po: widenRadius}, noCloser)
+		s.push(t)
+		s.wantStoredAt(t, false)
+		s.wantCounters(t, 0, 1, 0, 0)
+	})
+
 	t.Run("within the radius but below the committed depth is outside", func(t *testing.T) {
 		t.Parallel()
 
