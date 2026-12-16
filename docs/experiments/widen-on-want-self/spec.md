@@ -346,7 +346,8 @@ In `pkg/pushsync`, with the topology mock. The mock gains
 
 1. **Forwarder, closer peer reachable but unhealthy.** Setting off: the
    forwarder stores the chunk itself, `want_self_stored{depth="outside"}`
-   is 1. Setting on: only the storer has it, `want_self_widened` is 1.
+   is 1. Setting on: only the storer has it, `want_self_widened` is 1, and
+   the widened reachable search still includes the forwarder itself.
 2. **Closer peer unreachable.** Only the unfiltered search would find it.
    Setting on: the forwarder stores the chunk itself and asks exactly the
    healthy and the reachable search, never the unfiltered one.
@@ -356,12 +357,11 @@ In `pkg/pushsync`, with the topology mock. The mock gains
    are the same with either setting, and nothing is counted as widened.
 5. **Depth label.** A want-self store within the committed depth on a node
    that is not reachable counts as `inside`, also at a proximity exactly
-   equal to the committed depth; a chunk within the lowered
-   radius but below the committed depth of a doubling node counts as
-   `outside`.
+   equal to the committed depth; a chunk within the lowered radius but below
+   the committed depth of a doubling node counts as `outside`.
 6. **Overdraft.** With credit to the closer peer refused, the forwarder
    stores the chunk itself and `want_self_overdraft` is 1, with either
-   setting.
+   setting. A search that then fails with another error is not counted.
 7. **Failed store.** A want-self store that fails before its receipt is sent
    is not counted.
 8. **Peers gone between the two searches.** The reachable search returns
@@ -369,11 +369,16 @@ In `pkg/pushsync`, with the topology mock. The mock gains
    the chunk and `want_self_stored` grows.
 9. **Mutation checks**, each failing a test with a message: widening only on
    `ErrNotFound`; widening regardless of the setting; widening to the
-   unfiltered search on want self; returning the reachable search's
+   unfiltered search on want self; the widened search without the node
+   itself (`includeSelf` false); returning the reachable search's
    `ErrNotFound` instead of the original `ErrWantSelf`; the depth label
    taken against the radius instead of the committed depth; `<` replaced by
-   `<=` in the depth label; counting before
-   the store result; no overdraft count.
+   `<=` in the depth label; counting before the store result; no overdraft
+   count; counting overdraft for an error other than `ErrWantSelf`.
+
+The wiring of the setting in `pkg/node` (`SetWidenOnWantSelf` after
+`pushsync.New`) has no test of its own; a `NewBee` test is out of scope and
+is left to a follow-up issue.
 
 In `cmd/bee/cmd`: the setting is off by default and is read from the config
 file, the environment and the flag.
