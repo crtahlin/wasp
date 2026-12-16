@@ -47,11 +47,9 @@ func TestMemoryFillAndChurn(t *testing.T) {
 	base := heapInUse()
 	tr := New(Options{Now: func() time.Time { return now }})
 
-	fill := func(cycle int) {
-		for i := range DefaultBound {
-			tr.Observe(peer, fillKey(cycle, i))
-		}
-	}
+	// With 16 shards, keys spread unevenly, so filling every shard takes
+	// more than 65,536 keys; the extra ones are dropped.
+	fill := func(cycle int) { fillAll(t, tr, peer, cycle) }
 
 	fill(0)
 	if n := tr.Len(); n != DefaultBound {

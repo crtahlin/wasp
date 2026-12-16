@@ -69,6 +69,20 @@ func newTracker(c *clock, o *observed, bound int) *repeatwatch.Tracker {
 	})
 }
 
+// newSingleShard returns a tracker with one shard, for the tests of the
+// sweep and the bound, whose assertions count entries over the whole
+// tracker. With several shards a sweep and a bound apply per shard; see
+// TestShardFillsAndDropsIndependently.
+func newSingleShard(c *clock, o *observed, bound int) *repeatwatch.Tracker {
+	return repeatwatch.New(repeatwatch.Options{
+		Bound:          bound,
+		Shards:         1,
+		Now:            c.Now,
+		ObserveRepeats: o.observe,
+		Dropped:        o.drop,
+	})
+}
+
 func key(i int) (k repeatwatch.Key) {
 	binary.BigEndian.PutUint64(k[:8], uint64(i))
 	return k
@@ -134,7 +148,7 @@ func TestSweepRemovesExpired(t *testing.T) {
 	t.Parallel()
 
 	c, o := newClock(), &observed{}
-	tr := newTracker(c, o, 0)
+	tr := newSingleShard(c, o, 0)
 
 	tr.Observe(peer(0), key(1))
 	tr.Observe(peer(0), key(1))
@@ -166,6 +180,7 @@ func TestSweepRateLimited(t *testing.T) {
 	c, o := newClock(), &observed{}
 	tr := repeatwatch.New(repeatwatch.Options{
 		Window:         time.Minute,
+		Shards:         1,
 		Now:            c.Now,
 		ObserveRepeats: o.observe,
 	})
@@ -195,7 +210,7 @@ func TestBound(t *testing.T) {
 	t.Parallel()
 
 	c, o := newClock(), &observed{}
-	tr := newTracker(c, o, 4)
+	tr := newSingleShard(c, o, 4)
 
 	for i := range 6 {
 		tr.Observe(peer(0), key(i))
@@ -385,5 +400,83 @@ func TestReportTieBrokenByExtra(t *testing.T) {
 		if !r.Top[0].Peer.Equal(peer(trial % 2)) {
 			t.Fatalf("trial %d: rank 1 is %s, want the peer with the extra count %s", trial, r.Top[0].Peer, peer(trial%2))
 		}
+	}
+}
+
+// TestConcurrentObserve runs many goroutines against one tracker, with
+// reports taken concurrently, under -race. Each goroutine sends its own keys
+// twice, so every second event is a repeat, and every event is counted in
+// exactly one report.
+func TestConcurrentObserve(t *testing.T) {
+	t.Parallel()
+
+	const (
+		workers = 16
+		keys    = 500
+	)
+	c, o := newClock(), &observed{}
+	// A long window keeps every second event a repeat; a short report
+	// interval makes reports happen while the workers run.
+	tr := repeatwatch.New(repeatwatch.Options{
+		Window:         time.Hour,
+		ReportInterval: time.Second,
+		Now:            c.Now,
+		ObserveRepeats: o.observe,
+		Dropped:        o.drop,
+	})
+
+	var (
+		wg      sync.WaitGroup
+		mu      sync.Mutex
+		repeats int
+		events  uint64
+		reports int
+	)
+	collect := func(r *repeatwatch.Report) {
+		if r == nil {
+			return
+		}
+		mu.Lock()
+		events += r.Events
+		reports++
+		mu.Unlock()
+	}
+	for w := range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			n := 0
+			for i := range keys {
+				k := key(w*keys + i)
+				for range 2 {
+					rep, r := tr.Observe(peer(w), k)
+					if rep {
+						n++
+					}
+					collect(r)
+					tr.AddExtra(peer(w))
+				}
+				if i%100 == 0 {
+					c.Add(time.Second)
+				}
+			}
+			mu.Lock()
+			repeats += n
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
+	c.Add(time.Second)
+	_, r := tr.Observe(peer(workers), key(1<<30))
+	collect(r)
+
+	if repeats != workers*keys {
+		t.Fatalf("%d repeats, want %d", repeats, workers*keys)
+	}
+	if reports < 2 {
+		t.Fatalf("%d reports, want several taken while the workers ran", reports)
+	}
+	if want := uint64(workers*keys*2 + 1); events != want {
+		t.Fatalf("reports counted %d events, want %d (each exactly once)", events, want)
 	}
 }

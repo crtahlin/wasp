@@ -3,13 +3,20 @@
 // license that can be found in the LICENSE file.
 
 // Package repeatwatch counts repeats of the same event from the same peer
-// within a fixed window, in a map with a hard bound, and collects per-peer
+// within a fixed window, in maps with a hard bound, and collects per-peer
 // counts for a rate-limited report. It only counts: nothing it returns is
 // meant to change what a protocol handler answers (wasp #967).
+//
+// The entries are split into shards by key, each with its own lock, map,
+// bound and sweep, so that concurrent handlers rarely wait for each other.
+// The per-peer counts are split into shards by peer, with one bound over
+// all of them.
 package repeatwatch
 
 import (
+	"hash/maphash"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ethersphere/bee/v2/pkg/swarm"
@@ -19,11 +26,14 @@ const (
 	// DefaultWindow is how long after its first occurrence an event counts
 	// as a repeat. It matches pushsync's skiplistDur.
 	DefaultWindow = 5 * time.Minute
-	// DefaultSweepInterval is the shortest time between two sweeps of
-	// expired entries.
+	// DefaultSweepInterval is the shortest time between two sweeps of one
+	// shard.
 	DefaultSweepInterval = 30 * time.Second
-	// DefaultBound is the most entries a tracker holds.
+	// DefaultBound is the most entries a tracker holds, over all shards.
 	DefaultBound = 65536
+	// DefaultShards is the number of shards. Each holds Bound / Shards
+	// entries.
+	DefaultShards = 16
 	// DefaultReportInterval is the shortest time between two reports.
 	DefaultReportInterval = 10 * time.Minute
 	// DefaultPeerBound is the most peers one report counts.
@@ -41,15 +51,18 @@ type Options struct {
 	Window         time.Duration
 	SweepInterval  time.Duration
 	ReportInterval time.Duration
-	Bound          int
-	PeerBound      int
+	// Bound is the most entries over all shards; each shard holds
+	// Bound / Shards (at least one).
+	Bound     int
+	Shards    int
+	PeerBound int
 	// Now is the clock. Tests inject one; nil means time.Now.
 	Now func() time.Time
 	// ObserveRepeats receives the repeat count of every entry when it
 	// leaves the tracker, or is reset in place after its window.
 	ObserveRepeats func(repeats uint32)
 	// Dropped is called for an event that could not be tracked because
-	// the tracker was full.
+	// its shard was full.
 	Dropped func()
 }
 
@@ -93,17 +106,34 @@ type Report struct {
 	Top []PeerReport
 }
 
-// Tracker counts repeats. It is safe for concurrent use.
-type Tracker struct {
-	o Options
-
+// entryShard holds the entries of the keys that hash to it.
+type entryShard struct {
 	mu         sync.Mutex
 	entries    map[Key]entry
 	lastSweep  int64
-	peers      map[[swarm.HashSize]byte]peerCounts
-	lastReport int64
 	maxRepeats uint32
-	events     uint64
+}
+
+// peerShard holds the per-peer counts of the peers that hash to it.
+type peerShard struct {
+	mu    sync.Mutex
+	peers map[[swarm.HashSize]byte]peerCounts
+}
+
+// Tracker counts repeats. It is safe for concurrent use.
+type Tracker struct {
+	o          Options
+	shardBound int
+	seed       maphash.Seed
+
+	entries []entryShard
+	peers   []peerShard
+
+	// peerCount is the number of peers over all peer shards, held at or
+	// below PeerBound.
+	peerCount  atomic.Int64
+	events     atomic.Uint64
+	lastReport atomic.Int64
 }
 
 // New returns a Tracker.
@@ -120,6 +150,9 @@ func New(o Options) *Tracker {
 	if o.Bound <= 0 {
 		o.Bound = DefaultBound
 	}
+	if o.Shards <= 0 {
+		o.Shards = DefaultShards
+	}
 	if o.PeerBound <= 0 {
 		o.PeerBound = DefaultPeerBound
 	}
@@ -133,13 +166,20 @@ func New(o Options) *Tracker {
 		o.Dropped = func() {}
 	}
 	now := o.Now().UnixNano()
-	return &Tracker{
+	t := &Tracker{
 		o:          o,
-		entries:    make(map[Key]entry),
-		lastSweep:  now,
-		peers:      make(map[[swarm.HashSize]byte]peerCounts),
-		lastReport: now,
+		shardBound: max(1, o.Bound/o.Shards),
+		seed:       maphash.MakeSeed(),
+		entries:    make([]entryShard, o.Shards),
+		peers:      make([]peerShard, o.Shards),
 	}
+	for i := range t.entries {
+		t.entries[i].entries = make(map[Key]entry)
+		t.entries[i].lastSweep = now
+		t.peers[i].peers = make(map[[swarm.HashSize]byte]peerCounts)
+	}
+	t.lastReport.Store(now)
+	return t
 }
 
 func peerKey(peer swarm.Address) (k [swarm.HashSize]byte) {
@@ -147,131 +187,173 @@ func peerKey(peer swarm.Address) (k [swarm.HashSize]byte) {
 	return k
 }
 
+func (t *Tracker) entryShard(k *Key) *entryShard {
+	return &t.entries[maphash.Bytes(t.seed, k[:])%uint64(len(t.entries))]
+}
+
+func (t *Tracker) peerShard(pk *[swarm.HashSize]byte) *peerShard {
+	return &t.peers[maphash.Bytes(t.seed, pk[:])%uint64(len(t.peers))]
+}
+
 // Observe records one event with key k from peer. It reports whether the
 // event repeats one seen within the window. When the report interval has
-// passed since the previous report, it also returns a report of the span,
-// built under the lock and returned after it is released, so that the
-// caller can log it without blocking other callers; otherwise it returns
-// nil.
+// passed since the previous report, one caller also gets a report of the
+// span, built under the shard locks and returned after they are released,
+// so that the caller can log it without blocking other callers; every
+// other call returns nil.
 func (t *Tracker) Observe(peer swarm.Address, k Key) (repeat bool, r *Report) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-
 	now := t.o.Now().UnixNano()
+	repeat = t.observeEntry(&k, now)
+
+	t.events.Add(1)
+	pk := peerKey(peer)
+	ps := t.peerShard(&pk)
+	ps.mu.Lock()
+	pc, ok := ps.peers[pk]
+	if ok || t.reservePeer() {
+		pc.events++
+		if repeat {
+			pc.repeats++
+		}
+		ps.peers[pk] = pc
+	}
+	ps.mu.Unlock()
+
+	last := t.lastReport.Load()
+	if now-last >= t.o.ReportInterval.Nanoseconds() && t.lastReport.CompareAndSwap(last, now) {
+		r = t.report(now, last)
+	}
+	return repeat, r
+}
+
+// observeEntry applies the rule per event to the entry of k in its shard.
+func (t *Tracker) observeEntry(k *Key, now int64) (repeat bool) {
+	s := t.entryShard(k)
 	window := t.o.Window.Nanoseconds()
 
-	t.events++
-	pk := peerKey(peer)
-	pc, counted := t.peers[pk]
-	if !counted && len(t.peers) < t.o.PeerBound {
-		counted = true
-	}
-	if counted {
-		pc.events++
-	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
-	e, ok := t.entries[k]
+	e, ok := s.entries[*k]
 	switch {
 	case ok && now-e.first < window:
 		if e.repeats < ^uint32(0) {
 			e.repeats++
 		}
-		t.entries[k] = e
-		if e.repeats > t.maxRepeats {
-			t.maxRepeats = e.repeats
+		s.entries[*k] = e
+		if e.repeats > s.maxRepeats {
+			s.maxRepeats = e.repeats
 		}
-		if counted {
-			pc.repeats++
-		}
-		repeat = true
+		return true
 	case ok:
 		// Expired but not swept yet: observe the old count before the
 		// reset, so a peer that keeps repeating is still seen.
 		t.o.ObserveRepeats(e.repeats)
-		t.entries[k] = entry{first: now}
+		s.entries[*k] = entry{first: now}
 	default:
-		if now-t.lastSweep >= t.o.SweepInterval.Nanoseconds() {
-			t.sweep(now)
+		if now-s.lastSweep >= t.o.SweepInterval.Nanoseconds() {
+			t.sweep(s, now)
 		}
-		if len(t.entries) >= t.o.Bound {
+		if len(s.entries) >= t.shardBound {
 			t.o.Dropped()
 		} else {
-			t.entries[k] = entry{first: now}
+			s.entries[*k] = entry{first: now}
 		}
 	}
-	if counted {
-		t.peers[pk] = pc
-	}
+	return false
+}
 
-	if now-t.lastReport >= t.o.ReportInterval.Nanoseconds() {
-		r = t.report(now)
+// reservePeer takes a place for a new peer under the peer bound. It must be
+// called with the peer's shard lock held.
+func (t *Tracker) reservePeer() bool {
+	if t.peerCount.Add(1) > int64(t.o.PeerBound) {
+		t.peerCount.Add(-1)
+		return false
 	}
-	return repeat, r
+	return true
 }
 
 // AddExtra adds one to the peer's second count in the current report span.
 // pushsync uses it for deliveries already in the reserve.
 func (t *Tracker) AddExtra(peer swarm.Address) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-
 	pk := peerKey(peer)
-	pc, ok := t.peers[pk]
-	if !ok && len(t.peers) >= t.o.PeerBound {
+	ps := t.peerShard(&pk)
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+
+	pc, ok := ps.peers[pk]
+	if !ok && !t.reservePeer() {
 		return
 	}
 	pc.extra++
-	t.peers[pk] = pc
+	ps.peers[pk] = pc
 }
 
-// Len returns the number of tracked entries.
+// Len returns the number of tracked entries over all shards.
 func (t *Tracker) Len() int {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return len(t.entries)
+	n := 0
+	for i := range t.entries {
+		s := &t.entries[i]
+		s.mu.Lock()
+		n += len(s.entries)
+		s.mu.Unlock()
+	}
+	return n
 }
 
-// sweep deletes every entry older than the window and observes its count.
-// It must be called with the lock held.
-func (t *Tracker) sweep(now int64) {
+// ShardBound returns the most entries one shard holds.
+func (t *Tracker) ShardBound() int { return t.shardBound }
+
+// sweep deletes every entry of the shard older than the window and
+// observes its count. It must be called with the shard lock held.
+func (t *Tracker) sweep(s *entryShard, now int64) {
 	window := t.o.Window.Nanoseconds()
-	for k, e := range t.entries {
+	for k, e := range s.entries {
 		if now-e.first >= window {
 			t.o.ObserveRepeats(e.repeats)
-			delete(t.entries, k)
+			delete(s.entries, k)
 		}
 	}
-	t.lastSweep = now
+	s.lastSweep = now
 }
 
-// report builds the report of the span ending now and starts a new span.
-// It must be called with the lock held.
-func (t *Tracker) report(now int64) *Report {
+// report builds the report of the span from last to now and starts a new
+// span. Each shard is read and cleared under its own lock, one at a time;
+// an event that lands in a shard already read counts in the next span.
+func (t *Tracker) report(now, last int64) *Report {
 	r := &Report{
-		Span:       time.Duration(now - t.lastReport),
-		MaxRepeats: t.maxRepeats,
-		Events:     t.events,
+		Span:   time.Duration(now - last),
+		Events: t.events.Swap(0),
+	}
+	for i := range t.entries {
+		s := &t.entries[i]
+		s.mu.Lock()
+		r.MaxRepeats = max(r.MaxRepeats, s.maxRepeats)
+		s.maxRepeats = 0
+		s.mu.Unlock()
 	}
 	top := make([]PeerReport, 0, TopPeers)
-	for pk, pc := range t.peers {
-		if pc.events > 0 {
-			r.PeersWithEvents++
-			r.MaxEventsPerPeer = max(r.MaxEventsPerPeer, pc.events)
+	for i := range t.peers {
+		ps := &t.peers[i]
+		ps.mu.Lock()
+		for pk, pc := range ps.peers {
+			if pc.events > 0 {
+				r.PeersWithEvents++
+				r.MaxEventsPerPeer = max(r.MaxEventsPerPeer, pc.events)
+			}
+			if pc.repeats > 0 {
+				r.PeersWithRepeats++
+			}
+			if pc.repeats == 0 && pc.extra == 0 {
+				continue
+			}
+			top = insertTop(top, PeerReport{Repeats: pc.repeats, Extra: pc.extra, Events: pc.events}, pk)
 		}
-		if pc.repeats > 0 {
-			r.PeersWithRepeats++
-		}
-		if pc.repeats == 0 && pc.extra == 0 {
-			continue
-		}
-		top = insertTop(top, PeerReport{Repeats: pc.repeats, Extra: pc.extra, Events: pc.events}, pk)
+		t.peerCount.Add(-int64(len(ps.peers)))
+		clear(ps.peers)
+		ps.mu.Unlock()
 	}
 	r.Top = top
-
-	clear(t.peers)
-	t.maxRepeats = 0
-	t.events = 0
-	t.lastReport = now
 	return r
 }
 

@@ -11,49 +11,63 @@ import (
 	"github.com/ethersphere/bee/v2/pkg/swarm"
 )
 
-// BenchmarkSweep times one full sweep of a tracker at its bound, the pass
-// that holds the tracker mutex. The spec gates it at 5 ms (Design, part 4).
+// fillAll inserts new keys until every shard of tr is full and returns the
+// number of keys tried.
+func fillAll(tb testing.TB, tr *Tracker, peer swarm.Address, cycle int) int {
+	tb.Helper()
+	bound := tr.shardBound * len(tr.entries)
+	i := 0
+	for tr.Len() < bound {
+		for range bound {
+			tr.Observe(peer, fillKey(cycle, i))
+			i++
+		}
+		if i > 64*bound {
+			tb.Fatalf("tracker still holds %d entries after %d keys, want %d", tr.Len(), i, bound)
+		}
+	}
+	return i
+}
+
+// BenchmarkSweep times one sweep pass of one full shard (4,096 entries),
+// the pass that holds that shard's lock. The spec gates a pass at 5 ms
+// (Design, part 4).
 //
 //   - all_expired: every entry is deleted and observed;
 //   - none_expired: every entry is read and kept.
 func BenchmarkSweep(b *testing.B) {
 	peer := swarm.NewAddress(make([]byte, swarm.HashSize))
-	observed := 0
-	newFull := func(now time.Time) *Tracker {
-		tr := New(Options{
-			Now:            func() time.Time { return now },
-			ObserveRepeats: func(uint32) { observed++ },
-		})
-		for i := range DefaultBound {
-			tr.Observe(peer, fillKey(0, i))
-		}
+	start := time.Unix(1_000_000, 0)
+	newFull := func() *Tracker {
+		tr := New(Options{Now: func() time.Time { return start }})
+		fillAll(b, tr, peer, 0)
 		return tr
 	}
-	start := time.Unix(1_000_000, 0)
 
 	b.Run("all_expired", func(b *testing.B) {
 		later := start.Add(DefaultWindow).UnixNano()
 		b.ReportAllocs()
 		for b.Loop() {
 			b.StopTimer()
-			tr := newFull(start)
+			tr := newFull()
+			s := &tr.entries[0]
 			b.StartTimer()
-			tr.mu.Lock()
-			tr.sweep(later)
-			tr.mu.Unlock()
+			s.mu.Lock()
+			tr.sweep(s, later)
+			s.mu.Unlock()
 		}
 	})
 	b.Run("none_expired", func(b *testing.B) {
-		tr := newFull(start)
+		tr := newFull()
+		s := &tr.entries[0]
 		now := start.UnixNano()
 		b.ReportAllocs()
 		for b.Loop() {
-			tr.mu.Lock()
-			tr.sweep(now)
-			tr.mu.Unlock()
+			s.mu.Lock()
+			tr.sweep(s, now)
+			s.mu.Unlock()
 		}
 	})
-	_ = observed
 }
 
 // BenchmarkObserve times one tracker update for a key that is already
