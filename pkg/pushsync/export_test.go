@@ -4,7 +4,13 @@
 
 package pushsync
 
-import "github.com/ethersphere/bee/v2/pkg/pushsync/pb"
+import (
+	"time"
+
+	"github.com/ethersphere/bee/v2/pkg/pushsync/pb"
+	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
+)
 
 var (
 	ProtocolName    = protocolName
@@ -17,3 +23,47 @@ var (
 func (ps *PushSync) CheckReceipt(receipt *pb.Receipt) error {
 	return ps.checkReceipt(receipt)
 }
+
+// SetRepeatClock replaces the repeat tracker with a new one that reads the
+// given clock, so tests can move time across the window and the report
+// interval (#967).
+func (ps *PushSync) SetRepeatClock(now func() time.Time) {
+	ps.repeats = newRepeatTracker(ps.metrics, now)
+}
+
+// DisableRepeatTracker turns the repeat tracker off, for the benchmark that
+// measures what the tracker costs (#967).
+func (ps *PushSync) DisableRepeatTracker() { ps.repeats = nil }
+
+// RepeatMetrics are the repeat counters of #967, read for tests.
+type RepeatMetrics struct {
+	Held, SamePeer, Dropped, WantSelfOutOfRadius, ReceiptsSigned float64
+	// PerPeerChunk is the number of observations of the histogram, and
+	// PerPeerChunkSum their sum.
+	PerPeerChunk, PerPeerChunkSum float64
+}
+
+// RepeatMetrics returns the repeat counters.
+func (ps *PushSync) RepeatMetrics() RepeatMetrics {
+	read := func(c prometheus.Metric) float64 {
+		var m dto.Metric
+		if err := c.Write(&m); err != nil {
+			return -1
+		}
+		return m.GetCounter().GetValue()
+	}
+	var h dto.Metric
+	_ = ps.metrics.RepeatsPerPeerChunk.Write(&h)
+	return RepeatMetrics{
+		Held:                read(ps.metrics.RepeatHeld),
+		SamePeer:            read(ps.metrics.RepeatSamePeer),
+		Dropped:             read(ps.metrics.RepeatTrackerDropped),
+		WantSelfOutOfRadius: read(ps.metrics.WantSelfOutOfRadius),
+		ReceiptsSigned:      read(ps.metrics.ReceiptsSigned),
+		PerPeerChunk:        float64(h.GetHistogram().GetSampleCount()),
+		PerPeerChunkSum:     h.GetHistogram().GetSampleSum(),
+	}
+}
+
+// IdentityAddress exposes the identity address the repeat tracker keys on.
+var IdentityAddress = identityAddress

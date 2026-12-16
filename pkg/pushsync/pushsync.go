@@ -22,6 +22,7 @@ import (
 	"github.com/ethersphere/bee/v2/pkg/postage"
 	"github.com/ethersphere/bee/v2/pkg/pricer"
 	"github.com/ethersphere/bee/v2/pkg/pushsync/pb"
+	"github.com/ethersphere/bee/v2/pkg/repeatwatch"
 	"github.com/ethersphere/bee/v2/pkg/safe"
 	"github.com/ethersphere/bee/v2/pkg/skippeers"
 	"github.com/ethersphere/bee/v2/pkg/soc"
@@ -83,6 +84,9 @@ type Storer interface {
 	// ReservePutVerified stores a chunk whose type the handler has already
 	// established with cac.Valid and soc.FromChunkValidate (#810).
 	ReservePutVerified(ctx context.Context, chunk swarm.Chunk, chunkType swarm.ChunkType) error
+	// ReserveContains reports whether the reserve holds this address,
+	// batch and stamp hash. pushsync uses it only to count repeats (#967).
+	ReserveContains(addr swarm.Address, batchID, stampHash []byte) (bool, error)
 }
 
 type PushSync struct {
@@ -112,6 +116,10 @@ type PushSync struct {
 	shallowReceiptTolerance uint8
 	capacityDoubling        uint8
 	overDraftRefreshLimiter *rate.Limiter
+
+	// repeats counts repeated deliveries per peer, chunk and stamp. It only
+	// counts; nil turns the counting off (#967).
+	repeats *repeatwatch.Tracker
 }
 
 type receiptResult struct {
@@ -173,7 +181,18 @@ func New(
 	}
 
 	ps.validStamp = ps.validStampWrapper(validStamp)
+	ps.repeats = newRepeatTracker(ps.metrics, time.Now)
 	return ps
+}
+
+// newRepeatTracker returns the tracker of repeated deliveries, feeding the
+// given metrics (#967).
+func newRepeatTracker(m metrics, now func() time.Time) *repeatwatch.Tracker {
+	return repeatwatch.New(repeatwatch.Options{
+		Now:            now,
+		ObserveRepeats: func(n uint32) { m.RepeatsPerPeerChunk.Observe(float64(n)) },
+		Dropped:        m.RepeatTrackerDropped.Inc,
+	})
 }
 
 func (s *PushSync) Protocol() p2p.ProtocolSpec {
@@ -261,19 +280,32 @@ func (ps *PushSync) handler(ctx context.Context, p p2p.Peer, stream p2p.Stream) 
 	}
 	chunk.WithStamp(stamp)
 
-	var chunkType swarm.ChunkType
+	var (
+		chunkType swarm.ChunkType
+		sch       *soc.SOC
+	)
 	if cac.Valid(chunk) {
 		chunkType = swarm.ChunkTypeContentAddressed
 		safe.Go(ps.logger, "pushsync-unwrap-chunk", func() {
 			ps.unwrap(chunk)
 		})
-	} else if sch, err := soc.FromChunkValidate(chunk); err == nil {
+	} else if s, socErr := soc.FromChunkValidate(chunk); socErr == nil {
+		sch = s
 		chunkType = swarm.ChunkTypeSingleOwner
 		ps.logger.Debug("handle gsoc", "peer_address", p.Address, "chunk_address", chunkAddress, "wrapped_chunk_address", sch.WrappedChunk().Address())
 		ps.gsocHandler(sch)
 	} else {
 		return swarm.ErrInvalidChunk
 	}
+
+	// Counting only (#967): neither the stamp hash nor the tracker decides
+	// anything below. A stamp that unmarshalled always hashes; on an error
+	// the delivery is simply not counted.
+	stampHash, hashErr := stamp.Hash()
+	if hashErr != nil {
+		stampHash = nil
+	}
+	ps.trackRepeat(p.Address, chunkAddress, sch, stampHash)
 
 	price := ps.pricer.Price(chunkAddress)
 
@@ -284,6 +316,8 @@ func (ps *PushSync) handler(ctx context.Context, p p2p.Peer, stream p2p.Stream) 
 
 	store := func(ctx context.Context) error {
 		ps.metrics.Storer.Inc()
+
+		ps.countRepeatHeld(p.Address, chunk, stampHash)
 
 		chunkToPut, err := ps.validStamp(chunk)
 		if err != nil {
@@ -313,6 +347,7 @@ func (ps *PushSync) handler(ctx context.Context, p p2p.Peer, stream p2p.Stream) 
 		if err != nil {
 			return fmt.Errorf("receipt signature: %w", err)
 		}
+		ps.metrics.ReceiptsSigned.Inc()
 
 		// return back receipt
 		debit, err := ps.accounting.PrepareDebit(ctx, p.Address, price)
@@ -347,6 +382,11 @@ func (ps *PushSync) handler(ctx context.Context, p p2p.Peer, stream p2p.Stream) 
 
 	switch receipt, err := ps.pushToClosest(ctx, chunk, false); {
 	case errors.Is(err, topology.ErrWantSelf):
+		// The storage radius, not committedDepth: a store below it is what
+		// #958 is about (#967).
+		if swarm.Proximity(ps.address.Bytes(), chunkAddress.Bytes()) < rad {
+			ps.metrics.WantSelfOutOfRadius.Inc()
+		}
 		stored, reason = true, "want self"
 		return store(ctx)
 	case err == nil:
