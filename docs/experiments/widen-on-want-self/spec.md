@@ -264,9 +264,16 @@ alternative directly:
   error, so a held chunk or a failed store is not counted. `outside` means
   the chunk's proximity to this node is below the committed depth
   (`radius + reserve-capacity-doubling`), the direct-store gate, so the
-  receipt is shallow for an origin whose radius is the network radius.
+  receipt is shallow for an origin whose radius is the network radius. On a
+  reachable node `inside` appears only when the two views of reachability
+  disagree (**code:** the handler stores within the committed depth
+  directly when `IsReachable` is true, `pushsync.go` 343, while Kademlia
+  includes the node in its own search only when its reachability is public,
+  `kademlia.go` 1516).
 - `bee_pushsync_want_self_widened_total`: with the setting on, the healthy
   search returned `ErrWantSelf` and the reachable search found a closer peer.
+  It counts searches, including retries (up to 3 per delivery), not
+  deliveries.
 - `bee_pushsync_want_self_overdraft_total`: a forwarded push ended in
   `ErrWantSelf` while closer peers were skipped for overdraft (the local skip
   list held entries that expire within the 600 ms overdraft refresh). Counted
@@ -334,9 +341,10 @@ staked node a round (**measured**, above).
 committed depth, which is what the storage lottery samples, because chunks
 there never reach `closestPeer` on a reachable node. It changes only which
 shallower chunks the node stores. The risk with it on is load: more waiting
-pushes. The risk with it off is the flood. The canary below is run on one
-staked node only, with the operator's approval, has a fixed stop rule and a
-maximum of 7 rounds after the switch.
+pushes. The risk with it off is the flood. The canary below runs in two
+stages, each only with the operator's approval: first on one staked node,
+then on every flooded node of one host, with a fixed stop rule, fixed round
+caps, and restarts only at safe moments.
 
 ## Tests
 
@@ -424,64 +432,77 @@ The pass rules below are fixed now, before any run.
 
 ### 1. Canary
 
-Only with the operator's approval.
+By operator decision, the canary runs in two stages. All nodes on a host
+share its CPU, so a canary on one node can only prove the mechanism; whether
+the host recovers is shown only when every flooded node on it has the
+setting on. Both stages need the operator's approval.
 
-- **Canary node:** one flooded staked mainnet node, running this build with
-  the setting on after the switch.
-- **Comparison node:** another flooded node on the same host, with the same
-  `GOMEMLIMIT` and a similar push rate, running the same build with the
-  setting off throughout.
+#### Rates
 
-#### Sequence
-
-1. **Optional extra baseline:** both nodes on the current release.
-2. **Restart both nodes** onto the canary build with the setting off. From
-   here on the counters of this change exist on both nodes.
-3. **Before window:** 4 rounds.
-4. **Mechanism precondition,** checked at the end of the before window: on
-   the canary, `want_self_stored{depth="outside"}` is at least 1 per second
-   and at least 10 % of `bee_pushsync_total_received`. If it is not, stop:
-   the hypothesis is rejected for this node, and the setting is not switched
-   on. This also makes the 90 % rule below well defined, because the before
-   rate is above 0.
-5. **Restart the canary with the setting on.** This round is round 0.
-6. **After window:** rounds 4 to 7 after the switch; rounds 1 to 3 let the
-   network settle. The decision is taken at the end of the after window. The
-   maximum is 7 rounds after the switch, plus at most 2 extension rounds (see
-   rchash runs).
-
-Every restart follows the restart rule below.
+- A **rate** is the counter's increase over the window divided by the
+  window's length. A restart resets the node's counters; the value before the
+  restart is added back.
+- Push rates are compared as ratios (canary / comparison node in stage 1,
+  host / comparison host in stage 2), because the external flood changes
+  over time.
 
 #### Restart rule
 
-Every restart of a staked node (a build change, the switch-on, or turning the
-setting off under the stop rule) happens only when the node's
-`/redistributionstate` shows all of:
+Every restart of a staked node (a build change, a switch-on, a switch-off, or
+a stop) happens only when the node's `/redistributionstate` shows all of:
 
-- no pending reveal (`revealPending` false);
-- not selected for the current round (`lastSelectedRound` is not the current
-  `round`);
-- not in the claim phase of a round it plays, because that is when it
-  samples (**code:** the sample starts with the claim phase,
-  `pkg/storageincentives/agent.go` 280-291);
+- `revealPending` false;
+- `lastSelectedRound` below the current `round`. If `lastSelectedRound`
+  equals `round`, wait until `hasRevealedThisRound` is true or the reveal
+  phase is over;
 - the current `block` at or after `safeToRestartAfterBlock`, where the field
   exists.
 
 "Turn the setting off" under the stop rule means: at the next moment this
 rule allows.
 
-#### Rates
+#### Readable signals
 
-- Every rate is the mean, over the rounds of the window, of `rate()` taken
-  over 1-minute samples.
-- The external flood changes over time, so every push rate is taken as the
-  ratio canary / comparison node, in each window.
+The stop rule and the rchash start check read only these signals:
+
+- `bee_storageincentives_commit_phase_errors`,
+  `bee_storageincentives_reveal_phase_errors` and
+  `bee_storageincentives_claim_phase_errors`;
+- `bee_storageincentives_late_lottery_cancellations{phase}` and
+  `bee_storageincentives_neighborhood_selected`;
+- the log line `phase failed` with `phase=sample`
+  (`pkg/storageincentives/agent.go` 260);
+- `/redistributionstate`: `round`, `lastSelectedRound`,
+  `hasCommittedThisRound`, `hasRevealedThisRound`, `revealPending`,
+  `lastSampleDurationSeconds`.
+
+A **failure** is an increase of any of the three phase-error counters or of
+`late_lottery_cancellations`, a `phase failed` line with `phase=sample`, or a
+node with `lastSelectedRound == round` whose `hasCommittedThisRound` is still
+false when the commit phase ends.
+
+#### Stop rule
+
+Checked at every 1-minute sample, on every staked node of the host.
+
+- A failure on **any** node of the host stops further rchash runs at once.
+  They resume in the next round if no further failure happened in the round
+  of the failure, unless the failure was on the canary.
+- A failure on the **canary** also turns its setting off (stage 2: every
+  node's setting) at the next safe moment, and the stage ends.
+- A failure on the **comparison node** is recorded and stops rchash for that
+  round, but turns nothing off.
+- **Background rate:** the flood already causes failures. The host's failures
+  in the 3 rounds before the first window are recorded as the background
+  rate and reported with the result.
+- **Canary resources:** turn the setting off at the next safe moment if the
+  canary's `go_goroutines` exceeds twice its before-window mean, or its
+  resident memory (`bee_process_resident_memory_bytes`) stays above 90 % of
+  its `GOMEMLIMIT` for 5 minutes. `GOMEMLIMIT` is read from the node's
+  process environment (its systemd unit), not from a metric.
 
 #### rchash runs
 
-- **Count:** one rchash per round in each window, alternating between the
-  two nodes, so each node gets 2 runs per window. Never on both nodes at the
-  same time.
 - **Depth:** the node's committed depth (storage radius plus
   `reserve-capacity-doubling`).
 - **Anchors:** each node uses its own overlay address as both anchors, the
@@ -492,8 +513,7 @@ rule allows.
   anchor-proximity filter (`sample.go` 305) also comes before the count
   `TotalIterated++` (`sample.go` 320). An arbitrary anchor therefore makes a
   run iterate a different, often empty, part of the reserve. The node's own
-  overlay makes every run iterate the node's whole neighbourhood. The
-  canary-to-comparison ratio remains the normaliser between the two nodes.
+  overlay makes every run iterate the node's whole neighbourhood.
 - **Duration:** each run lasts a fixed 300 s and is then cancelled: the HTTP
   client timeout is 300 s, and **code:** the handler passes the request's
   context to `SampleWithProofs` (`pkg/api/rchash.go` 125), so the sample
@@ -507,19 +527,18 @@ rule allows.
   claim phase begins and may run until the end of the next commit phase,
   `pkg/storageincentives/agent.go` 237 and 280-291): only at the start of a
   commit phase, at block 0 to 5 of the round, so that it ends before the
-  claim phase, when the next lottery sample may start.
-- **Block time:** that window assumes 5-second blocks and 152-block rounds,
-  where the claim phase begins 380 s into the round, leaving about 355 s
-  after a run's latest start. The chain's block time is checked before the
-  first run. After a switch to 2-second blocks there is no window, and the
-  sample part is reported as not measured.
-- **Start check:** before each run, check that no staked node on the same
-  host is selected for the round, has a pending reveal, or is computing a
-  sample for a round it plays. If any is, skip that round.
-- **Skipped rounds:** a skipped round extends its window by one round, at
-  most 2 extra rounds per window. If a window still lacks its runs, the
-  sample part is reported as **not measured**. That does not block the
-  push-rate rules.
+  claim phase, when the next lottery sample may start. Never on two nodes of
+  the host at the same time.
+- **Block time:** the time from the start of the round to the claim phase is
+  (round length in blocks / 2) x block time. It must be at least 330 s: a
+  run may start up to 25 s into the round and lasts 300 s. With 152-block
+  rounds at 5-second blocks it is 380 s. The chain's block time is checked
+  before the first run. After a switch to 2-second blocks it is 152 s, there
+  is no window, and the sample part is reported as not measured.
+- **Start check:** before each run, at block 0 to 5, no staked node on the
+  host may have `lastSelectedRound == round` (at that point this is what
+  "computing a sample" means), `revealPending` true, or a failure in the
+  current round. Otherwise skip that round.
 - **Reason for the start rules:** an rchash run reads the reserve and
   competes with a real sample for the same CPU and disk (**inference**), on
   this node and on the other nodes of the host.
@@ -530,52 +549,90 @@ puller's sync workers for the length of the run (`waitWhileSampling`,
 `pkg/puller/puller.go` 456). Before it starts, it waits for an eviction that
 is already in progress, without checking its context
 (`evictionsample.go` 67-68), so the wall-clock time can include that wait.
-Both nodes are disturbed in the same way. Throughput uses the logged
-duration for that reason.
+Throughput uses the logged duration for that reason.
 
-#### Sample rule against the issue
+#### Stage 1: mechanism
 
-The issue accepts the change when the canary's sample time returns to the
-pre-flood range. That is made numeric here as a throughput rule: the
-canary's median rchash throughput, relative to the comparison node's median,
-rises by at least 1.5 times from the before window to the after window
-(canary / comparison after, divided by canary / comparison before, is at
-least 1.5).
+- **Canary node:** one flooded staked mainnet node, on the canary build, with
+  the setting on after the switch.
+- **Comparison node:** another flooded node on the same host, on the same
+  build with the setting off throughout, with the same `GOMEMLIMIT` and a
+  push rate within plus or minus 25 % of the canary's at the time the two
+  are chosen.
 
-**Context, not a pass condition** (**inference**): to finish a full sample
-of about 2.32 million chunks within the sample window of about 570 s, a node
-needs about 4,100 chunks per second. Reaching that is the operator's real
-goal, that the flooded nodes play the lottery again, but it is not a pass
-condition of this change alone.
+Sequence:
 
-Table: canary pass rules
+1. Optional extra baseline: both nodes on the current release.
+2. Restart both nodes onto the canary build with the setting off. From here
+   on the counters of this change exist on both nodes.
+3. **Before window:** 4 rounds.
+4. **Mechanism precondition,** checked at the end of the before window: on
+   the canary, the `want_self_stored{depth="outside"}` rate is at least 1 per
+   second and at least 50 % of its `bee_pushsync_total_received` rate. If it
+   is not, stop: the hypothesis is rejected for this node, and the setting is
+   not switched on. (A lower share could produce a misleading Negative,
+   because the change cannot remove pushes that are not want-self stores.)
+5. Restart the canary with the setting on. This round is round 0.
+6. **After window:** rounds 1 and 2 after the switch. A round lost to a
+   failure or to a restart that the restart rule delayed extends the window
+   by one round, at most 2 extension rounds.
+
+Table: stage 1 pass rules
 
 | Result | Rule |
 |---|---|
-| Positive | The canary's `want_self_stored{depth="outside"}` rate falls by at least 90 % from the before window to the after window, **and** the ratio of the canary's `bee_pushsync_total_received` rate to the comparison node's falls by at least 50 %, **and** the throughput rule above holds. If the sample part is not measured, Positive rests on the two push-rate rules alone, and the report says so |
-| Negative | In the after window, the received-rate ratio has fallen by less than 20 % |
+| Positive | The canary's `want_self_stored{depth="outside"}` rate falls by at least 90 % from the before window to the after window, **and** the ratio of the canary's `bee_pushsync_total_received` rate to the comparison node's falls by at least 50 %, **and** no stop rule fired |
+| Negative | The received-rate ratio falls by less than 20 % |
 | Inconclusive | Anything else |
 
-If the result is not positive at the end of the after window, the setting is
-turned off under the restart rule.
+There is no throughput rule in stage 1. rchash runs are optional there and
+reported as context only. If stage 1 is not Positive, the canary's setting is
+turned off under the restart rule, and stage 2 does not start.
 
-#### Stop rule
+#### Stage 2: host
 
-Checked at every 1-minute sample.
+Only after stage 1 is Positive.
 
-- **Host-wide:** if any staked node on the host misses or fails a commit,
-  reveal or claim, or a lottery sample on the host is cancelled at the
-  reveal, stop further rchash runs at once. If that node is the canary or the
-  comparison node, also turn the setting off at the next moment the restart
-  rule allows.
-- **Background rate:** the flood already causes such misses. The host-wide
-  misses in the 3 rounds before the before window are recorded as the
-  background rate and reported with the result.
-- **Canary resources:** turn the setting off at the next safe moment if the
-  canary's `go_goroutines` exceeds twice its before-window mean, or its
-  resident memory (`bee_process_resident_memory_bytes`) stays above 90 % of
-  its `GOMEMLIMIT` for 5 minutes. `GOMEMLIMIT` is read from the node's
-  process environment (its systemd unit), not from a metric.
+- **Nodes switched on:** every flooded node of the stage 1 host, where
+  flooded means a `bee_pushsync_total_received` rate above 50 per second at
+  the time of the decision, measured over 60 s. They are restarted with the
+  setting on one at a time, each under the restart rule.
+- **Comparison host:** another host with the same CPU type, left unchanged.
+- **Before window:** the 4 rounds before the first stage-2 restart.
+- **After window:** rounds 1 to 4 after the last restart. Lost rounds extend
+  it by one round each, at most 4 extension rounds.
+
+Measures, for both hosts:
+
+- host load, the 1-minute load average, as the mean per round;
+- the sum of `bee_pushsync_total_received` rates across the host's nodes;
+- rchash throughput on 3 flooded nodes of each host, each with its own
+  overlay as anchor, at least 3 runs per node per window (rule 7: report the
+  spread and the host load during each run; extend the windows, within the
+  cap, if needed);
+- real lottery outcomes on the host: rounds selected (`neighborhood_selected`),
+  commits made, sample durations (`lastSampleDurationSeconds`), and failures.
+
+Table: stage 2 pass rules
+
+| Result | Rule |
+|---|---|
+| Positive | Host load relative to the comparison host falls by at least 30 % from the before window to the after window, **and** the median rchash throughput, after divided by before, is at least 1.5 times the comparison host's, **and** the host has no failures beyond its background rate |
+| Negative | Host load relative to the comparison host falls by less than 10 % |
+| Inconclusive | Anything else; also when the rchash part is not measured |
+
+**Sample time against the issue.** The issue accepts the change when the
+sample time returns to the pre-flood range. Since nodes on one host share its
+CPU, that is tested at host level, as the stage 2 throughput rule above.
+
+**The operator's goal, not a pass condition:** every node of the host that
+is selected completes its sample inside the window. **Inference:** a full
+sample of about 2.32 million chunks within the sampling budget of 112 blocks
+(`samplingBudgetBlocks`, `pkg/storageincentives/agent.go` 151), 560 s at
+5-second blocks, needs about 4,140 chunks per second.
+
+**Rollback:** the setting off on every stage-2 node, one at a time, each at a
+moment the restart rule allows.
 
 The overdraft counter is read alongside: if the canary's want-self stores
 continue at a high rate and most of them are matched by
