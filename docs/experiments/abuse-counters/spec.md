@@ -18,7 +18,9 @@ Every claim below carries one of three labels:
   stamp (`pb.Delivery`).
 - **Store path:** the part of the pushsync `handler` that stores the chunk and
   signs a receipt (the `store` closure). It runs when the chunk is within the
-  committed depth ("is within AOR") or when no peer is closer ("want self").
+  committed depth (the code's reason string "is within AOR", where AOR is the
+  area of responsibility, the address range this node stores) or when no peer
+  is closer ("want self").
 - **Held chunk:** in this spec, a chunk whose address, batch ID and stamp hash
   are already in this node's reserve. This is not the "held" of #583
   (`bee_pushsync_chunks_held`), which is a chunk kept without a receipt while
@@ -28,6 +30,22 @@ Every claim below carries one of three labels:
   handled in the same form.
 - **Window:** the time during which a second occurrence counts as a repeat of
   the first. Five minutes for both protocols.
+  - pushsync: 5 minutes is `skiplistDur`, the time a stock sender skips this
+    node for a chunk after a failed push to it (code, see the premises table).
+  - pullsync: the code gives no single interval at which an honest client asks
+    again for the same bin and start, so here 5 minutes is a measurement
+    choice. What the code does say (code): stock Bee v2.8.4's puller asks again
+    for the same start straight after a failed `Sync`, with no wait
+    (`upstream/v2.8.4` `pkg/puller/puller.go:410-444`: on an error `start` is
+    not advanced and the loop repeats); wasp's puller waits 1 s after the first
+    failure, doubling up to 1 minute (`pkg/puller/puller.go:212-240`); and both
+    recalculate their sync peers every 5 minutes (`recalcPeersDur`,
+    `upstream/v2.8.4` `puller.go:77`). A 5-minute window therefore covers
+    wasp's whole backoff and one recalculation period, and it matches pushsync
+    so that the two distributions can be compared. It also means an honest
+    stock peer whose `Sync` keeps failing can produce many same-range repeats
+    within the window (inference); the measurement must show how many before
+    #971 sets a threshold.
 
 ## Problem
 
@@ -93,9 +111,9 @@ All new series use the existing `newMetrics` pattern in
 |---|---|---|
 | `bee_pushsync_repeat_held_total` | counter | In `store`, before `ps.validStamp`: the delivery's address, batch ID and stamp hash are already in the reserve. Store path only, because only the store path validates stamps and stores. |
 | `bee_pushsync_repeat_same_peer_total` | counter | In `handler`, right after `TotalReceived.Inc()`, on every path: the same peer delivered the same chunk address within the window. |
-| `bee_pushsync_repeats_per_peer_chunk` | histogram | When a (peer, chunk) entry leaves the tracker, its number of repeats, zero included. Buckets 0, 1, 2, 3, 5, 10, 20, 50, 100, 200, 500, 1000, 2000. |
+| `bee_pushsync_repeats_per_peer_chunk` | histogram | When a (peer, chunk) entry leaves the tracker, or is reset in place after its window, its number of repeats, zero included. Buckets 0, 1, 2, 3, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000: the epic measured 722 to 1,348 repeats of one chunk in 2 minutes, so a 5-minute window can pass 2000. |
 | `bee_pushsync_repeat_tracker_dropped_total` | counter | A delivery that could not be tracked because the tracker was full. |
-| `bee_pushsync_want_self_out_of_radius_total` | counter | In the `topology.ErrWantSelf` case, before `store`: `swarm.Proximity(ps.address, chunkAddress) < rad`, with `rad` from `ps.radius()` as the handler already reads it. |
+| `bee_pushsync_want_self_out_of_radius_total` | counter | In the `topology.ErrWantSelf` case, before `store`: `swarm.Proximity(ps.address.Bytes(), chunkAddress.Bytes()) < rad`, the same expression as at `pushsync.go:343`, with `rad` from `ps.radius()` as the handler already reads it. |
 | `bee_pushsync_receipts_signed_total` | counter | In `store`, after `ps.signer.Sign` returns without error. It counts signatures, not receipts written: the write can still fail. |
 
 The histogram and the dropped counter are additions to the list in #967. The
@@ -143,7 +161,7 @@ side, in `handler`. No series has a peer label.
 | `bee_pullsync_wanted_per_request` | histogram | After `processWant` returns without error: the number of chunks the want named, which is `len(chs)` including chunks no longer found. Not observed for an empty offer, which has no want. Same buckets. |
 | `bee_pullsync_offer_build_seconds` | histogram | The wall time of `makeOffer` when it returns without error. Buckets 0.001, 0.01, 0.1, 0.25, 0.5, 1, 5, 30, 60, 300, 1800 seconds. |
 | `bee_pullsync_requests_same_range_total` | counter | After the bin check at line 206 and before `waiting.register`: the same peer asked for the same bin and start within the window. |
-| `bee_pullsync_range_repeats_per_peer_range` | histogram | When a (peer, bin, start) entry leaves the tracker, its number of repeats, zero included. Same buckets as the pushsync histogram. |
+| `bee_pullsync_range_repeats_per_peer_range` | histogram | When a (peer, bin, start) entry leaves the tracker, or is reset in place after its window, its number of repeats, zero included. Same buckets as the pushsync histogram. |
 | `bee_pullsync_range_tracker_dropped_total` | counter | A request that could not be tracked because the tracker was full. |
 
 **What `offer_build_seconds` means.** `makeOffer` waits without limit for the
@@ -203,11 +221,21 @@ prefix collision on purpose takes about 2^64 hash evaluations).
 - pullsync key: 16 bytes of peer overlay, the start (8 bytes) and the bin
   (1 byte): 25 bytes, padded to 32.
 
-**Rule per event.** Look up the key. If it is present and `now - first` is
-below the window, add one to `repeats` and count a repeat. Otherwise, including
-an entry older than the window that the sweep has not removed yet, start a new
-entry with `first = now` and `repeats = 0`. The window is fixed from the first
-occurrence, not sliding, so a peer cannot keep one entry alive for ever.
+**Rule per event.** Look up the key.
+
+- Present and `now - first` below the window: add one to `repeats` and count
+  a repeat.
+- Present but older than the window (the sweep has not removed it yet):
+  first observe its old `repeats` in the histogram, then reset it in place to
+  `first = now` and `repeats = 0`. Without the observation, a peer that keeps
+  repeating the same chunk would reset its own entry before any sweep could
+  remove it, and the heaviest repeaters, which #970 and #971 need, would
+  never reach the histogram.
+- Absent: start a new entry with `first = now` and `repeats = 0`.
+
+The window is fixed from the first occurrence, not sliding, so a peer cannot
+keep one entry alive for ever. Every entry is observed exactly once: when the
+sweep deletes it or when it is reset in place.
 
 **Bound and pruning.**
 
@@ -233,7 +261,10 @@ occurrence, not sliding, so a peer cannot keep one entry alive for ever.
 - **Per-peer maps.** A peer that is not yet in a full report map is not named
   in this window; its events still count in the global counters.
 
-**Memory cost (inference, checked in stage 2).** Go 1.26 maps (go.mod) store
+**Memory cost (inference, checked in stage 2).** Go maps do not shrink
+when entries are deleted, so once a tracker has reached its bound the memory
+stays allocated for the life of the process, even after the sweep empties it.
+The figures below are memory kept, not transient memory. Go 1.26 maps (go.mod) store
 entries in groups of 8 slots with one 8-byte control word per group, and grow
 at a load of 7/8. A pushsync slot is a 32-byte key plus a 16-byte value
 (8 + 4, padded), 48 bytes, so a group costs 8 + 8 x 48 = 392 bytes, 49 bytes
@@ -241,7 +272,7 @@ per slot. At the bound that is 65,536 x 49 / (7/8), about 3.7 MB; just after a
 table grows the load is about half, so up to about 7.3 MB. The pullsync slot is
 also 48 bytes: 16,384 entries cost about 0.9 to 1.8 MB. Each per-peer map holds
 at most 1,024 entries of a 32-byte overlay and two 8-byte counts: under 0.1 MB.
-Total worst case: about 9.3 MB per node. Stage 2 adds a test that fills each
+Total worst case: about 9.3 MB per node, kept until the node restarts. Stage 2 adds a test that fills each
 tracker to its bound and reports the heap growth from `runtime.ReadMemStats`;
 if it exceeds 10 MB the bound is halved before the pull request.
 
@@ -262,9 +293,11 @@ Per pushsync delivery, the new work is:
 2. on the store path only: one Keccak-256 over 113 bytes and one reserve index
    lookup (`IndexStore().Has`).
 
-The handler already does, per store-path delivery (code): a BMT hash of up to
-4 KB (`cac.Valid`) or a signature recovery (`soc.FromChunkValidate`), a batch
-store read and a signature recovery for the stamp (`postage.ValidStamp`),
+The handler already does, per store-path delivery (code): a BMT (binary
+Merkle tree) hash of up to 4 KB (`cac.Valid`) or, for a SOC (single-owner
+chunk), an ECDSA (elliptic curve digital signature algorithm) signature
+recovery (`soc.FromChunkValidate`), a batch store read and an ECDSA signature
+recovery for the stamp (`postage.ValidStamp`),
 `Reserve.put`, which computes the same stamp hash and makes the same `Has`
 lookup again under the batch lock before any write, a receipt signature, and
 two accounting calls. The new lookup repeats one of those steps, without
@@ -311,8 +344,9 @@ If the measurement shows that a bound is too small (the dropped counters grow
 on ordinary nodes), the follow-up is a larger constant or, if nodes differ
 widely, a setting with its own issue, measured first as rule 8 requires.
 
-The memory these counters use (up to about 9.3 MB, part 4) is always on. It
-costs other nodes nothing.
+The memory these counters use (up to about 9.3 MB, part 4) is always on and,
+because Go maps do not shrink, stays allocated once reached until the node
+restarts. It costs other nodes nothing.
 
 ## Measurement
 
@@ -335,8 +369,10 @@ costs other nodes nothing.
    bound and a refused insert counts as dropped; an entry older than the window
    is removed by the next sweep and observed in the histogram; a second sweep
    within 30 seconds does not run; an expired entry that is still present
-   counts as new, not as a repeat; existing entries are never evicted to make
-   room.
+   counts as new, not as a repeat, and its old `repeats` value is observed in
+   the histogram before the reset (a peer that repeats one chunk across two
+   windows without a sweep in between gives one observation with the first
+   window's count); existing entries are never evicted to make room.
 6. **Per-peer log line:** seven peers with different counts give five lines,
    in rank order, and no line within the next 10 minutes; peers with zero are
    not named.
@@ -375,12 +411,19 @@ triggered, but `mainnet-canary` stays unstaked as that playbook requires.
 | Offer wait | `bee_pullsync_offer_build_seconds` | p50, p99 |
 | Range repeats | `bee_pullsync_requests_same_range_total` and `bee_pullsync_range_repeats_per_peer_range` | rate; p50, p99, maximum per peer and range |
 | Range repeats per peer | the pullsync Info line | the five highest per 10-minute window, maximum over the 3 days |
-| Inbound stream high water | `bee_libp2p_inbound_streams_per_peer_high_water` (#638) | maximum over the 3 days |
+| Inbound stream high water | `bee_libp2p_inbound_streams_per_peer_high_water` (#638), scraped every 30 s | `max_over_time` per day and over the 3 days |
 | Tracker overflow | the two dropped counters | total; any value above zero is reported with the time it happened |
 | Memory | process resident memory before and after the deploy | difference, against the 9.3 MB estimate |
 
-Samples are taken every 15 minutes; rates are given per day with the spread
-over the three days. The report goes into `measurement.md` (method) and
+Counters and histograms are sampled every 15 minutes, which loses nothing
+because they only grow; rates are given per day with the spread over the three
+days. The inbound stream high water is different: it is a gauge that
+`streamHighWater.take()` resets on every 30 s scan
+(`pkg/p2p/libp2p/streamlimits.go:576-587`, called from `streamwatch.go:100`),
+so a 15-minute sample would miss most peaks. It is scraped every 30 s or
+faster, and the report gives `max_over_time` of that series. The #638 Info line
+`peer passed an inbound stream threshold or limit` is not used for the
+maximum, because it names only peers above 256 streams or at a limit. The report goes into `measurement.md` (method) and
 `results.md` (numbers) next to this spec. Node names stay as role names
 (rule 10); peers named in the Info lines are summarised as counts, not listed.
 
