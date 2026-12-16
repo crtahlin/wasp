@@ -44,6 +44,19 @@ type Contract interface {
 	// the round itself from its compiled-in round length; this lets it check
 	// that the two agree before committing (#540).
 	CurrentRound(context.Context) (uint64, error)
+	// RoundAnchorAt is currentRoundAnchor() at an explicit block, on the
+	// endpoint in use (#933).
+	RoundAnchorAt(ctx context.Context, block uint64) ([]byte, error)
+	// RoundAnchorAtElsewhere is RoundAnchorAt on an endpoint other than
+	// the one in use, which stays in use; transaction.ErrNoOtherEndpoint
+	// when there is none (#933).
+	RoundAnchorAtElsewhere(ctx context.Context, block uint64) ([]byte, error)
+	// EstimateCommit simulates commit(0x00..00, round) from the node's
+	// address at the latest block and returns the simulation's error, nil
+	// when it passes. No transaction is sent. An AlreadyCommitted() revert
+	// (EstimateRevert) means the node's overlay has a commit in the round
+	// (#933).
+	EstimateCommit(ctx context.Context, round uint64) error
 }
 
 type contract struct {
@@ -242,6 +255,57 @@ func (c *contract) ReserveSalt(ctx context.Context) ([]byte, error) {
 	}
 	salt := results[0].([32]byte)
 	return salt[:], nil
+}
+
+// RoundAnchorAt implements Contract.
+func (c *contract) RoundAnchorAt(ctx context.Context, block uint64) ([]byte, error) {
+	return c.roundAnchorAt(ctx, block, false)
+}
+
+// RoundAnchorAtElsewhere implements Contract.
+func (c *contract) RoundAnchorAtElsewhere(ctx context.Context, block uint64) ([]byte, error) {
+	return c.roundAnchorAt(ctx, block, true)
+}
+
+// roundAnchorAt is the ReserveSalt call made at an explicit block.
+func (c *contract) roundAnchorAt(ctx context.Context, block uint64, elsewhere bool) ([]byte, error) {
+	callData, err := c.incentivesContractABI.Pack("currentRoundAnchor")
+	if err != nil {
+		return nil, err
+	}
+	req := &transaction.TxRequest{To: &c.incentivesContractAddress, Data: callData}
+	var result []byte
+	if elsewhere {
+		result, err = c.txService.CallAtElsewhere(ctx, req, block)
+	} else {
+		result, err = c.txService.CallAt(ctx, req, block)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("currentRoundAnchor() at block %d: %w", block, err)
+	}
+	results, err := c.incentivesContractABI.Unpack("currentRoundAnchor", result)
+	if err != nil {
+		return nil, fmt.Errorf("currentRoundAnchor() at block %d: %w", block, err)
+	}
+	salt, ok := results[0].([32]byte)
+	if !ok {
+		return nil, fmt.Errorf("currentRoundAnchor() at block %d: unexpected result type %T", block, results[0])
+	}
+	return salt[:], nil
+}
+
+// EstimateCommit implements Contract. The simulation is an eth_call from
+// the node's address: it runs commit() exactly as a gas estimate does and
+// answers with the same revert data, which EstimateRevert classifies.
+func (c *contract) EstimateCommit(ctx context.Context, round uint64) error {
+	callData, err := c.incentivesContractABI.Pack("commit", common.Hash{}, round)
+	if err != nil {
+		return err
+	}
+	if _, err := c.callTx(ctx, callData); err != nil {
+		return fmt.Errorf("commit estimate: round %d: %s%w", round, c.revertName(err), err)
+	}
+	return nil
 }
 
 // SendError marks, in the error of a commit or claim whose send returned

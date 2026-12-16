@@ -72,7 +72,7 @@ func TestCommitPersistsChainStateFirst(t *testing.T) {
 	f := newRevealFixture(t, store, newFakeChain(17), newFakeTxs())
 	f.revealer.SetChain(testChain)
 
-	if err := f.revealer.beginCommit(1, []byte("key")); err != nil {
+	if err := f.revealer.beginCommit(1, []byte("key"), nil); err != nil {
 		t.Fatal(err)
 	}
 	writes := store.log()
@@ -87,7 +87,7 @@ func TestCommitPersistsChainStateFirst(t *testing.T) {
 
 	// the same values: no second write
 	f.revealer.endCommit(1, nil)
-	if err := f.revealer.beginCommit(2, []byte("key")); err != nil {
+	if err := f.revealer.beginCommit(2, []byte("key"), nil); err != nil {
 		t.Fatal(err)
 	}
 	if n := strings.Count(strings.Join(store.log(), " "), chainStateKey); n != 1 {
@@ -100,7 +100,7 @@ func TestCommitPersistsChainStateFirst(t *testing.T) {
 	other := testChain
 	other.RedistributionAddress = common.HexToAddress("0x6000000000000000000000000000000000000002")
 	f.revealer.SetChain(other)
-	if err := f.revealer.beginCommit(3, []byte("key")); err != nil {
+	if err := f.revealer.beginCommit(3, []byte("key"), nil); err != nil {
 		t.Fatal(err)
 	}
 	if got, _, _ := LoadChainState(store); got != other {
@@ -334,7 +334,7 @@ func TestCommitOverwritesUnreadableChainState(t *testing.T) {
 		}
 		f := newRevealFixture(t, store, newFakeChain(17), newFakeTxs())
 		f.revealer.SetChain(testChain)
-		if err := f.revealer.beginCommit(1, []byte("key")); err != nil {
+		if err := f.revealer.beginCommit(1, []byte("key"), nil); err != nil {
 			t.Fatalf("%s: commit refused: %v", body, err)
 		}
 		if got, ok, err := LoadChainState(store); err != nil || !ok || got != testChain {

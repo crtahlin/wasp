@@ -786,6 +786,16 @@ func (m *mockContract) CurrentRound(context.Context) (uint64, error) {
 	return 0, errors.New("mock: currentRound not set")
 }
 
+func (m *mockContract) RoundAnchorAt(context.Context, uint64) ([]byte, error) {
+	return nil, nil
+}
+
+func (m *mockContract) RoundAnchorAtElsewhere(context.Context, uint64) ([]byte, error) {
+	return nil, nil
+}
+
+func (m *mockContract) EstimateCommit(context.Context, uint64) error { return nil }
+
 func (m *mockContract) IsWinner(context.Context) (bool, error) {
 	m.mtx.Lock()
 	defer m.mtx.Unlock()

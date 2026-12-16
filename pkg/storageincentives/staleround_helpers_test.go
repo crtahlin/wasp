@@ -6,20 +6,23 @@ package storageincentives
 
 import "testing"
 
-// The helpers below stand in for what the change adds (#933), so that the
-// tests build and run, and fail, against the code before it.
-
-func staleCount(*testing.T, *Agent, string) float64 { return 0 }
-
-func setKeyWithAnchor(t *testing.T, s *RedistributionState, round uint64, key, _ []byte) {
+// staleCount is the stale round data counter of kind.
+func staleCount(t *testing.T, a *Agent, kind string) float64 {
 	t.Helper()
-	if err := s.SetCommitKey(round, key); err != nil {
+	return gaugeValue(t, a.metrics.StaleRoundData.WithLabelValues(kind))
+}
+
+// setKeyWithAnchor stores a commit key with its anchor, as beginCommit
+// does.
+func setKeyWithAnchor(t *testing.T, s *RedistributionState, round uint64, key, anchor []byte) {
+	t.Helper()
+	if err := s.setCommitKey(round, key, anchor); err != nil {
 		t.Fatal(err)
 	}
 }
 
-func commitAnchor(*RedistributionState, uint64) []byte { return nil }
+func commitAnchor(s *RedistributionState, round uint64) []byte { return s.CommitAnchor(round) }
 
-func commitAnchorOf(RoundData) []byte { return nil }
+func commitAnchorOf(rd RoundData) []byte { return rd.CommitAnchor }
 
-func keyUnchecked(*RedistributionState, uint64) bool { return false }
+func keyUnchecked(s *RedistributionState, round uint64) bool { return s.keyUnchecked(round) }

@@ -113,7 +113,8 @@ type BlockOrder struct {
 	// which a step back ended.
 	skipThrough uint64
 	haveSkip    bool
-	onStepBack  func()
+	onStepBack  []func()
+	onJump      []func()
 }
 
 func inertBlockOrder() *BlockOrder {
@@ -166,12 +167,20 @@ func (b *BlockOrder) length() uint64 {
 	return b.o.Length()
 }
 
-// setOnStepBack sets what is called, outside the lock, when a step back
-// starts.
+// setOnStepBack adds what is called, outside the lock, when a step back
+// starts; the callbacks run in the order they were added.
 func (b *BlockOrder) setOnStepBack(f func()) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.onStepBack = f
+	b.onStepBack = append(b.onStepBack, f)
+}
+
+// setOnJump adds what is called, outside the lock, when a forward jump is
+// logged (#933).
+func (b *BlockOrder) setOnJump(f func()) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.onJump = append(b.onJump, f)
 }
 
 // Observe compares a real head the node has read with the record. It
@@ -220,17 +229,18 @@ func (b *BlockOrder) Observe(head uint64) {
 		b.candidate.ok = false
 		record := b.record.Block
 		onStepBack := b.onStepBack
+		onJump := b.onJump
 		b.mu.Unlock()
 
-		b.logJump(jumped, jumpFrom, head, jumpThreshold)
+		b.logJump(jumped, jumpFrom, head, jumpThreshold, onJump)
 		switch {
 		case started:
 			b.metrics.BlockOrderErrors.Inc()
 			b.o.Failures.Fail(chaincheck.BlockContinuity)
 			b.logger.Error(nil, "the chain head is more than 64 blocks below the highest head seen; not playing until it is back (an owed reveal is still sent). A lagging blockchain rpc endpoint, or a renumbering of the chain, causes this; after a renumbering, restart with --resync",
 				"head", head, "highest_seen", record)
-			if onStepBack != nil {
-				onStepBack()
+			for _, f := range onStepBack {
+				f()
 			}
 		case confirmedNow:
 			b.logger.Debug("step back confirmed by the next head", "head", head, "highest_seen", record)
@@ -262,9 +272,10 @@ func (b *BlockOrder) Observe(head uint64) {
 	} else {
 		b.candidate.ok = false
 	}
+	onJump := b.onJump
 	b.mu.Unlock()
 
-	b.logJump(jumped, jumpFrom, head, jumpThreshold)
+	b.logJump(jumped, jumpFrom, head, jumpThreshold, onJump)
 	switch {
 	case resumed && wasConfirmed:
 		b.logger.Info("the chain head is back at the highest head seen; playing again from the next round", "head", head)
@@ -278,13 +289,16 @@ func (b *BlockOrder) Observe(head uint64) {
 	}
 }
 
-func (b *BlockOrder) logJump(jumped bool, from, head, threshold uint64) {
+func (b *BlockOrder) logJump(jumped bool, from, head, threshold uint64, onJump []func()) {
 	if !jumped {
 		return
 	}
 	b.metrics.BlockForwardJumps.Inc()
 	b.o.Failures.Fail(chaincheck.BlockContinuity)
 	b.logger.Warning("the chain head jumped forward by more than expected; rounds in between are not played", "from", from, "head", head, "blocks", head-from, "threshold", threshold)
+	for _, f := range onJump {
+		f()
+	}
 }
 
 // MayPlay reports whether the node may send a new commit or a claim in the

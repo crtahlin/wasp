@@ -38,6 +38,13 @@ type RedistributionState struct {
 	status         *Status
 	currentBalance *big.Int
 	txService      transaction.Service
+
+	// The rounds whose sample, and whose commit key, are unchecked (#933):
+	// loaded from the store at start, or held when the block order check
+	// reported a step back or a forward jump. Data written by this run
+	// after the last such report is trusted. Not persisted.
+	uncheckedSamples map[uint64]struct{}
+	uncheckedKeys    map[uint64]struct{}
 }
 
 // Status provide internal status of the nodes in the redistribution game
@@ -90,6 +97,10 @@ type RoundData struct {
 	// RevealSentBlock is the block at which the newest of RevealTxs was
 	// listed.
 	RevealSentBlock uint64
+	// CommitAnchor is the Anchor1 of the sample the commit was made with,
+	// stored in the commit key's synced write (#933). Nil in data stored
+	// by an older build.
+	CommitAnchor []byte `json:",omitempty"`
 }
 
 type SampleData struct {
@@ -127,7 +138,101 @@ func NewRedistributionState(logger log.Logger, ethAddress common.Address, stateS
 	}
 
 	s.status = status
+	s.uncheckedSamples = make(map[uint64]struct{})
+	s.uncheckedKeys = make(map[uint64]struct{})
+	s.markUncheckedLocked()
 	return s, nil
+}
+
+// markUnchecked adds every round that holds a sample or a commit key to the
+// unchecked sets (#933): the block order check reported a step back or a
+// forward jump, so data written before it may belong to another history.
+func (r *RedistributionState) markUnchecked() {
+	r.mtx.Lock()
+	defer r.mtx.Unlock()
+	r.markUncheckedLocked()
+}
+
+func (r *RedistributionState) markUncheckedLocked() {
+	for round, rd := range r.status.RoundData {
+		if rd.SampleData != nil {
+			r.uncheckedSamples[round] = struct{}{}
+		}
+		if rd.CommitKey != nil {
+			r.uncheckedKeys[round] = struct{}{}
+		}
+	}
+}
+
+// sampleUnchecked reports whether the round's sample is unchecked.
+func (r *RedistributionState) sampleUnchecked(round uint64) bool {
+	r.mtx.Lock()
+	defer r.mtx.Unlock()
+	_, ok := r.uncheckedSamples[round]
+	return ok
+}
+
+// keyUnchecked reports whether the round's commit key is unchecked.
+func (r *RedistributionState) keyUnchecked(round uint64) bool {
+	r.mtx.Lock()
+	defer r.mtx.Unlock()
+	_, ok := r.uncheckedKeys[round]
+	return ok
+}
+
+// trustKey marks the round's commit key as checked: its anchor matched
+// the contract's, or the contract reported a commit by this overlay in
+// the round (#933).
+func (r *RedistributionState) trustKey(round uint64) {
+	r.mtx.Lock()
+	defer r.mtx.Unlock()
+	delete(r.uncheckedKeys, round)
+}
+
+// CommitAnchor returns the anchor stored with the round's commit key; nil
+// when there is none.
+func (r *RedistributionState) CommitAnchor(round uint64) []byte {
+	r.mtx.Lock()
+	defer r.mtx.Unlock()
+	return r.status.RoundData[round].CommitAnchor
+}
+
+// clearSample removes the round's sample, and nothing else of the round,
+// with a synced write (#933).
+func (r *RedistributionState) clearSample(round uint64) error {
+	r.mtx.Lock()
+	defer r.mtx.Unlock()
+	rd, ok := r.status.RoundData[round]
+	if !ok || rd.SampleData == nil {
+		return nil
+	}
+	prev := rd
+	rd.SampleData = nil
+	r.status.RoundData[round] = rd
+	if err := r.saveSync(); err != nil {
+		r.status.RoundData[round] = prev
+		return err
+	}
+	delete(r.uncheckedSamples, round)
+	return nil
+}
+
+// deleteRound removes the round's whole entry with a synced write (#933).
+func (r *RedistributionState) deleteRound(round uint64) error {
+	r.mtx.Lock()
+	defer r.mtx.Unlock()
+	prev, ok := r.status.RoundData[round]
+	if !ok {
+		return nil
+	}
+	delete(r.status.RoundData, round)
+	if err := r.saveSync(); err != nil {
+		r.status.RoundData[round] = prev
+		return err
+	}
+	delete(r.uncheckedSamples, round)
+	delete(r.uncheckedKeys, round)
+	return nil
 }
 
 // Status returns the node status
@@ -302,6 +407,7 @@ func (r *RedistributionState) SetSampleData(round uint64, sd SampleData, dur tim
 	rd.SampleData = &sd
 	r.status.RoundData[round] = rd
 	r.status.SampleDuration = dur
+	delete(r.uncheckedSamples, round)
 
 	r.save()
 }
@@ -321,12 +427,23 @@ func (r *RedistributionState) CommitKey(round uint64) ([]byte, bool) {
 // SetCommitKey stores the round's commit key with a synced write. On error
 // nothing is changed and the commit must not be sent.
 func (r *RedistributionState) SetCommitKey(round uint64, commitKey []byte) error {
-	return r.updateRoundSync(round, func(rd *RoundData) {
+	return r.setCommitKey(round, commitKey, nil)
+}
+
+// setCommitKey is SetCommitKey with the anchor of the sample the commit is
+// made with, stored in the same synced write (#933).
+func (r *RedistributionState) setCommitKey(round uint64, commitKey, anchor []byte) error {
+	if err := r.updateRoundSync(round, func(rd *RoundData) {
 		rd.CommitKey = commitKey
 		rd.CommitTx = common.Hash{}
 		rd.CommitTxs = nil
 		rd.CommitConfirmed = false
-	})
+		rd.CommitAnchor = anchor
+	}); err != nil {
+		return err
+	}
+	r.trustKey(round)
+	return nil
 }
 
 // SetCommitTx lists the commit's signed hash with a synced write, before
@@ -358,12 +475,17 @@ func (r *RedistributionState) CommitConfirmed(round uint64) bool {
 // commit was not broadcast, or it reverted, or it was not mined in its
 // phase.
 func (r *RedistributionState) RemoveCommitKey(round uint64) error {
-	return r.updateRoundSync(round, func(rd *RoundData) {
+	if err := r.updateRoundSync(round, func(rd *RoundData) {
 		rd.CommitKey = nil
 		rd.CommitTx = common.Hash{}
 		rd.CommitTxs = nil
 		rd.CommitConfirmed = false
-	})
+		rd.CommitAnchor = nil
+	}); err != nil {
+		return err
+	}
+	r.trustKey(round)
+	return nil
 }
 
 // AddRevealTx lists a reveal hash with a synced write, before its send.

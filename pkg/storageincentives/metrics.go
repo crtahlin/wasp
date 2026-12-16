@@ -56,6 +56,10 @@ type metrics struct {
 	// SkippedBlockedNonce counts commits and claims not signed because a
 	// nonce of the node is blocked (#819), by phase.
 	SkippedBlockedNonce *prometheus.CounterVec
+	// StaleRoundData counts round data from another numbering or history
+	// of the chain that a commit check found, once per round and kind
+	// (#933).
+	StaleRoundData *prometheus.CounterVec
 
 	// Counts persisted in the state store across restarts (#725): a stop
 	// knows its outcome only after /metrics is gone.
@@ -98,6 +102,12 @@ func newMetrics() metrics {
 			Name:      "skipped_blocked_nonce_total",
 			Help:      "Commits and claims not signed because a pending transaction of the node is blocked and would hold them past their phase (wasp #819), by phase.",
 		}, []string{"phase"}),
+		StaleRoundData: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: m.Namespace,
+			Subsystem: subsystem,
+			Name:      "stale_round_data_total",
+			Help:      "Rounds in which the commit check found stored round data that does not match the contract's round anchor, once per round and kind: sample (a sample taken against another anchor, not committed), sample_unverified (a sample from before a restart or step back whose anchor could not be read, not committed), commit_key (a commit key made against another anchor with no commit on chain, removed), commit_key_kept (such a key kept because its commit may be on chain) (wasp #933).",
+		}, []string{"kind"}),
 		SkippedWhileEvicting: prometheus.NewCounter(prometheus.CounterOpts{
 			Namespace: m.Namespace,
 			Subsystem: subsystem,

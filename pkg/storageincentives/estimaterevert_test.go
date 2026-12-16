@@ -92,7 +92,7 @@ func estimating(t *testing.T, block uint64, answer func(method string, n int) er
 	logger := log.NewLogger(t.Name(), log.WithSink(logs), log.WithVerbosity(log.VerbosityAll)).Build()
 	h.agent.logger = logger
 	h.agent.revealer.logger = logger
-	h.state.SetSampleData(0, SampleData{ReserveSampleHash: swarm.NewAddress(make([]byte, swarm.HashSize)), StorageRadius: 1}, 0)
+	h.state.SetSampleData(0, SampleData{Anchor1: make([]byte, 32), ReserveSampleHash: swarm.NewAddress(make([]byte, swarm.HashSize)), StorageRadius: 1}, 0)
 	return h, logs
 }
 

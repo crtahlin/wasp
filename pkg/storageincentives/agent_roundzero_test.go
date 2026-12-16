@@ -87,6 +87,11 @@ func (c *playingContract) ReserveSalt(context.Context) ([]byte, error) {
 	return make([]byte, 32), nil
 }
 
+// RoundAnchorAt answers the anchor ReserveSalt gives (#933).
+func (c *playingContract) RoundAnchorAt(context.Context, uint64) ([]byte, error) {
+	return make([]byte, 32), nil
+}
+
 func (c *playingContract) checks() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()

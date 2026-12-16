@@ -274,11 +274,15 @@ func (c *lotteryChain) backend() transaction.Backend {
 			}
 			return nil, false, ethereum.NotFound
 		}),
-		backendmock.WithCallContractFunc(func(ctx context.Context, _ ethereum.CallMsg, _ *big.Int) ([]byte, error) {
+		backendmock.WithCallContractFunc(func(ctx context.Context, msg ethereum.CallMsg, _ *big.Int) ([]byte, error) {
 			if err := ctx.Err(); err != nil {
 				// as a failover endpoint answers a call with an ended
 				// context (#847)
 				return nil, endpointErr(err.Error())
+			}
+			if isMethod(msg, "currentRoundAnchor") {
+				// the zero anchor of the harness's samples (#933)
+				return make([]byte, 32), nil
 			}
 			return nil, errors.New("no contract")
 		}),
