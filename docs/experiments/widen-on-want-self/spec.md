@@ -443,9 +443,10 @@ setting on. Both stages need the operator's approval.
 
 - **Canary build:** branch `canary/979-on-rc1` at `0b88e8e5b`, which is
   v0.1.6-rc.1 (`ae3046f5`) plus the four code commits of this change. The
-  production code is identical to this pull request; the two later commits
-  here are test-only (a helper with a test for reading the setting in
-  `cmd/bee/cmd`, and further pushsync tests). The branch also carries one
+  production code behaves the same as the code pull request #981. The two
+  later commits of #981 are not on the canary branch: one adds pushsync
+  tests, the other moves the reading of the setting in `cmd/bee/cmd` into a
+  tested helper with the same behaviour. The branch also carries one
   stray `docs/DIFFERENCES.md` row left from resolving a conflict, which has
   no effect on the binary.
 - **Rollback binary:** the released v0.1.6-rc.1.
@@ -474,7 +475,9 @@ a stop) happens only when the node's `/redistributionstate` shows all of:
 - `revealPending` false;
 - `lastSelectedRound` below the current `round`. If `lastSelectedRound`
   equals `round`, wait until the claim phase of that round is over;
-- `phase` is `commit` or `reveal`, never `claim`: the claim phase is when a
+- `phase` is `commit` or `reveal`, never `claim`, and the restart does not
+  start in the last 5 blocks of the reveal phase, because the `phase` field
+  is updated by the agent's block poll and can lag the chain by a few blocks: the claim phase is when a
   winner sends its claim and when a node whose neighbourhood is chosen for
   the next round starts sampling, before `lastSelectedRound` is raised
   (checked in code, `agent.go`, `handleSample`);
@@ -533,7 +536,10 @@ Checked at every 1-minute sample, on every staked node of the host.
   are recorded and reported with the result. In stage 2, the background rate
   is the failures per round of the same set of nodes that will be switched
   on, in the 3 rounds before the stage 2 before window; stage 2's rules
-  compare against that rate.
+  compare against that rate. The stage 1 canary is left out of that count,
+  because its setting is already on. Per-node failure counters are scraped
+  for every node on the host from stage 1 onwards, so the rate can be
+  computed after the set is fixed.
 - **Canary resources:** turn the setting off at the next safe moment if the
   canary's `go_goroutines` exceeds twice its before-window mean, or its
   resident memory (`bee_process_resident_memory_bytes`) stays above 90 % of
@@ -609,7 +615,7 @@ Throughput uses the logged duration for that reason.
   so the comparison node can be one of those targets. To keep that from
   biasing stage 1 towards Positive, the comparison node's own received rate
   must not rise by more than 10 % from the before window to the after window
-  relative to the host's other flooded nodes; if it does, stage 1 is
+  relative to the host's flooded nodes other than the canary and the comparison node; if it does, stage 1 is
   Inconclusive. The canary's `want_self_widened` increase is reported next to
   the comparison node's received increase.
 
