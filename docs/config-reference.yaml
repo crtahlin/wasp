@@ -541,19 +541,23 @@
 # providers-enable: false
 
 ## when forwarding a pushed chunk and no healthy peer is closer than this
-## node, try a closer peer that is only unhealthy, then one that is only
-## unreachable, before storing the chunk here (default false). Bee v2.8.4
-## always does this; wasp takes it early behind this setting (issue #979).
+## node, try a closer reachable peer that is not healthy before storing the
+## chunk here (default false). Bee v2.8.4 always widens, and further, to
+## unreachable peers; wasp takes the fix early behind this setting and stops
+## at reachable peers, because a peer that is not publicly reachable may leave
+## itself out of its own search and send the chunk back (issue #979).
 ##
 ## Off keeps the earlier behaviour: such a chunk is stored here although a
-## closer peer exists, outside the storage radius, and its receipt is shallow,
-## which a Bee v2.8.4 uploader rejects and retries through another peer.
+## closer peer exists. Below the committed depth (the storage radius plus
+## reserve-capacity-doubling) its receipt is shallow, and a Bee v2.8.4
+## uploader rejects it and retries through another peer.
 ## Turning it on costs this node waiting pushes: a delivery can wait up to
 ## 30 s on a closer peer that does not answer, holding a stream, a goroutine
-## and a credit reservation, and then fails back to the previous hop. It saves
-## the disk writes and receipts of out-of-radius stores. For other nodes, the
-## closer peer receives the chunks that belong to it, as from a Bee v2.8.4
-## forwarder. Origins and light nodes are not affected.
+## and a credit reservation, and then fails back to the previous hop. For a
+## forwarded chunk this node earns the price difference instead of the full
+## price. It saves the disk writes and receipts of these stores. For other
+## nodes, the closer peer receives the chunks that belong to it. Origins and
+## light nodes are not affected.
 ## See docs/experiments/widen-on-want-self/spec.md
 # pushsync-widen-on-want-self: false
 
