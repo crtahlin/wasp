@@ -170,6 +170,18 @@ def read_sent(path):
     return out
 
 
+def read_calls(path):
+    """The recorded eth_calls of a node's endpoint proxy: [(name, block)]."""
+    out = []
+    if os.path.exists(path):
+        with open(path) as f:
+            for line in f:
+                m = re.match(r"^[0-9.]+ call (\S+) block=(\S+)$", line.rstrip("\n"))
+                if m:
+                    out.append((m.group(1), m.group(2)))
+    return out
+
+
 def stale_counter(text):
     """bee_storageincentives_stale_round_data_total by kind, from /metrics."""
     out = {}

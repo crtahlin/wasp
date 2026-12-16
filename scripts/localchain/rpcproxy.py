@@ -22,7 +22,9 @@ CONTROL is a JSON file read again whenever it changes:
 Every eth_sendRawTransaction passed on, in any mode, is written to LOG as
 one line: "<unix time> sent" with the transaction hash the upstream
 answered (or its error), the nonce, the target, the method selector and,
-for a commit(bytes32,uint64), its round argument.
+for a commit(bytes32,uint64), its round argument. Every eth_call of
+currentRoundAnchor() or commit(bytes32,uint64) is written as one line too:
+"<unix time> call NAME block=TAG".
 """
 import json
 import os
@@ -123,6 +125,24 @@ def sent_line(raw, resp):
     else:
         res = str(resp.get("result"))
     return f"{time.time():.3f} sent hash={res} nonce={nonce} to={to} selector={sel} round={rnd}\n"
+
+
+# eth_call selectors recorded in LOG (#933): the round anchor read before a
+# commit and the commit simulation of a stale key check.
+RECORDED_CALLS = {"0x64c34a85": "currentRoundAnchor", SEL_COMMIT: "commit"}
+
+
+def call_line(req):
+    """The LOG line of an eth_call to a recorded selector, or ""."""
+    p = req.get("params") or []
+    data = (p[0].get("data") or p[0].get("input") or "") if p and isinstance(p[0], dict) else ""
+    name = RECORDED_CALLS.get(data[:10])
+    if not name:
+        return ""
+    block = p[1] if len(p) > 1 else "latest"
+    if isinstance(block, dict):
+        block = block.get("blockNumber") or block.get("blockHash") or "latest"
+    return f"{time.time():.3f} call {name} block={block}\n"
 
 
 def error(req_id, message, code=-32000):
@@ -228,6 +248,10 @@ class Proxy:
     def handle_one(self, req, ctl):
         mode = ctl.get("mode", "pass")
         m = req.get("method")
+        if m == "eth_call":
+            line = call_line(req)
+            if line:
+                self.log.write(line)
         if mode == "lag":
             h = max(0, self.real_head() - int(ctl.get("lag", 0)))
             resp = apply_lag(req, h, self.forward)

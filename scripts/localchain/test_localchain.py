@@ -704,6 +704,20 @@ class ProxyTest(unittest.TestCase):
         got = collect.read_sent(os.path.join(self.tmp, "log"))
         self.assertEqual([(r, h, n) for _, r, h, n in got], [(1234, "0x" + "ab" * 32, "7")])
 
+    def test_anchor_reads_and_commit_simulations_are_recorded(self):
+        def call(data, block):
+            body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "eth_call", "params": [{"to": "0x0", "data": data}, block]}).encode()
+            req = urllib.request.Request(self.url, body, {"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=5) as r:
+                return json.load(r)
+        call(chainctl.SEL_CURRENT_ROUND_ANCHOR, hex(1520))
+        call(chainctl.SEL_COMMIT + "00" * 64, "latest")
+        call(chainctl.SEL_CURRENT_ROUND, "latest")
+        with open(os.path.join(self.tmp, "log")) as f:
+            lines = [ln.split(" ", 1)[1] for ln in f.read().splitlines() if " call " in ln]
+        self.assertEqual(lines, ["call currentRoundAnchor block=0x5f0", "call commit block=latest"])
+        self.assertEqual(collect.read_calls(os.path.join(self.tmp, "log")), [("currentRoundAnchor", "0x5f0"), ("commit", "latest")])
+
 
 def rlp(v):
     """RLP encoding of bytes, an int or a list, for the tests."""
