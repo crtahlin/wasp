@@ -389,7 +389,9 @@ The wiring of the setting in `pkg/node` (`SetWidenOnWantSelf` after
 is left to a follow-up issue.
 
 In `cmd/bee/cmd`: the setting is off by default and is read from the config
-file, the environment and the flag.
+file, the environment and the flag, through the same helper `start.go` uses
+to fill `node.Options`. With only `stop-wait-for-reveal` set to true, the
+helper returns false, which catches a mapping that reads the wrong option.
 
 ## Measurement
 
@@ -437,6 +439,20 @@ share its CPU, so a canary on one node can only prove the mechanism; whether
 the host recovers is shown only when every flooded node on it has the
 setting on. Both stages need the operator's approval.
 
+#### Builds and rollback
+
+- **Canary build:** branch `canary/979-on-rc1` at `0b88e8e5b`, which is
+  v0.1.6-rc.1 (`ae3046f5`) plus the four code commits of this change and
+  nothing else.
+- **Rollback binary:** the released v0.1.6-rc.1.
+- **Rollback** means returning a node to v0.1.6-rc.1 under the restart rule,
+  not only setting the option to false. It is applied after a stage ends
+  Negative or Inconclusive, after a stop, and at the end of the canary unless
+  the operator decides otherwise.
+- Nodes run at the default log verbosity, at which the Info-level
+  `reserve sampler finished` lines that rchash throughput is read from are
+  printed.
+
 #### Rates
 
 - A **rate** is the counter's increase over the window divided by the
@@ -472,14 +488,26 @@ The stop rule and the rchash start check read only these signals:
   `bee_storageincentives_neighborhood_selected`;
 - the log line `phase failed` with `phase=sample`
   (`pkg/storageincentives/agent.go` 260);
-- `/redistributionstate`: `round`, `lastSelectedRound`,
-  `hasCommittedThisRound`, `hasRevealedThisRound`, `revealPending`,
-  `lastSampleDurationSeconds`.
+- `/redistributionstate` (`pkg/api/redistribution.go`): `round`,
+  `lastSelectedRound`, `hasCommittedThisRound`, `hasRevealedThisRound`,
+  `revealPending`, `lastSampleDurationSeconds`, `isFrozen` and
+  `lastFrozenRound`.
 
-A **failure** is an increase of any of the three phase-error counters or of
-`late_lottery_cancellations`, a `phase failed` line with `phase=sample`, or a
-node with `lastSelectedRound == round` whose `hasCommittedThisRound` is still
-false when the commit phase ends.
+A **failure** is any of:
+
+- an increase of any of the three phase-error counters or of
+  `late_lottery_cancellations`;
+- a `phase failed` line with `phase=sample`;
+- a node with `lastSelectedRound == round` whose `hasCommittedThisRound` is
+  still false when the commit phase ends;
+- a round in which `hasCommittedThisRound` is true but `hasRevealedThisRound`
+  is still false when the reveal phase ends.
+
+A **freeze** is `isFrozen` true or a rise of `lastFrozenRound`. It is the
+most serious failure.
+
+`bee_storageincentives_reveal_not_owed` is not a failure: it counts reveals
+the node correctly did not send.
 
 #### Stop rule
 
@@ -488,8 +516,9 @@ Checked at every 1-minute sample, on every staked node of the host.
 - A failure on **any** node of the host stops further rchash runs at once.
   They resume in the next round if no further failure happened in the round
   of the failure, unless the failure was on the canary.
-- A failure on the **canary** also turns its setting off (stage 2: every
-  node's setting) at the next safe moment, and the stage ends.
+- A failure on the **canary** in stage 1 also rolls it back at the next
+  safe moment, and the stage ends. Stage 2 has its own failure rules (see
+  Stage 2).
 - A failure on the **comparison node** is recorded and stops rchash for that
   round, but turns nothing off.
 - **Background rate:** the flood already causes failures. The host's failures
@@ -500,6 +529,9 @@ Checked at every 1-minute sample, on every staked node of the host.
   resident memory (`bee_process_resident_memory_bytes`) stays above 90 % of
   its `GOMEMLIMIT` for 5 minutes. `GOMEMLIMIT` is read from the node's
   process environment (its systemd unit), not from a metric.
+- **Hard memory ceiling:** if the canary's resident memory comes within 10 %
+  of its systemd `MemoryMax`, where one is set, stop the node at once with a
+  graceful stop, which waits for a pending reveal (`stop-wait-for-reveal`).
 
 #### rchash runs
 
@@ -558,7 +590,11 @@ Throughput uses the logged duration for that reason.
 - **Comparison node:** another flooded node on the same host, on the same
   build with the setting off throughout, with the same `GOMEMLIMIT` and a
   push rate within plus or minus 25 % of the canary's at the time the two
-  are chosen.
+  are chosen. Its overlay must not share a prefix with the canary's at or
+  beyond the canary's storage radius
+  (`proximity(comparison, canary) < canary radius`), so that the canary's
+  widened forwards cannot land on it. The canary's `want_self_widened`
+  increase is reported next to the comparison node's received increase.
 
 Sequence:
 
@@ -581,13 +617,13 @@ Table: stage 1 pass rules
 
 | Result | Rule |
 |---|---|
-| Positive | The canary's `want_self_stored{depth="outside"}` rate falls by at least 90 % from the before window to the after window, **and** the ratio of the canary's `bee_pushsync_total_received` rate to the comparison node's falls by at least 50 %, **and** no stop rule fired |
+| Positive | The canary's `want_self_stored{depth="outside"}` rate falls by at least 90 % from the before window to the after window, **and** the ratio of the canary's `bee_pushsync_total_received` rate to the comparison node's falls by at least 50 %, **and** no stop rule fired: no failure and no resource stop on the canary |
 | Negative | The received-rate ratio falls by less than 20 % |
 | Inconclusive | Anything else |
 
 There is no throughput rule in stage 1. rchash runs are optional there and
-reported as context only. If stage 1 is not Positive, the canary's setting is
-turned off under the restart rule, and stage 2 does not start.
+reported as context only. If stage 1 is not Positive, the canary is rolled
+back to v0.1.6-rc.1 under the restart rule, and stage 2 does not start.
 
 #### Stage 2: host
 
@@ -595,29 +631,49 @@ Only after stage 1 is Positive.
 
 - **Nodes switched on:** every flooded node of the stage 1 host, where
   flooded means a `bee_pushsync_total_received` rate above 50 per second at
-  the time of the decision, measured over 60 s. They are restarted with the
-  setting on one at a time, each under the restart rule.
+  the time of the decision, measured over 60 s. They are restarted onto the
+  canary build with the setting on one at a time, each under the restart
+  rule.
 - **Comparison host:** another host with the same CPU type, left unchanged.
+  It needs at least 1 flooded node above 50 per second, and a summed
+  `bee_pushsync_total_received` rate within plus or minus 50 % of the canary
+  host's at the time of the decision. The baseline differences between the
+  two hosts, including different memory limits, cancel in the before/after
+  ratio.
 - **Before window:** the 4 rounds before the first stage-2 restart.
-- **After window:** rounds 1 to 4 after the last restart. Lost rounds extend
-  it by one round each, at most 4 extension rounds.
+- **After window:** rounds 1 to 4 after the last restart.
+- **Extension:** each window may be extended by up to 2 rounds, until it
+  holds 3 rchash runs on each host; otherwise the rchash part is not
+  measured.
 
 Measures, for both hosts:
 
 - host load, the 1-minute load average, as the mean per round;
 - the sum of `bee_pushsync_total_received` rates across the host's nodes;
-- rchash throughput on 3 flooded nodes of each host, each with its own
-  overlay as anchor, at least 3 runs per node per window (rule 7: report the
-  spread and the host load during each run; extend the windows, within the
-  cap, if needed);
+- rchash throughput on **one node per host**: the stage 1 canary on the
+  canary host, and one flooded node on the comparison host, each with its own
+  overlay as anchor, at least 3 runs per window (rule 7: report the spread
+  and the host load during each run). Runs on different hosts may overlap,
+  because they do not share a CPU; on one host there is never more than one
+  run at a time;
 - real lottery outcomes on the host: rounds selected (`neighborhood_selected`),
   commits made, sample durations (`lastSampleDurationSeconds`), and failures.
+
+**Failures in stage 2.**
+
+- **A freeze** on any switched-on node: roll back all switched-on nodes at
+  once, each with a graceful restart under the restart rule, and end the
+  canary.
+- **Otherwise**, failures are counted per round across the switched-on
+  nodes. If, over at least 4 rounds of the after window, that rate exceeds
+  the host's background rate per round by more than 0.25 failures per round,
+  roll back all switched-on nodes at safe moments.
 
 Table: stage 2 pass rules
 
 | Result | Rule |
 |---|---|
-| Positive | Host load relative to the comparison host falls by at least 30 % from the before window to the after window, **and** the median rchash throughput, after divided by before, is at least 1.5 times the comparison host's, **and** the host has no failures beyond its background rate |
+| Positive | Host load relative to the comparison host falls by at least 30 % from the before window to the after window, **and** the ratio of median rchash throughputs, canary host against comparison host, after against before, is at least 1.5, **and** the switched-on nodes' failure rate per round is no higher than the host's background rate per round |
 | Negative | Host load relative to the comparison host falls by less than 10 % |
 | Inconclusive | Anything else; also when the rchash part is not measured |
 
@@ -631,8 +687,8 @@ sample of about 2.32 million chunks within the sampling budget of 112 blocks
 (`samplingBudgetBlocks`, `pkg/storageincentives/agent.go` 151), 560 s at
 5-second blocks, needs about 4,140 chunks per second.
 
-**Rollback:** the setting off on every stage-2 node, one at a time, each at a
-moment the restart rule allows.
+**Rollback:** every stage-2 node back to v0.1.6-rc.1, one at a time, each at
+a moment the restart rule allows; after a freeze, as described above.
 
 The overdraft counter is read alongside: if the canary's want-self stores
 continue at a high rate and most of them are matched by
