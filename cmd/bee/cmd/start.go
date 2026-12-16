@@ -340,7 +340,7 @@ func buildBeeNode(ctx context.Context, c *command, cmd *cobra.Command, logger lo
 		BlockProfile:                    c.config.GetBool(optionNamePProfBlock),
 		PostageStallShutdown:            c.config.GetDuration(optionNamePostageStallShutdown),
 		StopWaitForReveal:               c.config.GetBool(optionNameStopWaitForReveal),
-		PushsyncWidenOnWantSelf:         c.config.GetBool(optionNamePushsyncWidenOnWantSelf),
+		PushsyncWidenOnWantSelf:         pushsyncWidenOnWantSelf(c.config),
 		BootnodeMode:                    bootNode,
 		Bootnodes:                       bootNodes,
 		CacheCapacity:                   c.config.GetUint64(optionNameCacheCapacity),

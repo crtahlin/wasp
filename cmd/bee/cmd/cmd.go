@@ -376,6 +376,12 @@ func reserveEvictionRate(config *viper.Viper) int {
 	return config.GetInt(optionNameReserveEvictionRate)
 }
 
+// pushsyncWidenOnWantSelf reads pushsync-widen-on-want-self for
+// node.Options (#979).
+func pushsyncWidenOnWantSelf(config *viper.Viper) bool {
+	return config.GetBool(optionNamePushsyncWidenOnWantSelf)
+}
+
 // inboundStreamLimits reads the inbound stream limit settings, as start
 // passes them to the node.
 func inboundStreamLimits(config *viper.Viper) libp2p.StreamLimitOptions {

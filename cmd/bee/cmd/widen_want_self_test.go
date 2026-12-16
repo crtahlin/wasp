@@ -12,8 +12,8 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// pushsyncWidenOnWantSelfFor reads pushsync-widen-on-want-self as the start
-// command does (#979).
+// pushsyncWidenOnWantSelfFor reads pushsync-widen-on-want-self through the
+// helper the start command uses to fill node.Options (#979).
 func pushsyncWidenOnWantSelfFor(t *testing.T, cfgBody string, args ...string) bool {
 	t.Helper()
 
@@ -36,12 +36,17 @@ func pushsyncWidenOnWantSelfFor(t *testing.T, cfgBody string, args ...string) bo
 	if err := c.config.BindPFlags(cmd.Flags()); err != nil {
 		t.Fatal(err)
 	}
-	return c.config.GetBool(optionNamePushsyncWidenOnWantSelf)
+	return pushsyncWidenOnWantSelf(c.config)
 }
 
 func TestPushsyncWidenOnWantSelfSetting(t *testing.T) {
 	t.Run("off by default", func(t *testing.T) {
 		if pushsyncWidenOnWantSelfFor(t, "") {
+			t.Fatal("got true, want false")
+		}
+	})
+	t.Run("another option on leaves it off", func(t *testing.T) {
+		if pushsyncWidenOnWantSelfFor(t, "stop-wait-for-reveal: true\n") {
 			t.Fatal("got true, want false")
 		}
 	})
