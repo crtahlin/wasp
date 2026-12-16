@@ -295,13 +295,21 @@ func TestReport(t *testing.T) {
 		}
 	}
 
+	// No report within the interval after a report.
+	if _, r := tr.Observe(peer(9), key(6999)); r != nil {
+		t.Fatal("a report right after a report")
+	}
+
 	// A new span: nothing carried over.
 	c.Add(repeatwatch.DefaultReportInterval)
 	_, r = tr.Observe(peer(9), key(7000))
 	if r == nil {
 		t.Fatal("no second report")
 	}
-	if r.MaxRepeats != 0 || r.PeersWithRepeats != 0 || len(r.Top) != 0 || r.Events != 1 || r.PeersWithEvents != 1 {
+	if r.Span != repeatwatch.DefaultReportInterval {
+		t.Fatalf("second span %s, want %s", r.Span, repeatwatch.DefaultReportInterval)
+	}
+	if r.MaxRepeats != 0 || r.PeersWithRepeats != 0 || len(r.Top) != 0 || r.Events != 2 || r.PeersWithEvents != 1 {
 		t.Fatalf("second report carries counts over: %+v", r)
 	}
 }
@@ -352,5 +360,30 @@ func TestPeerBound(t *testing.T) {
 	}
 	if r.MaxRepeats != 1 {
 		t.Fatalf("max repeats %d, want 1: the entry is tracked even when the peer is not counted", r.MaxRepeats)
+	}
+}
+
+// TestReportTieBrokenByExtra checks that of two peers with the same number
+// of repeats the one with the larger extra count ranks first, whatever the
+// order the map is read in. Twenty trials make a pass by chance unlikely.
+func TestReportTieBrokenByExtra(t *testing.T) {
+	t.Parallel()
+
+	for trial := range 20 {
+		c, o := newClock(), &observed{}
+		tr := newTracker(c, o, 0)
+		for p := range 2 {
+			tr.Observe(peer(p), key(p))
+			tr.Observe(peer(p), key(p))
+		}
+		tr.AddExtra(peer(trial % 2))
+		c.Add(repeatwatch.DefaultReportInterval)
+		_, r := tr.Observe(peer(3), key(99))
+		if r == nil || len(r.Top) != 2 {
+			t.Fatalf("trial %d: report %+v, want two named peers", trial, r)
+		}
+		if !r.Top[0].Peer.Equal(peer(trial % 2)) {
+			t.Fatalf("trial %d: rank 1 is %s, want the peer with the extra count %s", trial, r.Top[0].Peer, peer(trial%2))
+		}
 	}
 }

@@ -473,6 +473,13 @@ func TestRepeatReportLines(t *testing.T) {
 		if !strings.Contains(line, want) || !strings.Contains(line, `"rank"=`+string(rune('1'+rank))) {
 			t.Fatalf("rank %d line %q, want peer %s", rank+1, line, want)
 		}
+		// Peer 6-rank repeated its stored chunk 7-rank times; each repeat
+		// was already in the reserve.
+		repeats := `"repeats_same_peer"=` + string(rune('7'-rank))
+		inReserve := `"repeats_in_reserve"=` + string(rune('7'-rank))
+		if !strings.Contains(line, repeats) || !strings.Contains(line, inReserve) {
+			t.Fatalf("rank %d line %q, want %s and %s", rank+1, line, repeats, inReserve)
+		}
 	}
 
 	// Within the next 10 minutes nothing more is written; after them a span
