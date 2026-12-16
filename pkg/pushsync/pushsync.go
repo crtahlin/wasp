@@ -113,9 +113,9 @@ type PushSync struct {
 	capacityDoubling        uint8
 	overDraftRefreshLimiter *rate.Limiter
 
-	// widenOnWantSelf makes closestPeer widen its search on ErrWantSelf as
-	// well as on ErrNotFound, as Bee v2.8.4 does (#979). Off keeps the
-	// behaviour of Bee v2.8.3.
+	// widenOnWantSelf makes closestPeer try a closer reachable peer that is
+	// not healthy when no healthy peer is closer than this node (#979). Off
+	// keeps the behaviour of Bee v2.8.3.
 	widenOnWantSelf bool
 }
 
@@ -133,9 +133,9 @@ func (ps *PushSync) SetChunkHolder(h postage.ChunkHolder) {
 }
 
 // SetWidenOnWantSelf sets pushsync-widen-on-want-self: a forwarder that
-// finds no healthy peer closer than itself tries a closer peer that is only
-// unhealthy, then one that is only unreachable, before storing the chunk
-// itself (#979). Call it before the protocol starts serving.
+// finds no healthy peer closer than itself tries a closer reachable peer
+// that is not healthy before storing the chunk itself (#979). Call it before
+// the protocol starts serving.
 func (ps *PushSync) SetWidenOnWantSelf(on bool) {
 	ps.widenOnWantSelf = on
 }
@@ -360,13 +360,18 @@ func (ps *PushSync) handler(ctx context.Context, p p2p.Peer, stream p2p.Stream) 
 
 	switch receipt, err := ps.pushToClosest(ctx, chunk, false); {
 	case errors.Is(err, topology.ErrWantSelf):
+		stored, reason = true, "want self"
+		if err := store(ctx); err != nil {
+			return err
+		}
+		// Below the committed depth, the direct-store gate, the receipt is
+		// shallow for an uploader whose radius is the network radius.
 		depth := "inside"
-		if swarm.Proximity(ps.address.Bytes(), chunkAddress.Bytes()) < rad {
+		if swarm.Proximity(ps.address.Bytes(), chunkAddress.Bytes()) < committedDepth {
 			depth = "outside"
 		}
 		ps.metrics.WantSelfStored.WithLabelValues(depth).Inc()
-		stored, reason = true, "want self"
-		return store(ctx)
+		return nil
 	case err == nil:
 		ps.metrics.Forwarder.Inc()
 
@@ -514,6 +519,12 @@ func (ps *PushSync) pushToClosest(ctx context.Context, ch swarm.Chunk, origin bo
 
 			if err != nil {
 				if inflight == 0 {
+					// Closer peers skipped for overdraft also end in want
+					// self (#979). The skip list is dropped on return, so
+					// pruning it here changes nothing else.
+					if errors.Is(err, topology.ErrWantSelf) && skip.PruneExpiresAfter(idAddress, overDraftRefresh) > 0 {
+						ps.metrics.WantSelfOverdraft.Inc()
+					}
 					return nil, err
 				}
 				// inflight request in progress, wait for it's result
@@ -581,30 +592,34 @@ func (ps *PushSync) pushToClosest(ctx context.Context, ch swarm.Chunk, origin bo
 func (ps *PushSync) closestPeer(chunkAddress swarm.Address, origin bool, skipList []swarm.Address) (swarm.Address, error) {
 	includeSelf := ps.fullNode && !origin
 
-	// With self included, ErrWantSelf only says that no peer passing the
-	// filter is closer than this node. With pushsync-widen-on-want-self on,
-	// a closer peer that is merely unhealthy or unreachable is still a better
-	// destination than this node, so the search is widened in that case as
-	// well, as in Bee v2.8.4 (#979).
-	widen := func(err error) bool {
-		return errors.Is(err, topology.ErrNotFound) || (ps.widenOnWantSelf && errors.Is(err, topology.ErrWantSelf))
-	}
-
 	peer, err := ps.topologyDriver.ClosestPeer(chunkAddress, includeSelf, topology.Select{Reachable: true, Healthy: true}, skipList...)
-	if widen(err) {
-		wantSelf := errors.Is(err, topology.ErrWantSelf)
+	if errors.Is(err, topology.ErrNotFound) {
 		peer, err := ps.topologyDriver.ClosestPeer(chunkAddress, includeSelf, topology.Select{Reachable: true}, skipList...)
-		if widen(err) {
-			peer, err := ps.topologyDriver.ClosestPeer(chunkAddress, includeSelf, topology.Select{}, skipList...)
-			if wantSelf && err == nil {
-				ps.metrics.WantSelfWidened.WithLabelValues("any").Inc()
-			}
-			return peer, err
-		}
-		if wantSelf && err == nil {
-			ps.metrics.WantSelfWidened.WithLabelValues("reachable").Inc()
+		if errors.Is(err, topology.ErrNotFound) {
+			return ps.topologyDriver.ClosestPeer(chunkAddress, includeSelf, topology.Select{}, skipList...)
 		}
 		return peer, err
+	}
+
+	// With self included, ErrWantSelf only says that no healthy peer is
+	// closer than this node. With pushsync-widen-on-want-self on, a closer
+	// peer that is merely unhealthy is still a better destination than this
+	// node (#979). Unlike Bee v2.8.4, the search stops at reachable peers:
+	// a peer that is not publicly reachable may leave itself out of its own
+	// search and send the chunk back, a forwarding cycle.
+	if ps.widenOnWantSelf && errors.Is(err, topology.ErrWantSelf) {
+		wider, werr := ps.topologyDriver.ClosestPeer(chunkAddress, includeSelf, topology.Select{Reachable: true}, skipList...)
+		switch {
+		case werr == nil:
+			ps.metrics.WantSelfWidened.Inc()
+			return wider, nil
+		case errors.Is(werr, topology.ErrNotFound):
+			// peers left between the two searches; this node is still
+			// the closest candidate
+			return swarm.Address{}, err
+		default:
+			return wider, werr
+		}
 	}
 
 	return peer, err
