@@ -1672,9 +1672,7 @@ func NewBee(
 	}
 
 	pushSyncProtocol := pushsync.New(swarmAddress, networkID, nonce, p2ps, localStore, waitNetworkRFunc, kad, o.FullNodeMode && !o.BootnodeMode, pssService.TryUnwrap, gsocService.Handle, validStamp, logger, acc, pricer, signer, tracer, detector, shallowReceiptTolerance, uint8(o.ReserveCapacityDoubling))
-	if o.PushsyncRepeatFastPath {
-		pushSyncProtocol.SetRepeatFastPath(batchStore)
-	}
+	pushSyncProtocol.SetRepeatFastPath(repeatFastPathBatches(o.PushsyncRepeatFastPath, batchStore))
 	b.pushSyncCloser = pushSyncProtocol
 
 	// set the pushSyncer in the PSS
