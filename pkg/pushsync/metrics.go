@@ -38,6 +38,12 @@ type metrics struct {
 	RepeatTrackerDropped prometheus.Counter
 	WantSelfOutOfRadius  prometheus.Counter
 	ReceiptsSigned       prometheus.Counter
+
+	WantSelfStored    *prometheus.CounterVec
+	WantSelfWidened   prometheus.Counter
+	WantSelfOverdraft prometheus.Counter
+
+	WantSelfOverdraftWait prometheus.Counter
 }
 
 // repeatBuckets are the buckets of the repeats-per-entry histograms. A flood
@@ -209,6 +215,33 @@ func newMetrics() metrics {
 			Subsystem: subsystem,
 			Name:      "receipts_signed_total",
 			Help:      "Receipt signatures made for stored chunks; the receipt write can still fail afterwards (#967).",
+		}),
+		WantSelfStored: prometheus.NewCounterVec(
+			prometheus.CounterOpts{
+				Namespace: m.Namespace,
+				Subsystem: subsystem,
+				Name:      "want_self_stored_total",
+				Help:      "Pushed chunks this node stored and receipted because no closer peer was found (want self), by depth: outside means below the committed depth, so the receipt is shallow for an uploader at the network radius.",
+			},
+			[]string{"depth"},
+		),
+		WantSelfWidened: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: m.Namespace,
+			Subsystem: subsystem,
+			Name:      "want_self_widened_total",
+			Help:      "Peer searches where no healthy peer was closer than this node and pushsync-widen-on-want-self found a closer reachable peer.",
+		}),
+		WantSelfOverdraft: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: m.Namespace,
+			Subsystem: subsystem,
+			Name:      "want_self_overdraft_total",
+			Help:      "Forwarded pushes that ended in want self while closer peers were skipped for overdraft.",
+		}),
+		WantSelfOverdraftWait: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: m.Namespace,
+			Subsystem: subsystem,
+			Name:      "want_self_overdraft_wait_total",
+			Help:      "Overdraft refresh waits a forwarder took, under pushsync-wait-on-overdraft, instead of storing as want self.",
 		}),
 	}
 }

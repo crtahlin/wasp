@@ -85,11 +85,11 @@ func (l *logBuffer) lines(substr string) []string {
 	return out
 }
 
-// unreachableDriver reports the node as not reachable, so the handler skips
+// notReachableDriver reports the node as not reachable, so the handler skips
 // the direct store and asks pushToClosest.
-type unreachableDriver struct{ topology.Driver }
+type notReachableDriver struct{ topology.Driver }
 
-func (unreachableDriver) IsReachable() bool { return false }
+func (notReachableDriver) IsReachable() bool { return false }
 
 type repeatNodeOptions struct {
 	radius     uint8
@@ -400,7 +400,7 @@ func TestWantSelfOutOfRadius(t *testing.T) {
 		// at the storage radius.
 		{name: "between radius and committed depth", radius: po, doubling: 1, want: 0},
 		{name: "unreachable, inside the area of responsibility", radius: po,
-			driver: unreachableDriver{mock.NewTopologyDriver(mock.WithClosestPeerErr(topology.ErrWantSelf))}, want: 0},
+			driver: notReachableDriver{mock.NewTopologyDriver(mock.WithClosestPeerErr(topology.ErrWantSelf))}, want: 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
