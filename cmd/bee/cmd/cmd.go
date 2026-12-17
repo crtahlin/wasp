@@ -124,6 +124,7 @@ const (
 	optionNameSleepAfter                   = "sleep-after"
 	optionNameStorageIncentivesEnable      = "storage-incentives-enable"
 	optionNameStopWaitForReveal            = "stop-wait-for-reveal"
+	optionNamePushsyncWidenOnWantSelf      = "pushsync-widen-on-want-self"
 	optionNameStateStoreCacheCapacity      = "statestore-cache-capacity"
 	optionNameTargetNeighborhood           = "target-neighborhood"
 	optionNameNeighborhoodSuggester        = "neighborhood-suggester"
@@ -375,6 +376,12 @@ func reserveEvictionRate(config *viper.Viper) int {
 	return config.GetInt(optionNameReserveEvictionRate)
 }
 
+// pushsyncWidenOnWantSelf reads pushsync-widen-on-want-self for
+// node.Options (#979).
+func pushsyncWidenOnWantSelf(config *viper.Viper) bool {
+	return config.GetBool(optionNamePushsyncWidenOnWantSelf)
+}
+
 // inboundStreamLimits reads the inbound stream limit settings, as start
 // passes them to the node.
 func inboundStreamLimits(config *viper.Viper) libp2p.StreamLimitOptions {
@@ -498,6 +505,7 @@ func (c *command) setAllFlags(cmd *cobra.Command) {
 	cmd.Flags().Bool(optionNameAllowPrivateCIDRs, false, "allow to advertise private CIDRs to the public network")
 	cmd.Flags().Bool(optionNameStorageIncentivesEnable, true, "enable storage incentives feature")
 	cmd.Flags().Bool(optionNameStopWaitForReveal, true, "on a stop, wait for a pending storage-lottery reveal until it is mined or the round's reveal phase ends (up to about 200 s at 5-second blocks); a second signal ends the wait. Off, a stop right after a commit misses the reveal and the stake is frozen for twice as long as for a wrong reveal")
+	cmd.Flags().Bool(optionNamePushsyncWidenOnWantSelf, false, "when forwarding a pushed chunk and no healthy peer is closer than this node, try a closer reachable peer that is not healthy before storing the chunk here. Bee v2.8.4 widens further, to unreachable peers; wasp does not, because such a peer may send the chunk back. Off keeps the earlier behaviour: the chunk is stored here, below the committed depth its receipt is shallow, and a Bee v2.8.4 uploader rejects it and retries. On, a delivery can wait up to 30 s on a closer peer that does not answer, holding a stream and a credit reservation, and this node earns the price difference instead of the full price; the closer peer receives the chunks that belong to it. See docs/experiments/widen-on-want-self/spec.md")
 	cmd.Flags().Uint64(optionNameStateStoreCacheCapacity, 100_000, "lru memory caching capacity in number of statestore entries")
 	cmd.Flags().String(optionNameTargetNeighborhood, "", "neighborhood to target in binary format (ex: 111111001) for mining the initial overlay")
 	cmd.Flags().String(optionNameNeighborhoodSuggester, "https://api.swarmscan.io/v1/network/neighborhoods/suggestion", "suggester for target neighborhood")

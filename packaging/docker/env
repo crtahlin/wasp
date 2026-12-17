@@ -99,6 +99,8 @@
 # BEE_PPROF_PROFILE=false
 ## price oracle contract address (default empty)
 # BEE_PRICE_ORACLE_ADDRESS=
+## try a closer reachable but unhealthy peer before storing a forwarded chunk here, as Bee v2.8.4 does for reachable peers (default false)
+# BEE_PUSHSYNC_WIDEN_ON_WANT_SELF=false
 ## redistribution contract address (default empty)
 # BEE_REDISTRIBUTION_ADDRESS=
 ## reserve capacity doubling (default 0)

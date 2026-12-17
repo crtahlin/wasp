@@ -239,6 +239,12 @@ password-file: "/var/lib/bee/password"
 # pprof-profile: false
 ## price oracle contract address
 # price-oracle-address: ""
+## when forwarding a pushed chunk and no healthy peer is closer than this
+## node, try a closer reachable peer that is not healthy before storing it
+## here, as Bee v2.8.4 does for reachable peers. On, a delivery can wait up
+## to 30 s on a peer that does not answer. See docs/config-reference.yaml
+## (default false)
+# pushsync-widen-on-want-self: false
 ## redistribution contract address
 # redistribution-address: ""
 ## reserve capacity doubling
