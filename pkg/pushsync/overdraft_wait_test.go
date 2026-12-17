@@ -1,0 +1,123 @@
+// Copyright 2026 The Wasp Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package pushsync_test
+
+import (
+	"context"
+	"errors"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/ethersphere/bee/v2/pkg/accounting"
+	accountingmock "github.com/ethersphere/bee/v2/pkg/accounting/mock"
+	"github.com/ethersphere/bee/v2/pkg/pushsync"
+	"github.com/ethersphere/bee/v2/pkg/swarm"
+	"github.com/ethersphere/bee/v2/pkg/topology"
+)
+
+// alwaysStorer answers every unskipped search with the storer, a closer
+// peer that is healthy and reachable.
+func alwaysStorer(storer swarm.Address, _ bool, _ topology.Select, _ ...swarm.Address) (swarm.Address, error) {
+	return storer, nil
+}
+
+// refuseCredit refuses the forwarder's credit with every peer for the
+// first n calls, or always when n is negative.
+func refuseCredit(n int32) accounting.Interface {
+	var calls atomic.Int32
+	return accountingmock.NewAccounting(accountingmock.WithPrepareCreditFunc(func(peer swarm.Address, price uint64, originated bool) (accounting.Action, error) {
+		if n < 0 || calls.Add(1) <= n {
+			return nil, errOverdraft
+		}
+		return accountingmock.NewAccounting().MakeCreditAction(peer, price), nil
+	}))
+}
+
+// waitFor polls a counter for up to 2 s.
+func waitFor(t *testing.T, name string, read func() float64, want float64) {
+	t.Helper()
+	var got float64
+	for deadline := time.Now().Add(2 * time.Second); ; {
+		if got = read(); got == want || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got != want {
+		t.Fatalf("%s: got %v, want %v", name, got, want)
+	}
+}
+
+// TestWaitOnOverdraftRefusedOnce: a closer peer whose credit is refused
+// once, then accepted. With the setting on the forwarder waits once and
+// forwards; with it off it stores the chunk itself (#986).
+func TestWaitOnOverdraftRefusedOnce(t *testing.T) {
+	t.Parallel()
+
+	for _, wait := range []bool{false, true} {
+		t.Run(onOff(wait), func(t *testing.T) {
+			t.Parallel()
+
+			s := newWidenSetup(t, widenForwarder{acct: refuseCredit(1)}, alwaysStorer)
+			s.forwarder.SetWaitOnOverdraft(wait)
+			s.push(t)
+			if wait {
+				s.wantStoredAt(t, true)
+				waitFor(t, "overdraft waits", s.forwarder.WantSelfOverdraftWait, 1)
+				waitFor(t, "overdraft want self", s.forwarder.WantSelfOverdraft, 0)
+			} else {
+				s.wantStoredAt(t, false)
+				waitFor(t, "overdraft waits", s.forwarder.WantSelfOverdraftWait, 0)
+				waitFor(t, "overdraft want self", s.forwarder.WantSelfOverdraft, 1)
+			}
+		})
+	}
+}
+
+// TestWaitOnOverdraftContext: the wait ends when the context ends (#986).
+func TestWaitOnOverdraftContext(t *testing.T) {
+	t.Parallel()
+
+	s := newWidenSetup(t, widenForwarder{acct: refuseCredit(-1)}, alwaysStorer)
+	s.forwarder.SetWaitOnOverdraft(true)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	err := s.forwarder.ForwardToClosest(ctx, s.chunk)
+	if took := time.Since(start); took > 400*time.Millisecond {
+		t.Fatalf("returned after %v, want the wait to end with the context at 100 ms", took)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("got %v, want %v", err, context.DeadlineExceeded)
+	}
+	if got := s.forwarder.WantSelfOverdraftWait(); got != 1 {
+		t.Fatalf("overdraft waits: got %v, want 1", got)
+	}
+}
+
+// TestWaitOnOverdraftBounded: with credit always refused, a delivery waits
+// exactly MaxOverdraftWaits times, then returns want self as before (#986).
+func TestWaitOnOverdraftBounded(t *testing.T) {
+	t.Parallel()
+
+	s := newWidenSetup(t, widenForwarder{acct: refuseCredit(-1)}, alwaysStorer)
+	s.forwarder.SetWaitOnOverdraft(true)
+
+	// enough for the capped waits, far short of an uncapped loop
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err := s.forwarder.ForwardToClosest(ctx, s.chunk)
+	if !errors.Is(err, topology.ErrWantSelf) {
+		t.Fatalf("got %v, want %v", err, topology.ErrWantSelf)
+	}
+	if got, want := s.forwarder.WantSelfOverdraftWait(), float64(pushsync.MaxOverdraftWaits); got != want {
+		t.Fatalf("overdraft waits: got %v, want %v", got, want)
+	}
+	if got := s.forwarder.WantSelfOverdraft(); got != 1 {
+		t.Fatalf("overdraft want self: got %v, want 1", got)
+	}
+}
