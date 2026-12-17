@@ -649,9 +649,10 @@
 
 ## when forwarding a pushed chunk whose closer peers were skipped because
 ## this node would overdraw its credit with them, wait for the overdraft
-## refresh (600 ms) and search again, at most 3 times per delivery, before
-## storing the chunk here (default false). Bee v2.8.4 always waits, without
-## the cap; wasp takes it early behind this setting (issue #986).
+## refresh (600 ms) and search again, at most 3 times per delivery and only
+## when no push is in flight, before storing the chunk here (default false).
+## Bee v2.8.4 always waits, also with pushes in flight and without the cap;
+## wasp takes it early behind this setting (issue #986).
 ##
 ## Off keeps the earlier behaviour: the chunk is stored here, and below the
 ## committed depth its receipt is shallow, which a Bee v2.8.4 uploader rejects
