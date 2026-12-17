@@ -99,6 +99,8 @@
 # BEE_PPROF_PROFILE=false
 ## price oracle contract address (default empty)
 # BEE_PRICE_ORACLE_ADDRESS=
+## answer a pushed chunk already in the reserve with the same stamp without a new stamp check, reserve write or receipt signature; peers get the same receipt (default false)
+# BEE_PUSHSYNC_REPEAT_FAST_PATH=false
 ## redistribution contract address (default empty)
 # BEE_REDISTRIBUTION_ADDRESS=
 ## reserve capacity doubling (default 0)

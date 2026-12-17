@@ -191,6 +191,10 @@ type Options struct {
 	// PostageSyncBlockRange is the largest page of the postage listener's
 	// adaptive pager (postage-sync-block-range). Zero uses the default.
 	PostageSyncBlockRange uint64
+	// PushsyncRepeatFastPath answers a pushed chunk already in the reserve
+	// with the same stamp without stamp validation, without a reserve put
+	// and with a cached receipt signature (#969). Off keeps the full path.
+	PushsyncRepeatFastPath bool
 	// StopWaitForReveal makes a stop wait for a pending storage-lottery
 	// reveal, bounded by the end of its reveal phase (#725).
 	StopWaitForReveal               bool
@@ -1668,6 +1672,9 @@ func NewBee(
 	}
 
 	pushSyncProtocol := pushsync.New(swarmAddress, networkID, nonce, p2ps, localStore, waitNetworkRFunc, kad, o.FullNodeMode && !o.BootnodeMode, pssService.TryUnwrap, gsocService.Handle, validStamp, logger, acc, pricer, signer, tracer, detector, shallowReceiptTolerance, uint8(o.ReserveCapacityDoubling))
+	if o.PushsyncRepeatFastPath {
+		pushSyncProtocol.SetRepeatFastPath(batchStore)
+	}
 	b.pushSyncCloser = pushSyncProtocol
 
 	// set the pushSyncer in the PSS

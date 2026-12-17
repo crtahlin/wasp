@@ -124,6 +124,7 @@ const (
 	optionNameSleepAfter                   = "sleep-after"
 	optionNameStorageIncentivesEnable      = "storage-incentives-enable"
 	optionNameStopWaitForReveal            = "stop-wait-for-reveal"
+	optionNamePushsyncRepeatFastPath       = "pushsync-repeat-fast-path"
 	optionNameStateStoreCacheCapacity      = "statestore-cache-capacity"
 	optionNameTargetNeighborhood           = "target-neighborhood"
 	optionNameNeighborhoodSuggester        = "neighborhood-suggester"
@@ -375,6 +376,12 @@ func reserveEvictionRate(config *viper.Viper) int {
 	return config.GetInt(optionNameReserveEvictionRate)
 }
 
+// pushsyncRepeatFastPath reads pushsync-repeat-fast-path for node.Options
+// (#969).
+func pushsyncRepeatFastPath(config *viper.Viper) bool {
+	return config.GetBool(optionNamePushsyncRepeatFastPath)
+}
+
 // inboundStreamLimits reads the inbound stream limit settings, as start
 // passes them to the node.
 func inboundStreamLimits(config *viper.Viper) libp2p.StreamLimitOptions {
@@ -497,6 +504,7 @@ func (c *command) setAllFlags(cmd *cobra.Command) {
 	cmd.Flags().StringSlice(optionNameStaticNodes, []string{}, "protect nodes from getting kicked out on bootnode")
 	cmd.Flags().Bool(optionNameAllowPrivateCIDRs, false, "allow to advertise private CIDRs to the public network")
 	cmd.Flags().Bool(optionNameStorageIncentivesEnable, true, "enable storage incentives feature")
+	cmd.Flags().Bool(optionNamePushsyncRepeatFastPath, false, "answer a pushed chunk this node already has in its reserve with the same stamp without checking the stamp signature again, without a reserve write and with a cached receipt signature; the batch must still exist and the stamp index must still fit it. Peers get the same receipt bytes. On costs up to about 4 MB for the signature cache; a chunk loaded with 'bee db import' whose stamp was never checked can then be receipted on a repeat. See docs/experiments/repeat-fast-path/spec.md")
 	cmd.Flags().Bool(optionNameStopWaitForReveal, true, "on a stop, wait for a pending storage-lottery reveal until it is mined or the round's reveal phase ends (up to about 200 s at 5-second blocks); a second signal ends the wait. Off, a stop right after a commit misses the reveal and the stake is frozen for twice as long as for a wrong reveal")
 	cmd.Flags().Uint64(optionNameStateStoreCacheCapacity, 100_000, "lru memory caching capacity in number of statestore entries")
 	cmd.Flags().String(optionNameTargetNeighborhood, "", "neighborhood to target in binary format (ex: 111111001) for mining the initial overlay")

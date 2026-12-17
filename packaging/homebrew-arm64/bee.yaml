@@ -234,6 +234,11 @@ password-file: "/opt/homebrew/var/lib/swarm-bee/password"
 # pprof-profile: false
 ## price oracle contract address
 # price-oracle-address: ""
+## answer a pushed chunk already in the reserve with the same stamp without
+## checking the stamp signature again, without a reserve write and with a
+## cached receipt signature; peers get the same receipt. Uses up to about
+## 4 MB. See docs/config-reference.yaml (default false)
+# pushsync-repeat-fast-path: false
 ## redistribution contract address
 # redistribution-address: ""
 ## reserve capacity doubling
