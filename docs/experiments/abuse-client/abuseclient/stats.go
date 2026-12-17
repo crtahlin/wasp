@@ -98,9 +98,14 @@ type pushReport struct {
 	RepeatsDiffering  int            `json:"repeat_receipts_differing,omitempty"`
 	ReceiptSeconds    percentiles    `json:"receipt_seconds"`
 	AchievedPerSecond float64        `json:"achieved_per_second"`
+	// AchievedScheduled is the pushes sent per second of the scheduled
+	// -duration, which is comparable with -rate; AchievedPerSecond
+	// divides by the wall-clock run, which includes waiting for the last
+	// receipts and ends early when strict-origin finishes.
+	AchievedScheduled float64 `json:"achieved_per_second_scheduled"`
 }
 
-func (s *pushStats) report(elapsed time.Duration) pushReport {
+func (s *pushStats) report(elapsed, scheduled time.Duration) pushReport {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	r := pushReport{
@@ -116,6 +121,9 @@ func (s *pushStats) report(elapsed time.Duration) pushReport {
 	}
 	if elapsed > 0 {
 		r.AchievedPerSecond = float64(s.sent) / elapsed.Seconds()
+	}
+	if scheduled > 0 {
+		r.AchievedScheduled = float64(s.sent) / scheduled.Seconds()
 	}
 	return r
 }

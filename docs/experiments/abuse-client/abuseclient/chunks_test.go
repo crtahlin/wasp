@@ -10,10 +10,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"testing"
 
+	beeconfig "github.com/ethersphere/bee/v2/pkg/config"
 	"github.com/ethersphere/bee/v2/pkg/crypto"
 	"github.com/ethersphere/bee/v2/pkg/pushsync/pb"
 	"github.com/ethersphere/bee/v2/pkg/swarm"
@@ -121,10 +124,22 @@ func TestCheckReceipt(t *testing.T) {
 	}
 }
 
-// stamperServer answers POST /envelope/{address} the way the node does.
-func stamperServer(t *testing.T, batch []byte) *httptest.Server {
+const (
+	// testNetworkID is a private network: its chain is not fixed by the
+	// network id, so any chain but mainnet's is accepted.
+	testNetworkID = 7
+	testChainID   = 12345
+)
+
+// stamperServer answers GET /wallet with chainID and POST
+// /envelope/{address} the way the node does.
+func stamperServer(t *testing.T, batch []byte, chainID int64) *httptest.Server {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/wallet" {
+			_ = json.NewEncoder(w).Encode(walletResponse{ChainID: chainID})
+			return
+		}
 		if r.Method != http.MethodPost || len(r.URL.Path) != len("/envelope/")+64 {
 			http.Error(w, "bad request", http.StatusBadRequest)
 			return
@@ -148,7 +163,7 @@ func TestStamper(t *testing.T) {
 	t.Parallel()
 
 	batch := bytes.Repeat([]byte{9}, 32)
-	srv := stamperServer(t, batch)
+	srv := stamperServer(t, batch, testChainID)
 
 	st, err := newStamper(srv.URL, batch).stamp(context.Background(), swarm.RandAddress(t))
 	if err != nil {
@@ -168,6 +183,60 @@ func TestStamper(t *testing.T) {
 	}
 	if bytes.Contains([]byte(err.Error()), []byte(srv.URL)) {
 		t.Fatalf("error names the API address: %v", err)
+	}
+}
+
+// The stamping node must not be on the mainnet chain, and must be on the
+// chain the network id implies where the network fixes one.
+func TestStamperCheckChain(t *testing.T) {
+	t.Parallel()
+
+	batch := bytes.Repeat([]byte{9}, 32)
+	for _, tc := range []struct {
+		networkID uint64
+		chainID   int64
+		want      error
+	}{
+		{networkID: 10, chainID: beeconfig.Testnet.ChainID},
+		{networkID: 10, chainID: beeconfig.Mainnet.ChainID, want: errStamperMainnet},
+		{networkID: 10, chainID: testChainID, want: errStamperChain},
+		{networkID: 5, chainID: beeconfig.Testnet.ChainID},
+		{networkID: 5, chainID: testChainID, want: errStamperChain},
+		{networkID: testNetworkID, chainID: testChainID},
+		{networkID: testNetworkID, chainID: beeconfig.Mainnet.ChainID, want: errStamperMainnet},
+	} {
+		srv := stamperServer(t, batch, tc.chainID)
+		err := newStamper(srv.URL, batch).checkChain(context.Background(), tc.networkID)
+		if !errors.Is(err, tc.want) {
+			t.Fatalf("network %d, chain %d: got %v, want %v", tc.networkID, tc.chainID, err, tc.want)
+		}
+	}
+
+	failing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		// A well-formed body, so only the status check refuses it.
+		w.WriteHeader(http.StatusInternalServerError)
+		_ = json.NewEncoder(w).Encode(walletResponse{ChainID: testChainID})
+	}))
+	t.Cleanup(failing.Close)
+	if err := newStamper(failing.URL, batch).checkChain(context.Background(), testNetworkID); err == nil {
+		t.Fatal("accepted a stamping node whose chain is unknown")
+	}
+}
+
+// run checks the stamping node before it creates any identity: a run
+// against a stamping node on mainnet fails with that error, not with a
+// connection error to the (unreachable) target.
+func TestRunRefusesMainnetStamper(t *testing.T) {
+	t.Parallel()
+
+	batch := bytes.Repeat([]byte{9}, 32)
+	srv := stamperServer(t, batch, beeconfig.Mainnet.ChainID)
+	m := validArgs()
+	m["-network-id"] = strconv.Itoa(testNetworkID)
+	m["-stamper-api"] = srv.URL
+	m["-batch-id"] = hex.EncodeToString(batch)
+	if err := run(context.Background(), argList(m), io.Discard, io.Discard); !errors.Is(err, errStamperMainnet) {
+		t.Fatalf("got %v, want %v", err, errStamperMainnet)
 	}
 }
 

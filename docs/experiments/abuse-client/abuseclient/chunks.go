@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"github.com/ethersphere/bee/v2/pkg/cac"
+	"github.com/ethersphere/bee/v2/pkg/chainprofile"
+	beeconfig "github.com/ethersphere/bee/v2/pkg/config"
 	"github.com/ethersphere/bee/v2/pkg/crypto"
 	"github.com/ethersphere/bee/v2/pkg/postage"
 	"github.com/ethersphere/bee/v2/pkg/pushsync/pb"
@@ -34,7 +36,11 @@ const (
 	basePrice = 10_000
 )
 
-var errMineExhausted = errors.New("no chunk found in the proximity range")
+var (
+	errMineExhausted  = errors.New("no chunk found in the proximity range")
+	errStamperMainnet = errors.New("the stamping node is on the mainnet chain; this tool runs only against testnet or private bench networks")
+	errStamperChain   = errors.New("the stamping node is on another chain than -network-id implies")
+)
 
 // mineChunk returns a random content-addressed chunk whose address has a
 // proximity to anchor in [poMin, poMax]. It gives up after maxTries
@@ -86,6 +92,40 @@ type envelopeResponse struct {
 	Index     string `json:"index"`
 	Timestamp string `json:"timestamp"`
 	Signature string `json:"signature"`
+}
+
+type walletResponse struct {
+	ChainID int64 `json:"chainID"`
+}
+
+// checkChain refuses a stamping node on the mainnet chain, and one on
+// another chain than networkID implies where the network fixes its chain.
+// The node API has no endpoint for the network id, so the chain id of
+// GET /wallet stands in for it. It runs before any stamp is requested.
+func (s *stamper) checkChain(ctx context.Context, networkID uint64) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.api+"/wallet", nil)
+	if err != nil {
+		return errors.New("stamper: build request")
+	}
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return errors.New("stamper: request failed")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("stamper: wallet status %d", resp.StatusCode)
+	}
+	var w walletResponse
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<16)).Decode(&w); err != nil {
+		return fmt.Errorf("stamper: decode wallet: %w", err)
+	}
+	if w.ChainID == beeconfig.Mainnet.ChainID {
+		return errStamperMainnet
+	}
+	if want := chainprofile.NetworkChainID(networkID); want != chainprofile.FromEndpoint && w.ChainID != want {
+		return fmt.Errorf("%w: chain %d, want %d", errStamperChain, w.ChainID, want)
+	}
+	return nil
 }
 
 // stamp returns a stamp for the chunk address. Its errors never name the

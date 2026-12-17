@@ -10,12 +10,19 @@
 //     valid stamps;
 //   - strict-origin: push chunks through the target and push each again on
 //     a shallow receipt, using Bee v2.8.4's receipt check, up to a budget
-//     of pushes per chunk.
+//     of pushes per chunk. This is an upper-bound model of v2.8.4's
+//     retries, not a replica: it leaves out the 5-minute skip of a failed
+//     first hop shared across pusher retries, the 5 s preemptive retry,
+//     the multiplexed parallel pushes and the pusher's unlimited retries
+//     on ErrNoPush. Compare runs with a setting off and on; absolute
+//     repeat rates are not comparable with mainnet.
 //
 // It is for the bench only. It refuses to run without an explicit target
 // multiaddress and network id, refuses network id 1 (mainnet), and the
 // handshake itself refuses a target on any other network than the one
-// given. It is a main package under docs/, so the node binary cannot
+// given. The stamping node is refused when GET /wallet reports the
+// mainnet chain, or another chain than the network id implies. It is a
+// main package under docs/, so the node binary cannot
 // import it. See docs/experiments/abuse-client/spec.md and the abuse client
 // section of docs/agent-playbooks/test-bench.md.
 //
@@ -60,11 +67,14 @@ func main() {
 
 // report is the JSON written at the end of a run.
 type report struct {
-	Config         config         `json:"config"`
-	Start          time.Time      `json:"start"`
-	End            time.Time      `json:"end"`
-	Identities     int            `json:"identities_connected"`
-	SetupDropped   int            `json:"setup_chunks_dropped,omitempty"`
+	Config       config    `json:"config"`
+	Start        time.Time `json:"start"`
+	End          time.Time `json:"end"`
+	Identities   int       `json:"identities_connected"`
+	SetupDropped int       `json:"setup_chunks_dropped,omitempty"`
+	// Schedule counts operations, not pushes: a started operation can end
+	// without a push (skipped_budget, skipped_no_chunk_ready). Pushes
+	// sent are Pushes.Sent.
 	Schedule       scheduleResult `json:"schedule"`
 	Pushes         pushReport     `json:"pushes"`
 	Origin         *originReport  `json:"strict_origin,omitempty"`
@@ -77,6 +87,12 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 	logf := func(format string, a ...any) { fmt.Fprintf(stderr, format+"\n", a...) }
+
+	// The stamping node is checked before any key or connection is made.
+	st := newStamper(cfg.StamperAPI, cfg.BatchID)
+	if err := st.checkChain(ctx, cfg.NetworkID); err != nil {
+		return err
+	}
 
 	// Identities.
 	ids := make([]*identity, 0, cfg.Identities)
@@ -120,7 +136,6 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	if cfg.AnchorSet {
 		anchor = cfg.Anchor
 	}
-	st := newStamper(cfg.StamperAPI, cfg.BatchID)
 	chunks := make([]swarm.Chunk, 0, cfg.Chunks)
 	var priceSum uint64
 	for i := 0; i < cfg.Chunks; i++ {
@@ -152,7 +167,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	var origin *strictOrigin
 	switch cfg.Pattern {
 	case patternRepeatHeld:
-		held, dropped := setupHeld(ctx, peers, chunks, cfg.NetworkID)
+		// The setup is bounded by -duration, so a target that never
+		// receipts cannot hold the run.
+		setupCtx, cancelSetup := context.WithTimeout(ctx, cfg.Duration)
+		held, dropped := setupHeld(setupCtx, peers, chunks, cfg.NetworkID)
+		cancelSetup()
 		rep.SetupDropped = dropped
 		if len(held) == 0 {
 			return errors.New("no chunk was receipted by the target inside its own radius; raise -po-min to the target's storage radius")
@@ -191,7 +210,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	finish()
 	<-progressDone
 
-	rep.Pushes = stats.report(rep.End.Sub(rep.Start))
+	rep.Pushes = stats.report(rep.End.Sub(rep.Start), cfg.Duration)
 	if origin != nil {
 		o := origin.report()
 		rep.Origin = &o

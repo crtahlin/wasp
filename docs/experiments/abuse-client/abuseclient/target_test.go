@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"math/big"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -42,6 +43,8 @@ type testTargetNode struct {
 	addr       ma.Multiaddr
 	deliveries atomic.Int64
 	payments   atomic.Int64
+	// silent makes the target read deliveries and never answer them.
+	silent atomic.Bool
 }
 
 func newTestTarget(t *testing.T, networkID uint64, receiptRadius uint32) *testTargetNode {
@@ -113,6 +116,10 @@ func newTestTarget(t *testing.T, networkID uint64, receiptRadius uint32) *testTa
 				return err
 			}
 			tt.deliveries.Add(1)
+			if tt.silent.Load() {
+				<-ctx.Done()
+				return ctx.Err()
+			}
 			if len(d.Stamp) != postage.StampSize {
 				return w.WriteMsgWithContext(ctx, &pb.Receipt{Err: "bad stamp"})
 			}
@@ -161,7 +168,7 @@ func newTestTarget(t *testing.T, networkID uint64, receiptRadius uint32) *testTa
 func TestConnectRefusesOtherNetwork(t *testing.T) {
 	t.Parallel()
 
-	target := newTestTarget(t, 5, 0)
+	target := newTestTarget(t, testNetworkID, 0)
 	id, err := newIdentity(context.Background(), 10, "127.0.0.1:0", log.Noop)
 	if err != nil {
 		t.Fatal(err)
@@ -180,7 +187,7 @@ func TestConnectRefusesOtherNetwork(t *testing.T) {
 func TestPushRoundTrip(t *testing.T) {
 	t.Parallel()
 
-	const networkID = 5
+	const networkID = testNetworkID
 	target := newTestTarget(t, networkID, 0)
 	ctx := context.Background()
 	id, err := newIdentity(ctx, networkID, "127.0.0.1:0", log.Noop)
@@ -223,18 +230,27 @@ func TestPushRoundTrip(t *testing.T) {
 
 func runTool(t *testing.T, target *testTargetNode, extra ...string) report {
 	t.Helper()
+	rep, err := runToolErr(t, target, extra...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rep
+}
+
+func runToolErr(t *testing.T, target *testTargetNode, extra ...string) (report, error) {
+	t.Helper()
 	batch := bytes.Repeat([]byte{4}, 32)
-	srv := stamperServer(t, batch)
+	srv := stamperServer(t, batch, testChainID)
 	args := append([]string{
 		"-target=" + target.addr.String(),
-		"-network-id=5",
+		"-network-id=" + strconv.Itoa(testNetworkID),
 		"-stamper-api=" + srv.URL,
 		"-batch-id=" + hex.EncodeToString(batch),
 		"-identities=2",
 	}, extra...)
 	var out, errOut bytes.Buffer
 	if err := run(context.Background(), args, &out, &errOut); err != nil {
-		t.Fatalf("run: %v\n%s", err, errOut.String())
+		return report{}, err
 	}
 	var rep report
 	if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
@@ -243,13 +259,30 @@ func runTool(t *testing.T, target *testTargetNode, extra ...string) report {
 	if strings.Contains(out.String(), srv.URL) || strings.Contains(out.String(), hex.EncodeToString(batch)) {
 		t.Fatal("the report names the stamper API or the batch")
 	}
-	return rep
+	return rep, nil
+}
+
+// A target that never answers cannot hold the repeat-held setup longer
+// than -duration.
+func TestRunSetupBounded(t *testing.T) {
+	t.Parallel()
+
+	target := newTestTarget(t, testNetworkID, 0)
+	target.silent.Store(true)
+	start := time.Now()
+	_, err := runToolErr(t, target, "-pattern=repeat-held", "-rate=10", "-duration=1s", "-chunks=3")
+	if err == nil || !strings.Contains(err.Error(), "no chunk was receipted") {
+		t.Fatalf("got %v, want the setup to end with no chunk held", err)
+	}
+	if d := time.Since(start); d > 15*time.Second {
+		t.Fatalf("setup took %v with -duration 1s", d)
+	}
 }
 
 func TestRunRepeatHeld(t *testing.T) {
 	t.Parallel()
 
-	target := newTestTarget(t, 5, 0)
+	target := newTestTarget(t, testNetworkID, 0)
 	rep := runTool(t, target, "-pattern=repeat-held", "-rate=40", "-duration=500ms", "-chunks=3")
 
 	if rep.Identities != 2 || rep.Schedule.Due != 20 || rep.Schedule.Started+rep.Schedule.SkippedBusy != 20 {
@@ -260,6 +293,9 @@ func TestRunRepeatHeld(t *testing.T) {
 	}
 	if rep.Pushes.RepeatsIdentical != rep.Pushes.Receipts || rep.Pushes.RepeatsDiffering != 0 {
 		t.Fatalf("repeat receipts: %+v", rep.Pushes)
+	}
+	if want := float64(rep.Pushes.Sent) / 0.5; rep.Pushes.AchievedScheduled != want {
+		t.Fatalf("achieved over the scheduled duration %v, want %v", rep.Pushes.AchievedScheduled, want)
 	}
 	// Three setup pushes, then one delivery per push sent.
 	if got, want := target.deliveries.Load(), int64(3+rep.Pushes.Sent); got != want {
@@ -272,7 +308,7 @@ func TestRunRepeatHeld(t *testing.T) {
 func TestRunStrictOrigin(t *testing.T) {
 	t.Parallel()
 
-	target := newTestTarget(t, 5, uint32(swarm.MaxPO)+1)
+	target := newTestTarget(t, testNetworkID, uint32(swarm.MaxPO)+1)
 	rep := runTool(t, target, "-pattern=strict-origin", "-rate=100", "-duration=10s", "-chunks=2", "-retries=3")
 
 	o := rep.Origin

@@ -288,7 +288,11 @@ What it needs:
   owns the batch, through its `POST /envelope/{address}` API. Pass its API
   address as `-stamper-api` and the batch as `-batch-id`. Keep both out of
   anything committed (rule 10 in `AGENTS.md`); the tool's output does not
-  contain them.
+  contain them. Before it asks for any stamp, the tool reads the stamping
+  node's `GET /wallet` and refuses it when `chainID` is the mainnet chain, or
+  is not the chain `-network-id` implies (the testnet chain for network 10).
+  The API has no endpoint for the network id, so the chain id stands in for
+  it; a private network's chain is accepted as long as it is not mainnet's.
 - **The target's storage radius**, from `GET /status` (`storageRadius`), for
   `-po-min` in the repeat-held pattern.
 
@@ -308,6 +312,14 @@ Two patterns are implemented:
   -stamper-api "$STAMPER" -batch-id "$BATCH" > run-b1.json
 ```
 
+**strict-origin is an upper-bound model of Bee v2.8.4's retries, not a
+replica.** It spends the whole 32 x 6 budget per chunk on the target as fast as
+`-rate` allows, and leaves out the 5-minute skip of a failed first hop (shared
+across the pusher's retries), the 5 s preemptive retry, the multiplexed
+parallel pushes and the pusher's unlimited retries on `ErrNoPush`. Compare runs
+with a setting off and on; do not compare its absolute repeat rates with the
+mainnet figures.
+
 `-anchor` measures the chunk proximity to another overlay than the target's,
 for chunks the target should forward (#986). `-origin-radius` sets the
 origin's own radius in the receipt check.
@@ -324,9 +336,15 @@ identities for a higher rate; the target admits at most `light-node-limit`
 
 The result is one JSON object on standard output: the schedule (operations
 due, started, `skipped_busy`), the pushes (receipts, shallow receipts, error
-receipts by text, stream errors, receipt time percentiles, achieved rate), and
+receipts by text, stream errors, receipt time percentiles, and the achieved
+rate over the wall-clock run and over the scheduled `-duration`), and
 for strict-origin the pushes per chunk and how each chunk ended. Keep it
 outside the repository and quote the numbers in the item's `results.md`.
+`started` counts operations, not pushes: an operation can end without a push
+when the budget holds it back (`skipped_budget`) or, in strict-origin, when
+no chunk is ready (`skipped_no_chunk_ready`). The pushes sent are `sent`. The
+repeat-held setup is bounded by `-duration`; a target that never receipts
+ends the run with an error.
 
 Before an item uses the tool for the first time on a build, check that the
 target's `bee_pushsync_total_received` grew by the `sent` count of the run,
