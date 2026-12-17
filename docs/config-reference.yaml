@@ -647,6 +647,43 @@
 ## docs/experiments/content-providers/spec.md
 # providers-enable: false
 
+## when forwarding a pushed chunk whose closer peers were skipped because
+## this node would overdraw its credit with them, wait for the overdraft
+## refresh (600 ms) and search again, at most 3 times per delivery and only
+## when no push is in flight, before storing the chunk here (default false).
+## Bee v2.8.4 always waits, also with pushes in flight and without the cap;
+## wasp takes it early behind this setting (issue #986).
+##
+## Off keeps the earlier behaviour: the chunk is stored here, and below the
+## committed depth its receipt is shallow, which a Bee v2.8.4 uploader rejects
+## and retries. Turning it on costs this node up to 1.8 s more per such
+## delivery, holding its stream, a goroutine and the handler's context, and
+## the previous hop waits as long for its receipt. The closer peer receives
+## the chunk that belongs to it. Origins and light nodes are not affected.
+## See docs/experiments/overdraft-wait/spec.md
+# pushsync-wait-on-overdraft: false
+
+## when forwarding a pushed chunk and no healthy peer is closer than this
+## node, try a closer reachable peer that is not healthy before storing the
+## chunk here (default false). Bee v2.8.4 always widens, and further, to
+## unreachable peers; wasp takes the fix early behind this setting and stops
+## at reachable peers, because a peer that is not publicly reachable may leave
+## itself out of its own search and send the chunk back (issue #979).
+##
+## Off keeps the earlier behaviour: such a chunk is stored here although a
+## closer peer exists. Below the committed depth (the storage radius plus
+## reserve-capacity-doubling) its receipt is shallow, and a Bee v2.8.4
+## uploader rejects it and retries through another peer.
+## Turning it on costs this node waiting pushes: a delivery can wait up to
+## 30 s on a closer peer that does not answer, holding a stream, a goroutine
+## and a credit reservation, and then fails back to the previous hop. For a
+## forwarded chunk this node earns the price difference instead of the full
+## price. It saves the disk writes and receipts of these stores. For other
+## nodes, the closer peer receives the chunks that belong to it. Origins and
+## light nodes are not affected.
+## See docs/experiments/widen-on-want-self/spec.md
+# pushsync-widen-on-want-self: false
+
 ## how the refresh allowance raises a peer's overdraft limit inside the first
 ## second after a refreshment: step (default, grants nothing until a full
 ## second has elapsed and then a whole refresh rate, which is Bee's behavior)

@@ -203,7 +203,7 @@ process, ten runs per arm, 3 s per run, compared with `benchstat`.
 | SOC, 15 threads | 15.41 us ± 5 % | 15.46 us ± 6 % | +0.32 % | 0.97 |
 | **All four (geometric mean)** | | | **+0.33 %** | |
 
-**Result: every gate passes.** Sequentially the tracker adds about 0.5 us,
+**Result: every gate passes.** The parallel arms spread by about 4 to 6 % from run to run, more than the 1 % limit, so the gate counts a rise only when `benchstat` marks it significant (spec, Design part 5). None of the four arms is significant at p < 0.05 except CAC sequential (+0.49 %), which is under 1 %. A review re-run (six interleaved runs per arm, 2 s each) gave +0.45 %, −0.1 %, +1.02 % and +0.86 %, none significant (p = 0.18 to 0.94). Sequentially the tracker adds about 0.5 us,
 which matches its own measured cost and is under 0.5 % of a delivery. Under
 contention, with one chunk repeated as in the #966 flood, the difference is
 smaller than the spread of the runs. At the measured 950 deliveries per
