@@ -13,9 +13,13 @@ import (
 
 	"github.com/ethersphere/bee/v2/pkg/accounting"
 	accountingmock "github.com/ethersphere/bee/v2/pkg/accounting/mock"
+	"github.com/ethersphere/bee/v2/pkg/p2p"
+	"github.com/ethersphere/bee/v2/pkg/p2p/streamtest"
 	"github.com/ethersphere/bee/v2/pkg/pushsync"
+	testingc "github.com/ethersphere/bee/v2/pkg/storage/testing"
 	"github.com/ethersphere/bee/v2/pkg/swarm"
 	"github.com/ethersphere/bee/v2/pkg/topology"
+	"github.com/ethersphere/bee/v2/pkg/topology/mock"
 )
 
 // alwaysStorer answers every unskipped search with the storer, a closer
@@ -142,5 +146,78 @@ func TestWaitOnOverdraftNoEntries(t *testing.T) {
 	}
 	if got := s.forwarder.WantSelfOverdraftWait(); got != 0 {
 		t.Fatalf("overdraft waits: got %v, want 0", got)
+	}
+}
+
+// TestWaitOnOverdraftNotWhileInFlight: while a push is in flight, a want
+// self with a peer skipped for overdraft does not wait; the forwarder waits
+// for the push's result as before (#986).
+func TestWaitOnOverdraftNotWhileInFlight(t *testing.T) {
+	t.Parallel()
+
+	const slowPush = 1500 * time.Millisecond
+
+	chunk := testingc.GenerateTestRandomChunk()
+	flipBit := func(a swarm.Address, bit int) swarm.Address {
+		b := a.Clone().Bytes()
+		b[bit/8] ^= 0x80 >> (bit % 8)
+		return swarm.NewAddress(b)
+	}
+	forwarder := flipBit(chunk.Address(), widenRadius-1)
+	// slow is within the radius, so the forwarder also tries a second peer
+	// while its push to slow is in flight; overdrawn refuses credit
+	slow := flipBit(chunk.Address(), widenRadius+1)
+	overdrawn := flipBit(chunk.Address(), widenRadius+2)
+
+	// the slow peer answers no push before slowPush, then fails it
+	slowSpec := p2p.ProtocolSpec{
+		Name:    pushsync.ProtocolName,
+		Version: pushsync.ProtocolVersion,
+		StreamSpecs: []p2p.StreamSpec{{
+			Name: pushsync.StreamName,
+			Handler: func(ctx context.Context, _ p2p.Peer, stream p2p.Stream) error {
+				select {
+				case <-time.After(slowPush):
+				case <-ctx.Done():
+				}
+				_ = stream.Reset()
+				return errors.New("slow peer failed")
+			},
+		}},
+	}
+	acct := accountingmock.NewAccounting(accountingmock.WithPrepareCreditFunc(func(peer swarm.Address, price uint64, _ bool) (accounting.Action, error) {
+		if peer.Equal(overdrawn) {
+			return nil, errOverdraft
+		}
+		return accountingmock.NewAccounting().MakeCreditAction(peer, price), nil
+	}))
+	driver := mock.NewTopologyDriver(mock.WithClosestPeerFunc(func(_ swarm.Address, _ bool, _ topology.Select, skipPeers ...swarm.Address) (swarm.Address, error) {
+		for _, p := range []swarm.Address{slow, overdrawn} {
+			if !swarm.ContainsAddress(skipPeers, p) {
+				return p, nil
+			}
+		}
+		return swarm.ZeroAddress, topology.ErrWantSelf
+	}))
+	recorder := streamtest.New(streamtest.WithProtocols(slowSpec), streamtest.WithBaseAddr(forwarder))
+	ps, _ := newWidenNode(t, forwarder, recorder, newSigner(t), 0, acct, driver)
+	ps.SetWaitOnOverdraft(true)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- ps.ForwardToClosest(ctx, chunk) }()
+
+	// the overdraft skip of the second peer happens right away, while the
+	// push to the slow peer is still in flight
+	time.Sleep(slowPush * 2 / 3)
+	if got := ps.WantSelfOverdraftWait(); got != 0 {
+		t.Fatalf("overdraft waits while a push was in flight: got %v, want 0", got)
+	}
+
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal("push did not end")
 	}
 }
