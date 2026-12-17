@@ -38,6 +38,8 @@ func (ps *PushSync) DisableRepeatTracker() { ps.repeats = nil }
 // RepeatMetrics are the repeat counters of #967, read for tests.
 type RepeatMetrics struct {
 	Held, SamePeer, Dropped, WantSelfOutOfRadius, ReceiptsSigned float64
+	// FastPath counts repeat fast-path answers (#969).
+	FastPath float64
 	// PerPeerChunk is the number of observations of the histogram, and
 	// PerPeerChunkSum their sum.
 	PerPeerChunk, PerPeerChunkSum float64
@@ -60,6 +62,7 @@ func (ps *PushSync) RepeatMetrics() RepeatMetrics {
 		Dropped:             read(ps.metrics.RepeatTrackerDropped),
 		WantSelfOutOfRadius: read(ps.metrics.WantSelfOutOfRadius),
 		ReceiptsSigned:      read(ps.metrics.ReceiptsSigned),
+		FastPath:            read(ps.metrics.RepeatFastPath),
 		PerPeerChunk:        float64(h.GetHistogram().GetSampleCount()),
 		PerPeerChunkSum:     h.GetHistogram().GetSampleSum(),
 	}
