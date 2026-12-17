@@ -191,6 +191,10 @@ type Options struct {
 	// PostageSyncBlockRange is the largest page of the postage listener's
 	// adaptive pager (postage-sync-block-range). Zero uses the default.
 	PostageSyncBlockRange uint64
+	// PushsyncRepeatFastPath answers a pushed chunk already in the reserve
+	// with the same stamp without stamp validation, without a reserve put
+	// and with a cached receipt signature (#969). Off keeps the full path.
+	PushsyncRepeatFastPath bool
 	// PushsyncWidenOnWantSelf makes a forwarder try a closer reachable peer
 	// that is not healthy before storing a pushed chunk as "want self"
 	// (#979). Unlike Bee v2.8.4 it never widens to unreachable peers, which
@@ -1677,6 +1681,7 @@ func NewBee(
 	}
 
 	pushSyncProtocol := pushsync.New(swarmAddress, networkID, nonce, p2ps, localStore, waitNetworkRFunc, kad, o.FullNodeMode && !o.BootnodeMode, pssService.TryUnwrap, gsocService.Handle, validStamp, logger, acc, pricer, signer, tracer, detector, shallowReceiptTolerance, uint8(o.ReserveCapacityDoubling))
+	pushSyncProtocol.SetRepeatFastPath(repeatFastPathBatches(o.PushsyncRepeatFastPath, batchStore))
 	pushSyncProtocol.SetWidenOnWantSelf(o.PushsyncWidenOnWantSelf)
 	pushSyncProtocol.SetWaitOnOverdraft(o.PushsyncWaitOnOverdraft)
 	b.pushSyncCloser = pushSyncProtocol

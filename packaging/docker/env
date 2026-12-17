@@ -99,6 +99,8 @@
 # BEE_PPROF_PROFILE=false
 ## price oracle contract address (default empty)
 # BEE_PRICE_ORACLE_ADDRESS=
+## answer a pushed chunk already in the reserve with the same stamp without a new stamp check, reserve write or receipt signature; peers get the same receipt (default false)
+# BEE_PUSHSYNC_REPEAT_FAST_PATH=false
 ## wait for the overdraft refresh, at most 3 times and only with no push in flight, before storing a forwarded chunk here; Bee v2.8.4 also waits with pushes in flight, without the cap (default false)
 # BEE_PUSHSYNC_WAIT_ON_OVERDRAFT=false
 ## try a closer reachable but unhealthy peer before storing a forwarded chunk here, as Bee v2.8.4 does for reachable peers (default false)

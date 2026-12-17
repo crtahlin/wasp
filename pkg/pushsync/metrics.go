@@ -39,6 +39,10 @@ type metrics struct {
 	WantSelfOutOfRadius  prometheus.Counter
 	ReceiptsSigned       prometheus.Counter
 
+	// RepeatFastPath counts deliveries answered by the repeat fast path
+	// (#969).
+	RepeatFastPath prometheus.Counter
+
 	WantSelfStored    *prometheus.CounterVec
 	WantSelfWidened   prometheus.Counter
 	WantSelfOverdraft prometheus.Counter
@@ -215,6 +219,12 @@ func newMetrics() metrics {
 			Subsystem: subsystem,
 			Name:      "receipts_signed_total",
 			Help:      "Receipt signatures made for stored chunks; the receipt write can still fail afterwards (#967).",
+		}),
+		RepeatFastPath: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: m.Namespace,
+			Subsystem: subsystem,
+			Name:      "repeat_fast_path_total",
+			Help:      "Store-path deliveries already in the reserve answered without stamp validation or a reserve put, with a cached receipt signature when there is one (pushsync-repeat-fast-path, #969).",
 		}),
 		WantSelfStored: prometheus.NewCounterVec(
 			prometheus.CounterOpts{

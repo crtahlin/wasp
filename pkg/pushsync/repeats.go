@@ -10,8 +10,9 @@ import (
 	"github.com/ethersphere/bee/v2/pkg/swarm"
 )
 
-// Repeat counting (wasp #967). Everything here only counts and logs: no
-// result is used to decide what the handler answers, stores or pays.
+// Repeat counting (wasp #967). Everything here only counts and logs; the
+// one exception is the answer of countRepeatHeld, which the repeat fast path
+// of #969 uses when its setting is on.
 
 // identityAddress returns the chunk's identity address, the key a stock
 // sender's skip list uses (storage.IdentityAddress): the chunk address for a
@@ -63,20 +64,22 @@ func (ps *PushSync) trackRepeat(peer, addr swarm.Address, sch *soc.SOC, stampHas
 }
 
 // countRepeatHeld counts a store-path delivery whose address, batch and
-// stamp hash are already in the reserve. An error from the lookup counts
-// nothing.
-func (ps *PushSync) countRepeatHeld(peer swarm.Address, chunk swarm.Chunk, stampHash []byte) {
+// stamp hash are already in the reserve, and reports whether it is one. An
+// error from the lookup counts nothing and reports false. The repeat fast
+// path (#969) uses the answer, so it makes no second lookup.
+func (ps *PushSync) countRepeatHeld(peer swarm.Address, chunk swarm.Chunk, stampHash []byte) bool {
 	if stampHash == nil {
-		return
+		return false
 	}
 	has, err := ps.store.ReserveContains(chunk.Address(), chunk.Stamp().BatchID(), stampHash)
 	if err != nil || !has {
-		return
+		return false
 	}
 	ps.metrics.RepeatHeld.Inc()
 	if ps.repeats != nil {
 		ps.repeats.AddExtra(peer)
 	}
+	return true
 }
 
 // logRepeatReport writes the report of one span: a summary line, then one

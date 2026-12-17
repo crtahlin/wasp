@@ -31,6 +31,7 @@ import (
 	"github.com/ethersphere/bee/v2/pkg/swarm"
 	"github.com/ethersphere/bee/v2/pkg/topology"
 	"github.com/ethersphere/bee/v2/pkg/tracing"
+	lru "github.com/hashicorp/golang-lru/v2"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/time/rate"
@@ -89,7 +90,9 @@ type Storer interface {
 	// established with cac.Valid and soc.FromChunkValidate (#810).
 	ReservePutVerified(ctx context.Context, chunk swarm.Chunk, chunkType swarm.ChunkType) error
 	// ReserveContains reports whether the reserve holds this address,
-	// batch and stamp hash. pushsync uses it only to count repeats (#967).
+	// batch and stamp hash. pushsync uses it to count repeats (#967) and,
+	// with pushsync-repeat-fast-path on, to find repeats it can answer
+	// without repeating the work (#969).
 	ReserveContains(addr swarm.Address, batchID, stampHash []byte) (bool, error)
 }
 
@@ -124,6 +127,11 @@ type PushSync struct {
 	// repeats counts repeated deliveries per peer, chunk and stamp. It only
 	// counts; nil turns the counting off (#967).
 	repeats *repeatwatch.Tracker
+
+	// batches and signatures are the repeat fast path; nil turns it off
+	// (#969).
+	batches    BatchGetter
+	signatures *lru.Cache[[swarm.HashSize]byte, [signatureLen]byte]
 
 	// widenOnWantSelf makes closestPeer try a closer reachable peer that is
 	// not healthy when no healthy peer is closer than this node (#979). Off
@@ -344,10 +352,48 @@ func (ps *PushSync) handler(ctx context.Context, p p2p.Peer, stream p2p.Stream) 
 		return fmt.Errorf("pushsync: storage radius: %w", err)
 	}
 
+	// writeReceipt debits the peer and sends the receipt for a stored chunk,
+	// on the full path and on the repeat fast path alike.
+	writeReceipt := func(ctx context.Context, addr swarm.Address, signature []byte) error {
+		// return back receipt
+		debit, err := ps.accounting.PrepareDebit(ctx, p.Address, price)
+		if err != nil {
+			return fmt.Errorf("prepare debit to peer %s before writeback: %w", p.Address.String(), err)
+		}
+		defer debit.Cleanup()
+
+		attemptedWrite = true
+
+		receipt := pb.Receipt{Address: addr.Bytes(), Signature: signature, Nonce: ps.nonce, StorageRadius: uint32(rad)}
+		if err := w.WriteMsgWithContext(ctx, &receipt); err != nil {
+			return fmt.Errorf("send receipt to peer %s: %w", p.Address.String(), err)
+		}
+
+		return debit.Apply()
+	}
+
 	store := func(ctx context.Context) error {
 		ps.metrics.Storer.Inc()
 
-		ps.countRepeatHeld(p.Address, chunk, stampHash)
+		held := ps.countRepeatHeld(p.Address, chunk, stampHash)
+
+		// The repeat fast path (#969): the chunk, its batch and this
+		// exact stamp are in the reserve, so skip stamp validation and
+		// the put, and answer with the cached receipt signature.
+		if held && ps.batches != nil && ps.repeatFastPath(chunk) {
+			signature, ok := ps.cachedSignature(chunkAddress)
+			if !ok {
+				sig, signErr := ps.signer.Sign(chunkAddress.Bytes())
+				if signErr != nil {
+					return fmt.Errorf("receipt signature: %w", signErr)
+				}
+				ps.metrics.ReceiptsSigned.Inc()
+				ps.cacheSignature(chunkAddress, sig)
+				signature = sig
+			}
+			ps.metrics.RepeatFastPath.Inc()
+			return writeReceipt(ctx, chunkAddress, signature)
+		}
 
 		chunkToPut, err := ps.validStamp(chunk)
 		if err != nil {
@@ -378,22 +424,9 @@ func (ps *PushSync) handler(ctx context.Context, p p2p.Peer, stream p2p.Stream) 
 			return fmt.Errorf("receipt signature: %w", err)
 		}
 		ps.metrics.ReceiptsSigned.Inc()
+		ps.cacheSignature(chunkToPut.Address(), signature) // no-op while the fast path is off
 
-		// return back receipt
-		debit, err := ps.accounting.PrepareDebit(ctx, p.Address, price)
-		if err != nil {
-			return fmt.Errorf("prepare debit to peer %s before writeback: %w", p.Address.String(), err)
-		}
-		defer debit.Cleanup()
-
-		attemptedWrite = true
-
-		receipt := pb.Receipt{Address: chunkToPut.Address().Bytes(), Signature: signature, Nonce: ps.nonce, StorageRadius: uint32(rad)}
-		if err := w.WriteMsgWithContext(ctx, &receipt); err != nil {
-			return fmt.Errorf("send receipt to peer %s: %w", p.Address.String(), err)
-		}
-
-		return debit.Apply()
+		return writeReceipt(ctx, chunkToPut.Address(), signature)
 	}
 
 	// Gate the direct-store decision on committed depth, not the lowered storage

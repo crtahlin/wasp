@@ -5,10 +5,12 @@
 package storer_test
 
 import (
+	"bytes"
 	"context"
 	"testing"
 	"time"
 
+	"github.com/ethersphere/bee/v2/pkg/postage"
 	postagetesting "github.com/ethersphere/bee/v2/pkg/postage/testing"
 	chunk "github.com/ethersphere/bee/v2/pkg/storage/testing"
 	"github.com/ethersphere/bee/v2/pkg/storer"
@@ -72,6 +74,22 @@ func TestReserveContains(t *testing.T) {
 	}
 	if a := ask(ch.Address(), other.BatchID(), otherHash); a.err != nil || a.has {
 		t.Fatalf("same chunk, other stamp: has %v, err %v; want false", a.has, a.err)
+	}
+	// Same address, batch, index and timestamp, another signature: a
+	// different stamp hash. The pushsync repeat fast path relies on this
+	// answer to never skip the signature check of a stamp the reserve does
+	// not hold byte for byte (#969).
+	st0 := ch.Stamp()
+	resigned := postage.NewStamp(st0.BatchID(), st0.Index(), st0.Timestamp(), postagetesting.MustNewSignature())
+	resignedHash, err := resigned.Hash()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(resignedHash, stampHash) {
+		t.Fatal("the new signature equals the stored one")
+	}
+	if a := ask(ch.Address(), st0.BatchID(), resignedHash); a.err != nil || a.has {
+		t.Fatalf("same chunk and batch, stamp with another signature: has %v, err %v; want false", a.has, a.err)
 	}
 	if a := ask(swarm.RandAddress(t), ch.Stamp().BatchID(), stampHash); a.err != nil || a.has {
 		t.Fatalf("other chunk: has %v, err %v; want false", a.has, a.err)

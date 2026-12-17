@@ -124,6 +124,7 @@ const (
 	optionNameSleepAfter                   = "sleep-after"
 	optionNameStorageIncentivesEnable      = "storage-incentives-enable"
 	optionNameStopWaitForReveal            = "stop-wait-for-reveal"
+	optionNamePushsyncRepeatFastPath       = "pushsync-repeat-fast-path"
 	optionNamePushsyncWidenOnWantSelf      = "pushsync-widen-on-want-self"
 	optionNamePushsyncWaitOnOverdraft      = "pushsync-wait-on-overdraft"
 	optionNameStateStoreCacheCapacity      = "statestore-cache-capacity"
@@ -377,6 +378,12 @@ func reserveEvictionRate(config *viper.Viper) int {
 	return config.GetInt(optionNameReserveEvictionRate)
 }
 
+// pushsyncRepeatFastPath reads pushsync-repeat-fast-path for node.Options
+// (#969).
+func pushsyncRepeatFastPath(config *viper.Viper) bool {
+	return config.GetBool(optionNamePushsyncRepeatFastPath)
+}
+
 // pushsyncWidenOnWantSelf reads pushsync-widen-on-want-self for
 // node.Options (#979).
 func pushsyncWidenOnWantSelf(config *viper.Viper) bool {
@@ -511,6 +518,7 @@ func (c *command) setAllFlags(cmd *cobra.Command) {
 	cmd.Flags().StringSlice(optionNameStaticNodes, []string{}, "protect nodes from getting kicked out on bootnode")
 	cmd.Flags().Bool(optionNameAllowPrivateCIDRs, false, "allow to advertise private CIDRs to the public network")
 	cmd.Flags().Bool(optionNameStorageIncentivesEnable, true, "enable storage incentives feature")
+	cmd.Flags().Bool(optionNamePushsyncRepeatFastPath, false, "answer a pushed chunk this node already has in its reserve with the same stamp without checking the stamp signature again, without a reserve write and with a cached receipt signature; the batch must still exist and the stamp index must still fit it. Peers get the same receipt bytes. On costs up to about 4 MB for the signature cache; a chunk loaded with 'bee db import' whose stamp was never checked can then be receipted on a repeat. See docs/experiments/repeat-fast-path/spec.md")
 	cmd.Flags().Bool(optionNameStopWaitForReveal, true, "on a stop, wait for a pending storage-lottery reveal until it is mined or the round's reveal phase ends (up to about 200 s at 5-second blocks); a second signal ends the wait. Off, a stop right after a commit misses the reveal and the stake is frozen for twice as long as for a wrong reveal")
 	cmd.Flags().Bool(optionNamePushsyncWidenOnWantSelf, false, "when forwarding a pushed chunk and no healthy peer is closer than this node, try a closer reachable peer that is not healthy before storing the chunk here. Bee v2.8.4 widens further, to unreachable peers; wasp does not, because such a peer may send the chunk back. Off keeps the earlier behaviour: the chunk is stored here, below the committed depth its receipt is shallow, and a Bee v2.8.4 uploader rejects it and retries. On, a delivery can wait up to 30 s on a closer peer that does not answer, holding a stream and a credit reservation, and this node earns the price difference instead of the full price; the closer peer receives the chunks that belong to it. See docs/experiments/widen-on-want-self/spec.md")
 	cmd.Flags().Bool(optionNamePushsyncWaitOnOverdraft, false, "when forwarding a pushed chunk whose closer peers were skipped because this node would overdraw its credit with them, wait for the overdraft refresh (600 ms) and search again, at most 3 times per delivery, before storing the chunk here, and only when no push is in flight. Bee v2.8.4 also waits with pushes in flight, and without the cap. Off keeps the earlier behaviour: the chunk is stored here, and below the committed depth its receipt is shallow, which a Bee v2.8.4 uploader rejects and retries. On, a delivery can hold its stream up to 1.8 s longer. See docs/experiments/overdraft-wait/spec.md")
