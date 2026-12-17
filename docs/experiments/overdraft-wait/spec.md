@@ -96,7 +96,8 @@ changed.
   `ctx.Done()`; it ends at once when the handler's context ends.
 - **In flight:** the wait is taken only when no push is in flight
   (`inflight == 0`). With a push in flight, the loop waits for its result as
-  today.
+  today. Bee v2.8.4 also waits with pushes in flight (**code**, its 458-475);
+  this is the second deliberate difference.
 - **`maxPushErrors`:** applies to origins only (445). An origin never gets
   `ErrWantSelf` from its search (`includeSelf` false), so origins are not
   affected.
@@ -159,9 +160,13 @@ In `pkg/pushsync`, with the #979 test setup:
 4. **No overdraft entries.** Setting on, a want self with no peer skipped
    for overdraft returns at once: no wait is counted and the push returns
    in under 100 ms.
-5. **Mutation checks:** no wait with the setting on; waiting regardless of the
+5. **Not while in flight.** Setting on, a push to one closer peer is in
+   flight while a second closer peer is skipped for overdraft: no wait is
+   counted while the first push is in flight.
+6. **Mutation checks:** no wait with the setting on; waiting regardless of the
    setting; ignoring the context during the wait; no cap; waiting on every
-   `ErrWantSelf` with the setting on, without the overdraft check.
+   `ErrWantSelf` with the setting on, without the overdraft check; waiting
+   regardless of pushes in flight.
 
 In `cmd/bee/cmd`: the helper reads the setting from the config file, the
 environment and the flag, and stays false when only
@@ -184,14 +189,22 @@ the stop rule, the rchash rules, and the stage 1 comparison-node rules.
 
 1. The canary and the comparison node both run the canary build, with
    `pushsync-widen-on-want-self` on and `pushsync-wait-on-overdraft` off.
+   They may be the same two nodes as in the #979 canary; either way, both are
+   restarted onto `canary/986-on-rc1` under the restart rule.
 2. **Before window:** 4 rounds.
 3. **Precondition,** checked at the end of the before window: the canary's
    `want_self_overdraft` rate is at least 1 per second **and** at least 25 %
    of its `bee_pushsync_total_received` rate. If not, the result is **not
    applicable**, and the wait is not switched on.
-4. Restart the canary with the wait on as well (round 0). The comparison
+4. **Second precondition,** checked at the same time: the canary's
+   `want_self_overdraft` rate is at least 90 % of its
+   `want_self_stored{depth="outside"}` rate. If not, the result is **not
+   applicable**, and the wait is not switched on. The wait can only remove
+   overdraft stores, so below that share the 90 % fall of outside stores in
+   the Positive rule could not be reached.
+5. Restart the canary with the wait on as well (round 0). The comparison
    node stays with widening on and the wait off.
-5. **After window:** rounds 1 and 2 after the switch, with up to 2 extension
+6. **After window:** rounds 1 and 2 after the switch, with up to 2 extension
    rounds.
 
 ### Comparison
@@ -235,9 +248,11 @@ second, side by side, for each window.
 
 ## Upstream portability
 
-Bee v2.8.4 already waits; wasp takes it early, behind a setting and with a
-cap of 3 waits per delivery, which Bee does not have. Not labelled
-`affects-upstream`.
+Bee v2.8.4 already waits; wasp takes it early, behind a setting, with two
+differences from Bee: wasp waits only when no push is in flight, while Bee
+also waits with pushes in flight; and wasp caps the waits at 3 per delivery,
+while Bee has no cap. Both are to be decided in the keep, adopt or combine
+table of the Bee v2.8.5 sync. Not labelled `affects-upstream`.
 
 ## Docs
 
