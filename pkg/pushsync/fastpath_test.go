@@ -9,6 +9,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -544,5 +545,56 @@ func TestRepeatFastPathForwardedRepeat(t *testing.T) {
 	}
 	if got := next.counts(); got.valid != 1 || got.fastPath != 1 {
 		t.Fatalf("storer: got %+v, want one full path and one fast-path answer", got)
+	}
+}
+
+// TestRepeatFastPathRealReserve runs the fast path against a real in-memory
+// storer.DB with real stamp validation, as the benchmark does. A repeat with
+// the stored stamp takes the fast path; a stamp that differs from the stored
+// one only in its signature does not match the reserve's stamp hash, takes
+// the full path and is refused there for its signature. This is what keeps
+// the fast path from receipting a stamp whose signature nobody checked
+// (#969 review).
+func TestRepeatFastPathRealReserve(t *testing.T) {
+	t.Parallel()
+
+	for _, kind := range []struct {
+		name   string
+		single bool
+	}{{"cac", false}, {"soc", true}} {
+		t.Run(kind.name, func(t *testing.T) {
+			t.Parallel()
+
+			hb := newHandlerBench(t, kind.single)
+			defer hb.finish()
+			hb.ps.SetRepeatFastPath(hb.batches)
+			recorder := streamtest.New(streamtest.WithProtocols(hb.ps.Protocol()), streamtest.WithBaseAddr(hb.peer))
+
+			if r := hb.deliver(t, recorder); r.Err != "" {
+				t.Fatalf("repeat with the stored stamp: %s", r.Err)
+			}
+			if got := hb.ps.RepeatMetrics(); got.FastPath != 1 || got.Held != 1 {
+				t.Fatalf("after the repeat: %+v, want one fast-path answer", got)
+			}
+
+			stored := hb.chunk.Stamp()
+			resigned := postage.NewStamp(stored.BatchID(), stored.Index(), stored.Timestamp(), postagetesting.MustNewSignature())
+			b, err := resigned.MarshalBinary()
+			if err != nil {
+				t.Fatal(err)
+			}
+			other := *hb
+			other.stamp = b
+			r := other.deliver(t, recorder)
+			if r.Err == "" {
+				t.Fatal("stamp with another signature got a receipt")
+			}
+			if !strings.Contains(r.Err, "invalid stamp") {
+				t.Fatalf("error %q, want the full path's stamp refusal", r.Err)
+			}
+			if got := hb.ps.RepeatMetrics(); got.FastPath != 1 || got.Held != 1 {
+				t.Fatalf("after the resigned stamp: %+v, want no new fast-path answer and no reserve match", got)
+			}
+		})
 	}
 }

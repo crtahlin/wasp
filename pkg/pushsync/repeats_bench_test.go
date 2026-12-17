@@ -46,7 +46,7 @@ const benchBatchDepth, benchBucketDepth = 17, 16
 
 // validBenchStamp returns a stamp for addr in batch id that passes
 // postage.ValidStamp for a batch owned by owner.
-func validBenchStamp(b *testing.B, owner crypto.Signer, id []byte, addr swarm.Address) *postage.Stamp {
+func validBenchStamp(b testing.TB, owner crypto.Signer, id []byte, addr swarm.Address) *postage.Stamp {
 	b.Helper()
 	bucket := binary.BigEndian.Uint32(addr.Bytes()[:4]) >> (32 - benchBucketDepth)
 	index := make([]byte, 8)
@@ -67,7 +67,7 @@ type handlerBench struct {
 	finish  func()
 }
 
-func newHandlerBench(b *testing.B, single bool) *handlerBench {
+func newHandlerBench(b testing.TB, single bool) *handlerBench {
 	b.Helper()
 
 	ownerKey, err := crypto.GenerateSecp256k1Key()
@@ -146,7 +146,7 @@ func newHandlerBench(b *testing.B, single bool) *handlerBench {
 	return hb
 }
 
-func (hb *handlerBench) deliver(b *testing.B, recorder *streamtest.Recorder) *pb.Receipt {
+func (hb *handlerBench) deliver(b testing.TB, recorder *streamtest.Recorder) *pb.Receipt {
 	b.Helper()
 	ctx := context.Background()
 	stream, err := recorder.NewStream(ctx, hb.self, nil, pushsync.ProtocolName, pushsync.ProtocolVersion, pushsync.StreamName)

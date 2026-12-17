@@ -49,6 +49,7 @@ func BenchmarkHandlerRepeatFastPath(b *testing.B) {
 						b.Fatal(r.Err)
 					}
 				}
+				checkFastPathArm(b, hb, arm)
 			})
 			b.Run(kind.name+"/"+arm+"_parallel", func(b *testing.B) {
 				hb := setup(b)
@@ -63,7 +64,22 @@ func BenchmarkHandlerRepeatFastPath(b *testing.B) {
 						}
 					}
 				})
+				checkFastPathArm(b, hb, arm)
 			})
 		}
+	}
+}
+
+// checkFastPathArm fails the benchmark when its arm did not measure what it
+// claims: in the "on" arm every timed delivery must be a fast-path answer,
+// in the "off" arm none.
+func checkFastPathArm(b *testing.B, hb *handlerBench, arm string) {
+	b.Helper()
+	got := hb.ps.RepeatMetrics().FastPath
+	switch {
+	case arm == "on" && got < float64(b.N):
+		b.Fatalf("fast-path answers %v, want at least %d", got, b.N)
+	case arm == "off" && got != 0:
+		b.Fatalf("fast-path answers %v with the setting off", got)
 	}
 }
