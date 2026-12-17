@@ -676,6 +676,49 @@ func TestStepBackReportMakesSampleUnchecked(t *testing.T) {
 	})
 }
 
+// Test 10, for a forward jump: a jump report makes a sample written this
+// run unchecked, so a read failing until the deadline refuses it.
+func TestForwardJumpMakesSampleUnchecked(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		s := newStaleFixture(t, srStart-500)
+		bo := NewBlockOrder(BlockOrderOptions{Store: s.store, BlockTime: func() time.Duration { return testBlockTime }, Length: s.revealer.roundLength})
+		s.revealer.UseBlockOrder(bo)
+		ctx := context.Background()
+		s.revealer.realHead(ctx)
+		time.Sleep(testBlockTime)
+		s.revealer.realHead(ctx)
+
+		s.state().SetSampleData(srRound-1, sampleWith(anchorY), 0)
+
+		// 420 blocks in one block time: more than max(2 rounds, 4 x 1)
+		s.chain.mu.Lock()
+		s.chain.baseBlock += 420
+		s.chain.mu.Unlock()
+		jumps := gaugeValue(t, bo.metrics.BlockForwardJumps)
+		s.revealer.realHead(ctx)
+		if gaugeValue(t, bo.metrics.BlockForwardJumps) != jumps+1 {
+			t.Fatal("no forward jump reported")
+		}
+		if bo.SteppedBack() || !bo.MayPlay(srRound) {
+			t.Fatal("the jump stopped play")
+		}
+
+		s.c.anchor = failing(rpcAnswerError("missing trie node"))
+		s.moveTo(t, srStart)
+		if err := s.commit(t, srRound); err != nil {
+			t.Fatal(err)
+		}
+		if n := s.commits(); n != 0 {
+			t.Fatalf("%d commits of a sample written before a forward-jump report", n)
+		}
+		if v := staleCount(t, s.agent, "sample_unverified"); v != 1 {
+			t.Fatalf("counter sample_unverified %v, want 1", v)
+		}
+	})
+}
+
 // staleKeyFixture stores, before a restart, a commit key for round r with
 // CommitAnchor X and one commit hash (looked up as commitStatus, or not
 // listed when listed is false); revealed adds HasRevealed and two reveal
@@ -741,19 +784,64 @@ func TestStaleKeyRemovedAndCommitted(t *testing.T) {
 		if n := s.lines(lineKeyRemoved); n != 1 {
 			t.Fatalf("%d removal lines", n)
 		}
+
+		// the reveal phase reveals with the new key
+		s.moveTo(t, srReveal+1)
+		if !s.revealer.revealUntil(context.Background(), srRound) {
+			t.Fatal("not revealed")
+		}
+		if _, reveals := s.contract.counts(); reveals != 1 || !bytes.Equal(s.contract.revealKeys[0], key) {
+			t.Fatalf("%d reveals, or revealed with another key", reveals)
+		}
 	})
 }
 
-// Test 11a: a stale-looking key whose commit transaction is pending, or
-// whose lookup fails: the key kept, no commit estimate, no new key.
+// The rechecks under commitGate in checkStaleKey (nit M8, M9): a commit of
+// the round in progress, or a key that is no longer the one checked, keeps
+// the round's entry. handleCommit holds commitLock, so neither can happen
+// through it; the rechecks guard any other caller.
+func TestCheckStaleKeyRechecks(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []string{"commit in progress", "key replaced"} {
+		t.Run(tc, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				s, _ := staleKeyFixture(t, true, transaction.TxNotFound, false)
+				key := []byte("old key")
+				switch tc {
+				case "commit in progress":
+					s.revealer.commitGate.Lock()
+					s.revealer.inProgress[srRound] = struct{}{}
+					s.revealer.commitGate.Unlock()
+				case "key replaced":
+					key = []byte("another key")
+				}
+				outcome, err := s.revealer.checkStaleKey(context.Background(), srRound, key)
+				if err != nil || outcome != staleKeyKept {
+					t.Fatalf("outcome %v, error %v; want kept", outcome, err)
+				}
+				if got, ok := s.state().CommitKey(srRound); !ok || !bytes.Equal(got, []byte("old key")) {
+					t.Fatal("entry deleted")
+				}
+			})
+		})
+	}
+}
+
+// Test 11a: a stale-looking key whose commit transaction is pending or
+// mined, or whose lookup fails: the key kept, no commit estimate, no new key.
 func TestStaleKeyCommitStillPending(t *testing.T) {
 	t.Parallel()
 
-	for _, tc := range []string{"pending", "lookup error"} {
+	for _, tc := range []string{"pending", "mined", "lookup error"} {
 		t.Run(tc, func(t *testing.T) {
 			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
 				s, h := staleKeyFixture(t, true, transaction.TxPending, false)
+				if tc == "mined" {
+					s.txs.set(h, transaction.TxMined)
+				}
 				if tc == "lookup error" {
 					s.txs.set(h, transaction.TxNotFound)
 					s.txs.mu.Lock()

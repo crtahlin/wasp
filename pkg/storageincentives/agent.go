@@ -644,6 +644,14 @@ const (
 // answer never moves the failover backend), and the pair is repeated once
 // per block time until the node's estimated block reaches the middle of
 // the commit phase (L/8 into the round) or ctx ends.
+//
+// The deadline is checked between reads, not during one. Under
+// transaction.WithPersistentCalls a single CallAt goes round the endpoints
+// while each fails with a transport error, so it can return after phase
+// block L/8. A late answer is still compared with the sample, so it is
+// never committed unchecked; when every endpoint stays down, the read ends
+// with ctx at the reveal phase as anchorCancelled, and no commit is sent,
+// as main's commit could not be sent through those endpoints either.
 func (a *Agent) readRoundAnchor(ctx context.Context, round uint64) ([]byte, anchorResult) {
 	l := a.rounds.Length()
 	if l == 0 {

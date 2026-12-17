@@ -551,6 +551,9 @@ func (r *Revealer) checkStaleKey(ctx context.Context, round uint64, key []byte) 
 
 	r.commitGate.Lock()
 	defer r.commitGate.Unlock()
+	// handleCommit holds commitLock across this call, so through it no
+	// commit of the round can start and the key cannot change meanwhile;
+	// these rechecks guard any other caller (TestCheckStaleKeyRechecks).
 	if _, inProgress := r.inProgress[round]; inProgress {
 		return staleKeyKept, nil
 	}
