@@ -12,7 +12,7 @@ unless stated otherwise.
 
 ## Problem
 
-**Code:** in `pushToClosest` (`pkg/pushsync/pushsync.go` 424-595), when a
+**Code:** in `pushToClosest` (`pkg/pushsync/pushsync.go` 424-590), when a
 forwarder cannot reserve credit with the closer peer it picked
 (`prepareCredit` fails, 544), it puts that peer on the delivery's local skip
 list for the overdraft refresh time, `overDraftRefresh` = 600 ms (547), and
@@ -156,8 +156,12 @@ In `pkg/pushsync`, with the #979 test setup:
    context's error well before 600 ms.
 3. **Bounded.** With credit always refused and the setting on, a delivery
    waits exactly 3 times, then stores here as today.
-4. **Mutation checks:** no wait with the setting on; waiting regardless of the
-   setting; ignoring the context during the wait; no cap.
+4. **No overdraft entries.** Setting on, a want self with no peer skipped
+   for overdraft returns at once: no wait is counted and the push returns
+   in under 100 ms.
+5. **Mutation checks:** no wait with the setting on; waiting regardless of the
+   setting; ignoring the context during the wait; no cap; waiting on every
+   `ErrWantSelf` with the setting on, without the overdraft check.
 
 In `cmd/bee/cmd`: the helper reads the setting from the config file, the
 environment and the flag, and stays false when only
@@ -165,27 +169,58 @@ environment and the flag, and stays false when only
 
 ## Measurement
 
-A one-node canary, using the #979 spec's rules by reference: the builds and
-rollback, the rate definition, the restart rule, the readable signals and
-failure definition, the stop rule, the rchash rules, and the stage 1
-comparison-node rules (same host, same `GOMEMLIMIT`, push rate within
-plus or minus 25 %, outside the canary's neighbourhood).
+A one-node canary. It uses the #979 spec's rules by reference: the rate
+definition, the restart rule, the readable signals and failure definition,
+the stop rule, the rchash rules, and the stage 1 comparison-node rules.
 
-- **Canary:** a flooded node with `pushsync-widen-on-want-self` on. The before
-  window is 4 rounds with only that setting on; then the canary is restarted
-  with both settings on.
-- **Comparison:** the host's other flooded nodes, with both settings off;
-  one of them is the named comparison node.
-- **After window:** rounds 1 and 2 after the switch, with up to 2 extension
-  rounds.
+### Builds
+
+- **Canary build:** branch `canary/986-on-rc1` at `0b8d61450`, which is the
+  #979 canary build `canary/979-on-rc1` (`0b88e8e5b`) plus the production
+  commit of this change and nothing else.
+- **Rollback:** to the released v0.1.6-rc.1, under the #979 restart rule.
+
+### Sequence
+
+1. The canary and the comparison node both run the canary build, with
+   `pushsync-widen-on-want-self` on and `pushsync-wait-on-overdraft` off.
+2. **Before window:** 4 rounds.
+3. **Precondition,** checked at the end of the before window: the canary's
+   `want_self_overdraft` rate is at least 1 per second **and** at least 25 %
+   of its `bee_pushsync_total_received` rate. If not, the result is **not
+   applicable**, and the wait is not switched on.
+4. Restart the canary with the wait on as well (round 0). The comparison
+   node stays with widening on and the wait off.
+5. **After window:** rounds 1 and 2 after the switch, with up to 2 extension
+   rounds.
+
+### Comparison
+
+- A single comparison node on the same build, with widening on and the wait
+  off. The #979 comparison-node rules apply as written: same host, same
+  `GOMEMLIMIT`, push rate within plus or minus 25 % of the canary's when
+  chosen, and not in the canary's neighbourhood.
+- **Bias bound:** if the comparison node's received rate rises by more than
+  10 % relative to the host's other flooded nodes (excluding the canary and
+  the comparison node) from the before to the after window, the result is
+  Inconclusive.
+
+### Pass rules
+
+Let **S** be the canary's overdraft share in the before window: its
+`want_self_overdraft` rate divided by its `bee_pushsync_total_received`
+rate. Removing the overdraft stores can lower the received rate by at most
+about S (**inference**: each such store is at most one repeated delivery), so
+the expected fall is scaled to it. Example: with S = 48 %, the received ratio
+must fall by at least 24 %.
 
 Table: canary pass rules
 
 | Result | Rule |
 |---|---|
-| Positive | The canary's `want_self_stored{depth="outside"}` rate falls by at least 90 % against the before window, **and** the ratio of the canary's `bee_pushsync_total_received` rate to the mean of the host's other flooded nodes falls by at least 50 %, **and** no failure and no resource stop on the canary |
-| Negative | The received-rate ratio falls by less than 20 % |
-| Inconclusive | Anything else |
+| Positive | The canary's `want_self_stored{depth="outside"}` rate falls by at least 90 % against the before window, **and** the canary / comparison ratio of `bee_pushsync_total_received` rates falls by at least S / 2, **and** no failure and no resource stop on the canary |
+| Negative | The received ratio falls by less than S / 4 |
+| Inconclusive | Anything else, or the bias bound is exceeded |
 
 **Resource trend rule, with a noise floor** (a lesson from the #979 canary,
 where small round-to-round changes looked like trends): a rise of
@@ -195,9 +230,8 @@ canary under the restart rule; the hard limits of the #979 stop rule
 (goroutines twice the before mean, resident memory above 90 % of
 `GOMEMLIMIT` for 5 minutes, within 10 % of `MemoryMax`) still apply.
 
-Also reported: `want_self_overdraft_wait` per second, the share of waits
-followed by a forward, and `want_self_overdraft` (overdraft stores left after
-the cap).
+**Also reported:** `want_self_overdraft_wait` and `want_self_overdraft` per
+second, side by side, for each window.
 
 ## Upstream portability
 
