@@ -410,14 +410,15 @@ the batch store on a renumbered chain. Two open questions:
   another anchor is not committed and is removed. A stored commit key carries
   the anchor it was made with; if that differs from the contract's, the key is
   removed only when none of its commit transactions is pending or mined and
-  the contract reports no commit by this node's overlay in the round, and the
-  round is then committed with a fresh sample. This is reasoned from the
+  the contract reports no commit by this node's overlay in the round. The
+  round is then committed with the stored sample of the round before, once
+  that sample passes the same anchor check. This is reasoned from the
   contract and the code and checked on the local test chain:
   in three runs per build on 2026-12-16 and 2026-12-17, after a step back
   and a restart with `--resync`, `main` committed the sample from before the
   step back and revealed it, while this change removed the stale commit key,
-  committed the next round with a fresh sample and never committed the stale
-  sample; after a step back without a restart, `main` sent a commit of the
+  committed that round with a sample taken after the step back (which passed
+  the anchor check) and never committed the stale sample; after a step back without a restart, `main` sent a commit of the
   stale sample and this change did not
   (`docs/experiments/stale-round-data/measurement.md`). The freeze itself
   was not reproduced there, and how often the anchor read fails on Gnosis

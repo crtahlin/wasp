@@ -239,9 +239,11 @@ In the run directory:
   (first 10 characters of the hash, and the nonce), mined or not.
 - `blocked_skip`: `skipping round ... nonce ... blocked` lines for that round.
 - `stale`: the stale round data lines of #933 by kind (`sample`,
-  `sample_unverified`, `commit_key`, `commit_key_kept`, `unchecked_commit`),
-  and `anchor_match` for each debug line that found the anchor equal; by the
-  round the line names. `stale_counter`: the node's
+  `sample_unverified`, `commit_key`, `commit_key_kept`), and two labels of
+  this harness for log lines that the node does not count:
+  `unchecked_commit` for the warning `committing without checking the
+  sample's round anchor: the read failed`, and `anchor_match` for each debug
+  line that found the anchor equal; by the round the line names. `stale_counter`: the node's
   `bee_storageincentives_stale_round_data_total` by kind, as last polled in
   the round.
 - `sample_seconds`: `logged` when the node logged "produced sample" for that

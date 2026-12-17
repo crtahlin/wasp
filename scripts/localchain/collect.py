@@ -53,7 +53,10 @@ NOT_PLAYED_MESSAGES = (
 WINNER_REVERT = "0x6f118d82"  # NotClaimPhase()
 
 # The lines of the stale round data checks (#933), by kind. Each carries
-# the round of the commit it is about in its "round" field.
+# the round of the commit it is about in its "round" field. sample,
+# sample_unverified, commit_key and commit_key_kept are the kinds of the
+# node's counter; unchecked_commit and anchor_match label log lines the
+# node does not count.
 STALE_MESSAGES = {
     "not committing: the stored sample was taken against a different round anchor than the contract's; round data from before a renumbering or step back of the chain causes this": "sample",
     "not committing: the round anchor of a sample from before a restart or step back could not be read": "sample_unverified",
