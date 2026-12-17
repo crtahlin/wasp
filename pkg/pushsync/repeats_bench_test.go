@@ -58,12 +58,13 @@ func validBenchStamp(b *testing.B, owner crypto.Signer, id []byte, addr swarm.Ad
 }
 
 type handlerBench struct {
-	ps     *pushsync.PushSync
-	chunk  swarm.Chunk
-	stamp  []byte
-	self   swarm.Address
-	peer   swarm.Address
-	finish func()
+	ps      *pushsync.PushSync
+	batches *batchstore.BatchStore
+	chunk   swarm.Chunk
+	stamp   []byte
+	self    swarm.Address
+	peer    swarm.Address
+	finish  func()
 }
 
 func newHandlerBench(b *testing.B, single bool) *handlerBench {
@@ -126,7 +127,7 @@ func newHandlerBench(b *testing.B, single bool) *handlerBench {
 		pricermock.NewMockService(defaultPrices.price, defaultPrices.peerPrice), crypto.NewDefaultSigner(nodeKey), nil,
 		stabilmock.NewSubscriber(true), 0, 0)
 
-	hb := &handlerBench{ps: ps, chunk: ch, stamp: stampBytes, self: self, peer: swarm.RandAddress(b)}
+	hb := &handlerBench{ps: ps, batches: bs, chunk: ch, stamp: stampBytes, self: self, peer: swarm.RandAddress(b)}
 	hb.finish = func() {
 		_ = ps.Close()
 		_ = db.Close()
