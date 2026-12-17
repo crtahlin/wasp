@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	accountingmock "github.com/ethersphere/bee/v2/pkg/accounting/mock"
 	"github.com/ethersphere/bee/v2/pkg/cac"
@@ -201,6 +202,24 @@ func (n *fpNode) balance(t *testing.T, peer swarm.Address) int64 {
 	return b.Int64()
 }
 
+// waitBalance waits until the peer's balance is want. The handler applies
+// the debit after it writes the receipt, so the test can read the receipt
+// before the debit lands.
+func (n *fpNode) waitBalance(t *testing.T, peer swarm.Address, want int64) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		got := n.balance(t, peer)
+		if got == want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("balance: got %d, want %d", got, want)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 type fpCounts struct {
 	valid, signs, puts int
 	fastPath           float64
@@ -239,9 +258,7 @@ func TestRepeatFastPathRepeatIsCheap(t *testing.T) {
 	if got := n.ps.RepeatMetrics().ReceiptsSigned; got != 1 {
 		t.Fatalf("receipts signed: got %v, want 1", got)
 	}
-	if got, want := n.balance(t, from), int64(2*defaultPrices.price); got != want {
-		t.Fatalf("balance: got %d, want %d", got, want)
-	}
+	n.waitBalance(t, from, int64(2*defaultPrices.price))
 
 	// A third delivery is a cache hit too.
 	third := receiptBytes(t, deliver(t, n.ps, from, ch))
@@ -281,9 +298,7 @@ func TestRepeatFastPathOff(t *testing.T) {
 	if m.Held != 1 || m.ReceiptsSigned != 2 {
 		t.Fatalf("counters: %+v, want held 1 and 2 receipts signed", m)
 	}
-	if got, want := n.balance(t, from), int64(2*defaultPrices.price); got != want {
-		t.Fatalf("balance: got %d, want %d", got, want)
-	}
+	n.waitBalance(t, from, int64(2*defaultPrices.price))
 
 	// Turning it on and off again leaves it off.
 	n.ps.SetRepeatFastPath(n.batches)
@@ -309,7 +324,7 @@ func TestRepeatFastPathSameBytesAsFullPath(t *testing.T) {
 	ch := withStamp(fpChunk(t), fpStamp(b.ID, 0, 1))
 	from := repeatPeer(0)
 
-	var all [][]byte
+	all := make([][]byte, 0, 4)
 	for _, radius := range []uint32{3, 3, 5, 5} {
 		off.radius.Store(radius)
 		on.radius.Store(radius)
@@ -330,9 +345,8 @@ func TestRepeatFastPathSameBytesAsFullPath(t *testing.T) {
 	if got := on.counts().fastPath; got != 3 {
 		t.Fatalf("fast-path answers: got %v, want 3", got)
 	}
-	if a, c := off.balance(t, from), on.balance(t, from); a != c {
-		t.Fatalf("balances differ: off %d, on %d", a, c)
-	}
+	off.waitBalance(t, from, int64(4*defaultPrices.price))
+	on.waitBalance(t, from, int64(4*defaultPrices.price))
 }
 
 // TestRepeatFastPathRadiusChange: a cached signature is never served with an
@@ -420,6 +434,7 @@ func TestRepeatFastPathFallsBack(t *testing.T) {
 		{
 			name: "bucket no longer fits the batch",
 			between: func(t *testing.T, n *fpNode, b *postage.Batch, ch swarm.Chunk) swarm.Chunk {
+				t.Helper()
 				if ch.Address().Bytes()[0] == 0 {
 					t.Skip("chunk address in bucket 0 at bucket depth 8")
 				}

@@ -27,6 +27,7 @@ func BenchmarkHandlerRepeatFastPath(b *testing.B) {
 	}{{"cac", false}, {"soc", true}} {
 		for _, arm := range []string{"off", "on"} {
 			setup := func(b *testing.B) *handlerBench {
+				b.Helper()
 				hb := newHandlerBench(b, kind.single)
 				if arm == "on" {
 					hb.ps.SetRepeatFastPath(hb.batches)

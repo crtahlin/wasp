@@ -52,7 +52,7 @@ func TestCheckBucketIndexMatchesValid(t *testing.T) {
 
 					want := st.Valid(addr, owner, depth, bucketDepth, false)
 					got := postage.CheckBucketIndex(st, addr, depth, bucketDepth)
-					if !errors.Is(got, want) && !(got == nil && want == nil) {
+					if !errors.Is(got, want) { // also nil against nil
 						t.Fatalf("bucket depth %d, depth %d, bucket %d, index %d: CheckBucketIndex %v, Valid %v",
 							bucketDepth, depth, bucket, index, got, want)
 					}
