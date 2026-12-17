@@ -647,6 +647,22 @@
 ## docs/experiments/content-providers/spec.md
 # providers-enable: false
 
+## when forwarding a pushed chunk whose closer peers were skipped because
+## this node would overdraw its credit with them, wait for the overdraft
+## refresh (600 ms) and search again, at most 3 times per delivery and only
+## when no push is in flight, before storing the chunk here (default false).
+## Bee v2.8.4 always waits, also with pushes in flight and without the cap;
+## wasp takes it early behind this setting (issue #986).
+##
+## Off keeps the earlier behaviour: the chunk is stored here, and below the
+## committed depth its receipt is shallow, which a Bee v2.8.4 uploader rejects
+## and retries. Turning it on costs this node up to 1.8 s more per such
+## delivery, holding its stream, a goroutine and the handler's context, and
+## the previous hop waits as long for its receipt. The closer peer receives
+## the chunk that belongs to it. Origins and light nodes are not affected.
+## See docs/experiments/overdraft-wait/spec.md
+# pushsync-wait-on-overdraft: false
+
 ## when forwarding a pushed chunk and no healthy peer is closer than this
 ## node, try a closer reachable peer that is not healthy before storing the
 ## chunk here (default false). Bee v2.8.4 always widens, and further, to

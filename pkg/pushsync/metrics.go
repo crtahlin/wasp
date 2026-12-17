@@ -34,6 +34,8 @@ type metrics struct {
 	WantSelfStored    *prometheus.CounterVec
 	WantSelfWidened   prometheus.Counter
 	WantSelfOverdraft prometheus.Counter
+
+	WantSelfOverdraftWait prometheus.Counter
 }
 
 func newMetrics() metrics {
@@ -184,6 +186,12 @@ func newMetrics() metrics {
 			Subsystem: subsystem,
 			Name:      "want_self_overdraft_total",
 			Help:      "Forwarded pushes that ended in want self while closer peers were skipped for overdraft.",
+		}),
+		WantSelfOverdraftWait: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: m.Namespace,
+			Subsystem: subsystem,
+			Name:      "want_self_overdraft_wait_total",
+			Help:      "Overdraft refresh waits a forwarder took, under pushsync-wait-on-overdraft, instead of storing as want self.",
 		}),
 	}
 }

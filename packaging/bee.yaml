@@ -239,6 +239,12 @@ password-file: "/var/lib/bee/password"
 # pprof-profile: false
 ## price oracle contract address
 # price-oracle-address: ""
+## when forwarding a pushed chunk whose closer peers were skipped for
+## overdraft, wait for the refresh (600 ms) and search again, at most 3
+## times and only when no push is in flight, before storing it here. Bee
+## v2.8.4 also waits with pushes in flight, without the cap. See
+## docs/config-reference.yaml (default false)
+# pushsync-wait-on-overdraft: false
 ## when forwarding a pushed chunk and no healthy peer is closer than this
 ## node, try a closer reachable peer that is not healthy before storing it
 ## here, as Bee v2.8.4 does for reachable peers. On, a delivery can wait up
