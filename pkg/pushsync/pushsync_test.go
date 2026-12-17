@@ -1063,6 +1063,14 @@ type testStorer struct {
 	chunksPut      map[string]swarm.Chunk
 	chunksReported map[string]int
 	verifiedTypes  map[string]swarm.ChunkType
+	verifiedCalls  int
+	// reserveKeys holds address, batch ID and stamp hash of every chunk
+	// put, as the real reserve keys them, for ReserveContains (#967).
+	reserveKeys map[string]struct{}
+}
+
+func reserveKey(addr swarm.Address, batchID, stampHash []byte) string {
+	return addr.ByteString() + string(batchID) + string(stampHash)
 }
 
 func (ts *testStorer) ReservePutter() storage.Putter {
@@ -1071,6 +1079,14 @@ func (ts *testStorer) ReservePutter() storage.Putter {
 			ts.chunksMu.Lock()
 			defer ts.chunksMu.Unlock()
 			ts.chunksPut[chunk.Address().ByteString()] = chunk
+			if st := chunk.Stamp(); st != nil {
+				if h, err := st.Hash(); err == nil {
+					if ts.reserveKeys == nil {
+						ts.reserveKeys = make(map[string]struct{})
+					}
+					ts.reserveKeys[reserveKey(chunk.Address(), st.BatchID(), h)] = struct{}{}
+				}
+			}
 			return nil
 		},
 	)
@@ -1082,8 +1098,24 @@ func (ts *testStorer) ReservePutVerified(ctx context.Context, chunk swarm.Chunk,
 		ts.verifiedTypes = make(map[string]swarm.ChunkType)
 	}
 	ts.verifiedTypes[chunk.Address().ByteString()] = chunkType
+	ts.verifiedCalls++
 	ts.chunksMu.Unlock()
 	return ts.ReservePutter().Put(ctx, chunk)
+}
+
+// ReserveContains answers like the real reserve: keyed on address, batch ID
+// and stamp hash of the chunks put (#967).
+func (ts *testStorer) ReserveContains(addr swarm.Address, batchID, stampHash []byte) (bool, error) {
+	ts.chunksMu.Lock()
+	defer ts.chunksMu.Unlock()
+	_, ok := ts.reserveKeys[reserveKey(addr, batchID, stampHash)]
+	return ok, nil
+}
+
+func (ts *testStorer) putVerifiedCalls() int {
+	ts.chunksMu.Lock()
+	defer ts.chunksMu.Unlock()
+	return ts.verifiedCalls
 }
 
 func (ts *testStorer) verifiedType(addr swarm.Address) (swarm.ChunkType, bool) {

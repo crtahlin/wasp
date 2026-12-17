@@ -24,6 +24,7 @@ import (
 	"github.com/ethersphere/bee/v2/pkg/postage"
 	"github.com/ethersphere/bee/v2/pkg/pullsync/pb"
 	"github.com/ethersphere/bee/v2/pkg/ratelimit"
+	"github.com/ethersphere/bee/v2/pkg/repeatwatch"
 	"github.com/ethersphere/bee/v2/pkg/soc"
 	"github.com/ethersphere/bee/v2/pkg/storage"
 	"github.com/ethersphere/bee/v2/pkg/storer"
@@ -99,6 +100,10 @@ type Syncer struct {
 	syncStreams   *peerStreamLimiter
 	cursorStreams *peerStreamLimiter
 
+	// ranges counts repeated requests for the same bin and start. It only
+	// counts (#967).
+	ranges *repeatwatch.Tracker
+
 	Interface
 	io.Closer
 }
@@ -131,6 +136,7 @@ func New(
 		syncStreams:   newPeerStreamLimiter(maxPeerSyncStreams),
 		cursorStreams: newPeerStreamLimiter(maxPeerCursorStreams),
 	}
+	s.ranges = newRangeTracker(s.metrics, time.Now)
 	s.waiting.gauge = s.metrics.WaitingRequests.Set
 	// Export the refusal series at 0, so an absent series and no refusals
 	// can be told apart.
@@ -208,6 +214,8 @@ func (s *Syncer) handler(streamCtx context.Context, p p2p.Peer, stream p2p.Strea
 		return fmt.Errorf("%w: %d", errBinOutOfRange, rn.Bin)
 	}
 
+	s.trackRange(p.Address, uint8(rn.Bin), rn.Start)
+
 	// recreate the reader to allow the first one to be garbage collected
 	// before the makeOffer function call, to reduce the total memory allocated
 	// while makeOffer is executing (waiting for the new chunks)
@@ -244,7 +252,11 @@ func (s *Syncer) handler(streamCtx context.Context, p p2p.Peer, stream p2p.Strea
 	// A request ended while it waited above starts no collection (#648).
 	var offer *pb.Offer
 	if err = reqCtx.Err(); err == nil {
+		buildStart := time.Now()
 		offer, err = s.makeOffer(reqCtx, rn)
+		if err == nil {
+			s.metrics.OfferBuildSeconds.Observe(time.Since(buildStart).Seconds())
+		}
 	}
 	afterMakeOffer()
 	watch.stop()
@@ -279,6 +291,7 @@ func (s *Syncer) handler(streamCtx context.Context, p p2p.Peer, stream p2p.Strea
 	if err := w.WriteMsgWithContext(ctx, offer); err != nil {
 		return fmt.Errorf("write offer: %w", err)
 	}
+	s.metrics.OfferedPerRequest.Observe(float64(len(offer.Chunks)))
 
 	// we don't have any hashes to offer in this range (the
 	// interval is empty). nothing more to do
@@ -297,6 +310,7 @@ func (s *Syncer) handler(streamCtx context.Context, p p2p.Peer, stream p2p.Strea
 	if err != nil {
 		return fmt.Errorf("process want: %w", err)
 	}
+	s.metrics.WantedPerRequest.Observe(float64(len(chs)))
 
 	// slow down future requests
 	waitDur, err := s.limiter.Wait(ctx, p.Address.ByteString(), max(1, len(chs)))
