@@ -217,12 +217,8 @@ func (s *Stamp) Valid(chunkAddr swarm.Address, ownerAddr []byte, depth, bucketDe
 	if err != nil {
 		return err
 	}
-	bucket, index := BucketIndexFromBytes(s.index)
-	if toBucket(bucketDepth, chunkAddr) != bucket {
-		return ErrBucketMismatch
-	}
-	if index >= 1<<int(depth-bucketDepth) {
-		return ErrInvalidIndex
+	if err := CheckBucketIndex(s, chunkAddr, depth, bucketDepth); err != nil {
+		return err
 	}
 	if !bytes.Equal(signerAddr, ownerAddr) {
 		return ErrOwnerMismatch
