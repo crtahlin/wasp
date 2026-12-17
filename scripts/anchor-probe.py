@@ -50,23 +50,44 @@ SEL_CURRENT_ROUND_ANCHOR = "0x64c34a85"  # currentRoundAnchor()
 SCHEDULED = (1, 2, 5, 19)
 
 
-def classify(fn):
+def redact(text, url):
+    """text with the endpoint URL, and its host part, replaced: an error
+    message, such as urllib's for a malformed URL, can carry the URL, and
+    endpoint URLs often carry an access key."""
+    if not url:
+        return text
+    text = text.replace(url, "<endpoint>")
+    rest = url.split("://", 1)[-1]
+    for part in {rest, rest.split("/", 1)[0]}:
+        if len(part) >= 4:
+            text = text.replace(part, "<endpoint>")
+    return text
+
+
+def classify(fn, url=""):
     """Runs one JSON-RPC call; returns (outcome, value or message, latency
-    in ms). outcome is value, rpc-error, transport or timeout."""
+    in ms). outcome is value, rpc-error, transport or timeout. A message
+    never contains url."""
     t0 = time.monotonic()
+
+    def done(outcome, detail):
+        if outcome != "value":
+            detail = redact(str(detail), url)[:80]
+        return outcome, detail, (time.monotonic() - t0) * 1000
+
     try:
         res = fn()
     except RPCAnswer as e:
-        return "rpc-error", str(e), (time.monotonic() - t0) * 1000
+        return done("rpc-error", e)
     except (socket.timeout, TimeoutError) as e:
-        return "timeout", type(e).__name__, (time.monotonic() - t0) * 1000
+        return done("timeout", type(e).__name__)
     except urllib.error.URLError as e:
         if isinstance(e.reason, (socket.timeout, TimeoutError)):
-            return "timeout", "timeout", (time.monotonic() - t0) * 1000
-        return "transport", str(e.reason)[:80], (time.monotonic() - t0) * 1000
+            return done("timeout", "timeout")
+        return done("transport", e.reason)
     except (OSError, ValueError) as e:
-        return "transport", str(e)[:80], (time.monotonic() - t0) * 1000
-    return "value", res, (time.monotonic() - t0) * 1000
+        return done("transport", e)
+    return done("value", res)
 
 
 class RPCAnswer(Exception):
@@ -110,12 +131,12 @@ class Probe:
             self.reads.write(f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}\t{name}\t{rnd}\t{kind}\t{head if head is not None else ''}\t{pb}\t{attempt}\t{outcome}\t{short}\t{ms:.0f}\t{equals}\n")
 
     def head(self, url):
-        out, v, _ = classify(lambda: int(rpc(url, "eth_blockNumber", [], self.a.timeout), 16))
+        out, v, _ = classify(lambda: int(rpc(url, "eth_blockNumber", [], self.a.timeout), 16), url)
         return v if out == "value" else None
 
     def anchor(self, url, block):
         tag = block if isinstance(block, str) else hex(block)
-        return classify(lambda: rpc(url, "eth_call", [{"to": self.a.contract, "data": SEL_CURRENT_ROUND_ANCHOR}, tag], self.a.timeout))
+        return classify(lambda: rpc(url, "eth_call", [{"to": self.a.contract, "data": SEL_CURRENT_ROUND_ANCHOR}, tag], self.a.timeout), url)
 
     def equals(self, name, rnd, outcome, value):
         if outcome != "value":
@@ -188,7 +209,9 @@ class Probe:
                         done.add(s)
                         o, v, ms = self.anchor(url, start)
                         self.record(name, rnd, f"at_rL_pb{s}", own, 1, o, v, ms, self.equals(name, rnd, o, v))
-                if got is None and pb < self.deadline:
+                # the first read is always made, as the node's is; only
+                # the retries stop at the deadline
+                if got is None and (pb < self.deadline or attempt == 0):
                     attempt += 1
                     o, v, ms = self.anchor(url, start)
                     self.record(name, rnd, "node_loop", own, attempt, o, v, ms, self.equals(name, rnd, o, v))
@@ -259,6 +282,7 @@ def main(argv):
     except KeyboardInterrupt:
         probe.stop.set()
     probe.write_summary()
+    probe.reads.close()
     with open(probe.summary_path) as f:
         print(f.read())
     return 0
