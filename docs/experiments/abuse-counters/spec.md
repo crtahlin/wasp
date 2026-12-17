@@ -559,9 +559,13 @@ parallel arms repeat one chunk, which is the pattern of the flood in epic
 #966 (one peer repeating one chunk). Gate, both parts:
 
 - **The whole handler.** With the tracker enabled and disabled, in
-  interleaved runs (ten per arm, each arm in its own process), the median
-  time per delivery that `benchstat` reports rises by at most 1 %, for both
-  chunk types, sequential and parallel.
+  interleaved runs (ten per arm, each arm in its own process), the time per
+  delivery does not rise by more than 1 %, for both chunk types, sequential
+  and parallel. An arm fails only if `benchstat` reports the rise as
+  significant (p < 0.05) and the median rise is above 1 %. A rise that
+  `benchstat` marks as not significant counts as no rise, because the
+  parallel arms spread by about 4 to 6 % from run to run, more than the
+  limit itself.
 - **Absolute cost.** The tracker update alone, measured on its own, costs at
   most 2 microseconds per delivery, with and without contention.
 
@@ -573,8 +577,13 @@ other work runs on other threads, and the first version of this spec, which
 used that ratio, was missed under contention by a tracker whose effect on
 the whole parallel handler could not be told apart from the spread of the
 runs. The 1 % limit is therefore applied to the whole handler, measured with
-the tracker on and off. If the gate fails, the tracker is sharded by key
-(several maps, each with its own mutex) before the code is merged.
+the tracker on and off. The tracker is already sharded by key (16 maps,
+each with its own mutex). If the gate still fails, the code is not merged
+until the cost is brought under the gate, for example with more shards.
+
+The whole-handler comparison turns off only the tracker. The stamp hash is
+computed in both arms, because the repeat-held counter also uses it; its
+cost is covered by the `ReserveContains` benchmark, which includes the hash.
 
 Per pullsync request: one tracker update, three histogram observations and one
 clock read around `makeOffer`. A request already makes at least one stream
