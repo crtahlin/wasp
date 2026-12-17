@@ -225,12 +225,22 @@ func TestRepeatHeldCountsOnlyTheRepeat(t *testing.T) {
 	if got := n.storer.putVerifiedCalls(); got != 2 {
 		t.Fatalf("ReservePutVerified called %d times, want 2", got)
 	}
-	balance, err := n.acct.Balance(from)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if want := int64(2 * fixedPrice); balance.Int64() != want {
-		t.Fatalf("balance %d, want %d (two debits)", balance, want)
+	// The handler applies the debit after it writes the receipt, so wait
+	// for it rather than read the balance once.
+	want := int64(2 * fixedPrice)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		balance, err := n.acct.Balance(from)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if balance.Int64() == want {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("balance %d, want %d (two debits)", balance, want)
+		}
+		time.Sleep(time.Millisecond)
 	}
 }
 
