@@ -54,6 +54,10 @@ const (
 const (
 	maxMultiplexForwards = 2 // number of extra peers to forward the request from the multiplex node
 	maxPushErrors        = 32
+	// maxOverdraftWaits caps the overdraft waits of one forwarded delivery
+	// under pushsync-wait-on-overdraft (#986). A refused credit does not
+	// use the error budget, so without a cap only the context ends them.
+	maxOverdraftWaits = 3
 )
 
 var (
@@ -117,6 +121,11 @@ type PushSync struct {
 	// not healthy when no healthy peer is closer than this node (#979). Off
 	// keeps the behaviour of Bee v2.8.3.
 	widenOnWantSelf bool
+
+	// waitOnOverdraft makes a forwarder wait for the overdraft refresh and
+	// search again before storing as want self when closer peers were
+	// skipped for overdraft (#986). Off keeps the earlier behaviour.
+	waitOnOverdraft bool
 }
 
 type receiptResult struct {
@@ -138,6 +147,14 @@ func (ps *PushSync) SetChunkHolder(h postage.ChunkHolder) {
 // the protocol starts serving.
 func (ps *PushSync) SetWidenOnWantSelf(on bool) {
 	ps.widenOnWantSelf = on
+}
+
+// SetWaitOnOverdraft sets pushsync-wait-on-overdraft: a forwarder whose
+// closer peers were skipped for overdraft waits for the refresh and searches
+// again, up to maxOverdraftWaits times, before storing the chunk itself
+// (#986). Call it before the protocol starts serving.
+func (ps *PushSync) SetWaitOnOverdraft(on bool) {
+	ps.waitOnOverdraft = on
 }
 
 func New(
@@ -472,6 +489,8 @@ func (ps *PushSync) pushToClosest(ctx context.Context, ch swarm.Chunk, origin bo
 	skip := skippeers.NewList(0)
 	defer skip.Close()
 
+	overdraftWaits := 0
+
 	for sentErrorsLeft > 0 {
 		select {
 		case <-ctx.Done():
@@ -523,6 +542,19 @@ func (ps *PushSync) pushToClosest(ctx context.Context, ch swarm.Chunk, origin bo
 					// self (#979). The skip list is dropped on return, so
 					// pruning it here changes nothing else.
 					if errors.Is(err, topology.ErrWantSelf) && skip.PruneExpiresAfter(idAddress, overDraftRefresh) > 0 {
+						// The pruned peers can be picked again after the
+						// refresh (#986).
+						if ps.waitOnOverdraft && overdraftWaits < maxOverdraftWaits {
+							overdraftWaits++
+							ps.metrics.WantSelfOverdraftWait.Inc()
+							select {
+							case <-time.After(overDraftRefresh):
+								retry()
+								continue
+							case <-ctx.Done():
+								return nil, ctx.Err()
+							}
+						}
 						ps.metrics.WantSelfOverdraft.Inc()
 					}
 					return nil, err
