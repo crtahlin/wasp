@@ -323,10 +323,37 @@ setting-on receipt equals the setting-off receipt at the new radius.
 None identified. The fast path does not add, remove or change anything in
 the reserve, the batch store or the lottery sample; it only answers a
 delivery for a chunk already in the reserve. A receipt promises that the
-node stores the chunk, and on the fast path the chunk is in the reserve at
-the time of the lookup; the same race with eviction exists on the full path,
-whose put returns early for such a chunk. The one difference, accepted above,
-is a stamp loaded with `bee db import`.
+node stores the chunk. Two differences from the full path remain: a stamp
+loaded with `bee db import` (above), and a short window with eviction,
+described next.
+
+**The eviction window (code).** The full path's put takes the batch lock
+(`reserve.put`, `pkg/storer/internal/reserve/reserve.go` 182) and checks
+`Has` under it. Eviction of a batch's entries below a bin, when the radius
+rises, runs in rounds that read and delete under the same batch lock
+(`evictRound`, 544). So on the full path, if an eviction round removed the
+chunk before the put, the put finds it gone and stores it again; if the
+round comes after the put, the chunk is evicted after the receipt, on both
+paths alike. The fast path's `ReserveContains` takes no batch lock. If an
+eviction round for the chunk's batch commits after that lookup and before
+the receipt is written, the fast path sends a receipt for a chunk that has
+just left the reserve, where the full path would have stored it again (and
+the next eviction pass would remove it again, since it is below the
+radius). The window is the time between the lookup and the receipt write:
+a batch-store read, the bucket and index check, a cache lookup and
+`PrepareDebit`, a few microseconds (inference from the handler benchmark,
+where the whole fast-path delivery takes 39 us including stream and
+protobuf work). For an expired batch the window is the same or smaller:
+the batch store's `cleanup` (`pkg/postage/batchstore/store.go` 297-340),
+under the store's write lock, records the batch for the reserve's eviction
+worker (`evictFn`, which is `DB.EvictBatch`, `pkg/storer/reserve.go` 485-500)
+and deletes the batch key in the same pass. `Get` takes the store's read
+lock, so a repeat whose batch read comes after that pass fails condition 3
+and takes the full path; only a delivery whose batch read came just before
+the pass, and whose receipt is written after the worker removed the chunk,
+falls into the window. The receipt in that window
+carries the node's current radius, so an uploader that checks receipt depth
+sees the same depth either way.
 
 ## Configuration
 
