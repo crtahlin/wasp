@@ -121,3 +121,26 @@ func TestWaitOnOverdraftBounded(t *testing.T) {
 		t.Fatalf("overdraft want self: got %v, want 1", got)
 	}
 }
+
+// TestWaitOnOverdraftNoEntries: with the setting on, a want self with no
+// peer skipped for overdraft returns at once, without a wait (#986).
+func TestWaitOnOverdraftNoEntries(t *testing.T) {
+	t.Parallel()
+
+	s := newWidenSetup(t, widenForwarder{}, func(swarm.Address, bool, topology.Select, ...swarm.Address) (swarm.Address, error) {
+		return swarm.ZeroAddress, topology.ErrWantSelf
+	})
+	s.forwarder.SetWaitOnOverdraft(true)
+
+	start := time.Now()
+	err := s.forwarder.ForwardToClosest(context.Background(), s.chunk)
+	if took := time.Since(start); took > 100*time.Millisecond {
+		t.Fatalf("returned after %v, want at once", took)
+	}
+	if !errors.Is(err, topology.ErrWantSelf) {
+		t.Fatalf("got %v, want %v", err, topology.ErrWantSelf)
+	}
+	if got := s.forwarder.WantSelfOverdraftWait(); got != 0 {
+		t.Fatalf("overdraft waits: got %v, want 0", got)
+	}
+}
