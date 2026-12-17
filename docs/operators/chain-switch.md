@@ -400,11 +400,47 @@ the batch store on a renumbered chain. Two open questions:
   keep their old numbers after a renumbering is not known; if they do not,
   `postage-stamp-start-block` may need the new number (Assumption).
 
-**Remaining risk:** after a renumbering and `--resync`, round data stored under
-the old numbering stays. When the new numbering reaches those round numbers,
-the node can skip a round for a stale commit key, or commit a stale sample,
-which can freeze the stake (reasoned from the code, not run; follow-up
-[#933](https://github.com/crtahlin/wasp/issues/933)).
+**Round data from before the renumbering**
+([#933](https://github.com/crtahlin/wasp/issues/933),
+`docs/experiments/stale-round-data/spec.md`):
+
+- `--resync` keeps the stored round data. The node no longer uses it blindly.
+  Before every commit it reads the contract's round anchor (the value a sample
+  is taken against) at the round's first block. A stored sample taken against
+  another anchor is not committed and is removed. A stored commit key carries
+  the anchor it was made with; if that differs from the contract's, the key is
+  removed only when none of its commit transactions is pending or mined and
+  the contract reports no commit by this node's overlay in the round, and the
+  round is then committed with a fresh sample. This is reasoned from the
+  contract and the code and checked on the local test chain:
+  in three runs per build on 2026-12-16 and 2026-12-17, after a step back
+  and a restart with `--resync`, `main` committed the sample from before the
+  step back and revealed it, while this change removed the stale commit key,
+  committed the next round with a fresh sample and never committed the stale
+  sample; after a step back without a restart, `main` sent a commit of the
+  stale sample and this change did not
+  (`docs/experiments/stale-round-data/measurement.md`). The freeze itself
+  was not reproduced there, and how often the anchor read fails on Gnosis
+  endpoints has not been measured yet.
+- What you see: the error `not committing: the stored sample was taken
+  against a different round anchor than the contract's; round data from before
+  a renumbering or step back of the chain causes this`, and the warnings `not
+  committing: the round anchor of a sample from before a restart or step back
+  could not be read`, `removed a stored commit key made against a different
+  round anchor than the contract's for this round; ...` and `a stored commit
+  key differs from the round's anchor, but ...; keeping the key`, each at most
+  once per affected round, and `bee_storageincentives_stale_round_data_total`
+  by kind. Nothing to do.
+- Upgrade at least 11 rounds (about 2.3 hours at 152 blocks of 5 s) before a
+  planned switch, so that every stored commit key with a mined reveal carries
+  its anchor. Keys of rounds whose reveal was missed can still be without one.
+- After the restart, a stale key in a round whose commit phase the node
+  missed (it started after that phase) can still cost failing reveal attempts
+  and their fees in that round, never a freeze.
+- After a history replacement (the blocks after some point replaced by
+  others), start once with `transaction-reset-nonce-floor`, as step 4 says:
+  without it, every new transaction, commits included, waits behind the gap
+  between the nonce floor and the account's real nonce.
 
 ### If Swarm deploys new contracts at the switch
 

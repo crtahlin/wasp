@@ -73,6 +73,11 @@ environment variables:
 | `up` | checks memory and ports, starts anvil, builds and deploys the contracts, starts the header recorder and the round check |
 | `nodes` | creates the nodes, funds and stakes them, starts them, connects them, buys a batch on `n1`, uploads data and waits until every node holds half its reserve |
 | `wait-round R` | returns once the contract round is at least `R` |
+| `wait-block B` | returns once the head is at least `B`, so that a fault can be switched at a phase boundary |
+| `node stop NODE` | stops one node (SIGTERM, up to 60 s, as `down` does); `faults.log` gets a line |
+| `node start NODE [--resync] [--reset-nonce-floor]` | starts one node again with the same configuration; `--resync` and `--reset-nonce-floor` (the node's `transaction-reset-nonce-floor`) apply to this start only. It waits for the API, raises `node/storageincentives` to debug again and connects the node to the others with `POST /connect`. The binary is `LC_BIN_N<i>` or `LC_BIN` when set, otherwise the one the run started the node with (`run.json`) |
+| `anchor [BLOCK]` | prints Redistribution's `currentRoundAnchor()` at `BLOCK` (default the head) and adds the line to `faults.log` |
+| `lottery NODE off\|on` | `PATCH /redistributionstate` on that node: switched off, it stays connected (so the other node stays healthy) but enters no new round |
 | `fault ...` | see "Faults" |
 | `report` | scans the chain and writes `rounds.tsv` and `summary.md` |
 | `status` | processes, head, round |
@@ -183,11 +188,12 @@ In the run directory:
 | `contracts/diff.patch` | every change to the sources and the deploy configuration |
 | `headers.tsv` | each block: number, header timestamp, local time it was seen |
 | `roundcheck.tsv` | at each boundary `kL`: `currentRound()` on Redistribution and PriceOracle at `kL-1` and `kL`, and the phase split read at `kL+L/4` and `kL+L/2` |
-| `txs.tsv` | every transaction to Redistribution: block, contract round, phase block, phase, commit/reveal/claim, node, status, revert error name |
+| `txs.tsv` | every transaction to Redistribution: block, contract round, phase block, phase, commit/reveal/claim, node, status, revert error name, and the revealed hash and depth (a reveal's `Revealed` event), the truth (a claim's `TruthSelected`), a commit's round argument and the transaction hash |
 | `poll.jsonl` | each node's `/redistributionstate`, the first batch of `/batches` (`batchID`, `batchTTL`, `batchValue`) and `/chainstate` (`chainTip`, `totalAmount`, `currentPrice`), every half block. The block time the TTL implies is `batchTTL * currentPrice / (batchValue - totalAmount)` |
 | `rounds.tsv` | per node and contract round, see below |
 | `summary.md` | first commit round, round-2 reason, winner-check reverts and retries, round disagreements, consecutive full rounds, every reverted lottery transaction |
-| `nodes/nX/bee.log`, `chain/anvil.log`, `proxy/` | raw logs |
+| `nodes/nX/bee.log`, `chain/anvil.log`, `proxy/` | raw logs. `proxy/nX.log` also has one `sent` line for every `eth_sendRawTransaction` the node's proxy passed on: the hash the chain answered (or its error), the nonce, the target, the method selector and, for a commit, its round. A commit counts as sent there whether or not it is ever mined. Every `eth_call` of `currentRoundAnchor()` or `commit(bytes32,uint64)` gets a `call` line with the block it was asked at (the anchor read before a commit, and the commit simulation of a stale key check, #933) |
+| `faults.log` | every fault, node stop and start, lottery switch and anchor read, each line starting with its UTC time |
 
 `rounds.tsv` columns:
 
@@ -223,6 +229,21 @@ In the run directory:
 - `round_check`: the contract-side boundary check for that round.
 - `batch_ttl`: the batch TTL the node's API reported in that round (`-1`
   while the price is 0, before the first claim).
+- `samples`: each "produced sample" hash of the round (attributed like the
+  play check, to the round the sample is for), marked `@before` or `@after`
+  the last step back in `faults.log`.
+- `revealed`: the hash and depth of the node's `Revealed` event in that round;
+  `truth`: the hash and depth of the round's `TruthSelected` (the reveal the
+  winner was drawn from), on the claiming node's row.
+- `commit_sent`: each commit for that round that the node's proxy passed on
+  (first 10 characters of the hash, and the nonce), mined or not.
+- `blocked_skip`: `skipping round ... nonce ... blocked` lines for that round.
+- `stale`: the stale round data lines of #933 by kind (`sample`,
+  `sample_unverified`, `commit_key`, `commit_key_kept`, `unchecked_commit`),
+  and `anchor_match` for each debug line that found the anchor equal; by the
+  round the line names. `stale_counter`: the node's
+  `bee_storageincentives_stale_round_data_total` by kind, as last polled in
+  the round.
 - `sample_seconds`: `logged` when the node logged "produced sample" for that
   round; replaced by `lastSampleDurationSeconds` from the first poll after
   that line in which the value changed. (The API's `lastPlayedRound` counts
@@ -235,7 +256,7 @@ In the run directory:
 |---|---|---|
 | `fault reorg D` | `anvil_reorg`: the last `D` blocks are replaced at the same height; a marker transaction goes into the first new block so the new blocks always differ. Transactions in the replaced blocks are dropped; their hashes are printed | block hashes before and after, printed |
 | `fault snapshot`, `fault revert ID` | `evm_snapshot` and `evm_revert`: back to an earlier state; the chain then grows from there | head before and after |
-| `fault save NAME`, `fault stepback NAME` | save the state now; later, stop anvil and start it again from that state, so block numbers step back to the saved block | `step back: X -> Y` in `faults.log` |
+| `fault save NAME`, `fault stepback NAME` | save the state now; later, stop anvil and start it again from that state, so block numbers step back to the saved block | `<UTC time> step back: X -> Y` in `faults.log` |
 | `fault lag NODE N` | that node's proxy acts as an endpoint `N` blocks behind: head, "latest", headers, receipts and logs above it are not there | `eth_blockNumber` through the proxy |
 | `fault nocall NODE` | that node's proxy answers every `eth_call` with an error; everything else passes | |
 | `fault nocall NODE silent` | `eth_call` gets no answer for 60 s | |
@@ -266,7 +287,9 @@ length that is not a multiple of 4), log parsing, the assignment of log lines
 and transactions to contract rounds (including a node one block ahead of
 the chain at each boundary), the chain scan and the first boundary against a
 fake RPC endpoint, when the background loops stop, the consecutive-round
-count, and every proxy mode against a fake upstream. Each test was checked by breaking the
+count, every proxy mode against a fake upstream, the record of sent
+transactions, the stale round data columns, and `node`, `wait-block`,
+`anchor` and `lottery` against stand-ins for a node and the chain. Each test was checked by breaking the
 code it covers and confirming that it fails.
 
 `selftest` runs anvil at the chosen block time for `L` = 76, 152 and 380
