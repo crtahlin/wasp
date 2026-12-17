@@ -109,12 +109,43 @@ run against the tests; every one fails at least one test.
 | `CheckBucketIndex` without the index check | `TestCheckBucketIndexMatchesValid`, `TestStamperStamping/invalid_index`, `FallsBack/index_...` |
 | `CheckBucketIndex` without the bucket check | `TestCheckBucketIndexMatchesValid`, `TestStamperStamping/bucket_mismatch`, `FallsBack/bucket_...` |
 
-The stamp-hash condition itself is the reserve's key (`ReserveContains`
-keys on address, batch ID and stamp hash); the tests
-`FallsBack/same_address,_another_stamp` and
-`/same_address_and_batch,_same_index_and_timestamp,_another_signature`
-check that a different stamp, including one that differs only in its
-signature, takes the full path.
+**The stamp-hash match in the real reserve.** The fast path skips the
+signature check only because `storer.DB.ReserveContains` matches the stamp
+hash, so a stamp that differs from the stored one in any byte, including only
+its signature, is not found. The review of the first round showed that this
+was tested only against the test double: a mutation that made
+`ReserveContains` match on address and batch alone (through
+`chunkstamp.LoadWithBatchID`) left `pkg/storer` and `pkg/pushsync` passing.
+Two tests now cover it:
+
+- `TestReserveContains` (`pkg/storer/reserve_contains_test.go`) asks for the
+  stored chunk's address and batch with a stamp that has the same index and
+  timestamp and another signature, and expects false.
+- `TestRepeatFastPathRealReserve` (`pkg/pushsync/fastpath_test.go`) runs the
+  handler against a real in-memory `storer.DB` with real stamp validation, as
+  the benchmark does, for a content-addressed and a single-owner chunk: a
+  repeat with the stored stamp is a fast-path answer; the same chunk with a
+  stamp that differs only in its signature takes the full path and is refused
+  with "invalid stamp", and the fast-path and reserve-match counters do not
+  move.
+
+With the mutation applied again, both fail: `TestReserveContains` reports
+"stamp with another signature: has true", and both subtests of
+`TestRepeatFastPathRealReserve` report "stamp with another signature got a
+receipt". The test double's `FallsBack/same_address,_another_stamp` and
+`/same_address_and_batch,_same_index_and_timestamp,_another_signature` cases
+stay; they check the handler, not the reserve.
+
+**Table: mutations added after the first review**
+
+| Mutation | Caught by |
+|---|---|
+| `storer.DB.ReserveContains` matches on address and batch only (`chunkstamp.LoadWithBatchID`) | `TestReserveContains`, `TestRepeatFastPathRealReserve/cac`, `/soc` |
+| The node turns the fast path on whatever the setting (`repeatFastPathBatches` ignores `on`) | `TestRepeatFastPathBatches` (`pkg/node/repeatfastpath_test.go`) |
+
+The benchmark also checks its own arms: in the "on" arm every timed delivery
+must be counted in `bee_pushsync_repeat_fast_path_total`, in the "off" arm
+none (`checkFastPathArm`), so a run cannot silently measure the wrong path.
 
 ## Bench run (not yet done)
 
