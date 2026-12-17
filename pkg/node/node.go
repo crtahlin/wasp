@@ -195,6 +195,15 @@ type Options struct {
 	// with the same stamp without stamp validation, without a reserve put
 	// and with a cached receipt signature (#969). Off keeps the full path.
 	PushsyncRepeatFastPath bool
+	// PushsyncWidenOnWantSelf makes a forwarder try a closer reachable peer
+	// that is not healthy before storing a pushed chunk as "want self"
+	// (#979). Unlike Bee v2.8.4 it never widens to unreachable peers, which
+	// may send the chunk back. Off keeps the earlier behaviour.
+	PushsyncWidenOnWantSelf bool
+	// PushsyncWaitOnOverdraft makes a forwarder wait for the overdraft
+	// refresh, at most 3 times, before storing a pushed chunk as "want
+	// self", as Bee v2.8.4 does without the cap (#986).
+	PushsyncWaitOnOverdraft bool
 	// StopWaitForReveal makes a stop wait for a pending storage-lottery
 	// reveal, bounded by the end of its reveal phase (#725).
 	StopWaitForReveal               bool
@@ -1673,6 +1682,8 @@ func NewBee(
 
 	pushSyncProtocol := pushsync.New(swarmAddress, networkID, nonce, p2ps, localStore, waitNetworkRFunc, kad, o.FullNodeMode && !o.BootnodeMode, pssService.TryUnwrap, gsocService.Handle, validStamp, logger, acc, pricer, signer, tracer, detector, shallowReceiptTolerance, uint8(o.ReserveCapacityDoubling))
 	pushSyncProtocol.SetRepeatFastPath(repeatFastPathBatches(o.PushsyncRepeatFastPath, batchStore))
+	pushSyncProtocol.SetWidenOnWantSelf(o.PushsyncWidenOnWantSelf)
+	pushSyncProtocol.SetWaitOnOverdraft(o.PushsyncWaitOnOverdraft)
 	b.pushSyncCloser = pushSyncProtocol
 
 	// set the pushSyncer in the PSS
