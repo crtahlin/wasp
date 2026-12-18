@@ -92,8 +92,11 @@ function contractAddr(d, re) {
 async function deploySecond(url, art, deployedFile) {
   const { ethers } = require('/app/node_modules/ethers');
   const p = new ethers.providers.JsonRpcProvider(url);
-  const keys = JSON.parse(fs.readFileSync('/tmp/keys.json', 'utf8'));
-  const admin = new ethers.Wallet(keys[0], p);
+  // the deployer, the contracts' admin, through anvil's impersonation: the
+  // test keys were removed before the first deploy
+  const deployer = fs.readFileSync('/out/deployer.txt', 'utf8').trim();
+  await p.send('anvil_impersonateAccount', [deployer]);
+  const admin = p.getSigner(deployer);
   const a = JSON.parse(fs.readFileSync(art, 'utf8'));
   const d = JSON.parse(fs.readFileSync(deployedFile, 'utf8'));
   const staking = contractAddr(d, /^staking$|stake/i);
@@ -116,6 +119,7 @@ async function deploySecond(url, art, deployedFile) {
     if (!(await t.hasRole(role, c.address))) throw new Error('role ' + role + ' on ' + target + ' not granted');
   }
   await (await c.setSampleMaxValue(ethers.constants.MaxUint256)).wait();
+  await p.send('anvil_stopImpersonatingAccount', [deployer]);
   d.contracts.redistribution_v095 = { address: c.address, block: receipt.blockNumber };
   fs.writeFileSync(deployedFile, JSON.stringify(d, null, 2) + '\n');
   console.log('redistribution_v095 ' + c.address + ' block ' + receipt.blockNumber);

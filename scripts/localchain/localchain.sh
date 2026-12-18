@@ -286,6 +286,13 @@ EOF
 	# the join-early lane (wasp #1001) on the second contract, for the
 	# nodes LC_JOIN_EARLY_N<i>=true names; the overrides are the only way
 	# to point the lane at a test chain
+	# LC_REDISTRIBUTION_N<i>=v095 points node i's main play at the second
+	# contract: an honest early player with the same reserve (#1001)
+	local rv="LC_REDISTRIBUTION_N$i"
+	if [ "${!rv:-}" = v095 ]; then
+		sed -i.bak "s|^redistribution-address: .*|redistribution-address: \"$(addr redistribution_v095 address)\"|" "$nd/bee.yaml"
+		rm -f "$nd/bee.yaml.bak"
+	fi
 	local je="LC_JOIN_EARLY_N$i"
 	if [ "${!je:-false}" = true ]; then
 		cat >>"$nd/bee.yaml" <<EOF
