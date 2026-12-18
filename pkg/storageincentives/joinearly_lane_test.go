@@ -232,7 +232,8 @@ type laneOpts struct {
 	precedence uint64
 	play       bool
 	reserve    []resmock.Option
-	noLane     bool // the lane has no compiled-in address (Sepolia, refused)
+	noLane     bool        // the lane has no compiled-in address (Sepolia, refused)
+	chain      *ChainState // set on the main Revealer before the lane is built
 }
 
 func newLaneHarness(t *testing.T, block uint64, o laneOpts) *laneHarness {
@@ -266,6 +267,9 @@ func newLaneHarness(t *testing.T, block uint64, o laneOpts) *laneHarness {
 	state.SetHealthy(true)
 	h.state = state
 	rv := NewRevealer(state, h.main, h.txs, h.chain, func() time.Duration { return testBlockTime }, ljL, log.Noop)
+	if o.chain != nil {
+		rv.SetChain(*o.chain)
+	}
 	overlay := swarm.RandAddress(t)
 	h.own = common.BytesToHash(overlay.Bytes())
 	settings := joinearly.Options{Enabled: true, WatchBlocks: ljWatch, PrecedenceRounds: o.precedence}
@@ -871,8 +875,8 @@ func TestLanePurgeKeepsOwed(t *testing.T) {
 func TestLaneDoesNotWriteChainRecord(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
-		h := newLaneHarness(t, ljRound*ljL, laneOpts{play: true})
-		h.agent.revealer.SetChain(ChainState{RoundLength: ljL, ChainID: 100, RedistributionAddress: common.HexToAddress("0x5069cdfB3D9E56d23B1cAeE83CE6109A7E4fd62d")})
+		cs := ChainState{RoundLength: ljL, ChainID: 100, RedistributionAddress: common.HexToAddress("0x5069cdfB3D9E56d23B1cAeE83CE6109A7E4fd62d")}
+		h := newLaneHarness(t, ljRound*ljL, laneOpts{play: true, chain: &cs})
 		h.storeSample(ljRound, true)
 		h.logs.add(ljRound, common.Hash{7}, ljRound*ljL+1)
 		h.agent.laneCommit(commitPhaseCtx(t, h, ljRound), ljRound)
@@ -980,11 +984,29 @@ func TestClaimOrderBothWon(t *testing.T) {
 			}
 		})
 	})
+	t.Run("lane claim never decides", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			h := setup(t)
+			ctx, cancel := context.WithTimeout(context.Background(), ljL*testBlockTime)
+			defer cancel()
+			if h.agent.beforeMainClaim(ctx, ljRound) {
+				t.Fatal("main claim held without a lane outcome")
+			}
+			limit := uint64(ljRound*ljL + ljL/2 + ljL/4)
+			if b := h.chain.block(); b < limit || b > limit+1 {
+				t.Fatalf("main claim waited until block %d, want the bound %d", b, limit)
+			}
+		})
+	})
 	t.Run("lane not committed", func(t *testing.T) {
 		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
 			h := newLaneHarness(t, ljRound*ljL+ljL/2, laneOpts{play: true})
-			if h.agent.beforeMainClaim(context.Background(), ljRound) {
+			h.state.SetCurrentBlock(h.chain.block())
+			ctx, cancel := context.WithTimeout(context.Background(), ljL*testBlockTime)
+			defer cancel()
+			if h.agent.beforeMainClaim(ctx, ljRound) {
 				t.Fatal("main claim held without a lane commit")
 			}
 			if b := h.chain.block(); b != ljRound*ljL+ljL/2 {

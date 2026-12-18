@@ -100,17 +100,27 @@ func (a *Agent) secondSampleFits(r uint64, first time.Duration) bool {
 		return false
 	}
 	deadline := r*l + l/4 - secondSampleMarginBlocks
-	block, seen := a.state.lastBlock()
-	if !seen.IsZero() {
-		if since := time.Since(seen); since > 0 {
-			block += uint64(since / bt)
-		}
-	}
+	block := a.estimatedBlock()
 	if block >= deadline {
 		return false
 	}
 	left := time.Duration(deadline-block) * bt
 	return float64(left) >= secondSampleFactor*float64(first)
+}
+
+// estimatedBlock is the last block read plus the blocks the block time
+// says have passed since.
+func (a *Agent) estimatedBlock() uint64 {
+	block, seen := a.state.lastBlock()
+	if a.blockTime == nil || seen.IsZero() {
+		return block
+	}
+	if bt := a.blockTime(); bt > 0 {
+		if since := time.Since(seen); since > 0 {
+			block += uint64(since / bt)
+		}
+	}
+	return block
 }
 
 // countOldSkipped counts a main-play sample not taken under precedence,
@@ -559,7 +569,7 @@ func (a *Agent) beforeMainClaim(ctx context.Context, round uint64) bool {
 			return false
 		default:
 		}
-		if block, _ := a.state.lastBlock(); length == 0 || block >= limit {
+		if length == 0 || a.estimatedBlock() >= limit {
 			return false
 		}
 		select {
