@@ -138,6 +138,8 @@ func TestNewBeeReadsProfileKeys(t *testing.T) {
 		"listener.WithMinBlockPage(profile.Postage.LogPageMin)",
 		"o.BlockTimeSet, profile.BlockTime.DriftWarning)",
 		"profile.ChainConfig(chainID)",
+		// #946: the version lists are validated at start
+		"pending = errors.Join(pending, validateContractVersions(chainCfg))",
 		"runsLottery := o.FullNodeMode && !o.BootnodeMode && o.EnableStorageIncentives",
 		"pending = withLotteryRefusal(pending, o.ChainProfileLotteryRefusal, runsLottery)",
 		"revealer.SetStartupRoundLength(plan.startupLength)",

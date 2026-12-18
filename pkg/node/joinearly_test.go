@@ -112,6 +112,12 @@ func TestJoinEarlyRefusalAfterLaneReveal(t *testing.T) {
 		{name: "owed in its reveal phase", opts: off, chainID: 100, mainAddr: oldMainnetAddr, owed: true, block: owedLaneRound*152 + 75, lane: true},
 		{name: "owed round past its reveal deadline", opts: off, chainID: 100, mainAddr: oldMainnetAddr, owed: true, block: owedLaneRound*152 + 76},
 		{name: "test chain with both overrides", opts: JoinEarlyOptions{Enabled: true, WatchBlocks: 5, OverrideAddress: "0x0000000000000000000000000000000000001234", OverrideUntil: 9}, chainID: 4242, mainAddr: oldMainnetAddr, lane: true, plays: true},
+		// the main play's switch round (#946): before it the lane plays;
+		// once the last block seen is in it or later there is nothing to
+		// join
+		{name: "valid, a round today", opts: valid, chainID: 100, mainAddr: oldMainnetAddr, block: 327970*152 + 100, lane: true, plays: true},
+		{name: "valid, the round before the main play switches", opts: valid, chainID: 100, mainAddr: oldMainnetAddr, block: (joinearly.MainnetUntilRound-1)*152 + 100, lane: true, plays: true},
+		{name: "valid, main play switch round past, nothing owed", opts: valid, chainID: 100, mainAddr: oldMainnetAddr, block: joinearly.MainnetUntilRound * 152},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

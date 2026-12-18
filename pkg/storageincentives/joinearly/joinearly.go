@@ -2,9 +2,10 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-// Package joinearly holds the compiled-in values of the join-early lane
-// (wasp #1001): the address and ABI of the new mainnet Redistribution
-// contract, the round from which the lane stops, and the decode of the
+// Package joinearly holds the values of the join-early lane (wasp #1001):
+// the address and ABI of the new mainnet Redistribution contract and the
+// round from which the lane stops, all read from version 1 of the mainnet
+// redistribution list in pkg/config (#946), and the decode of the
 // contract's Committed event. See docs/experiments/join-early-contract/spec.md.
 package joinearly
 
@@ -18,6 +19,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethersphere/bee/v2/pkg/config"
 )
 
 const (
@@ -25,15 +27,40 @@ const (
 	MainnetChainID = 100
 	// SepoliaChainID: the lane does not apply there, its switch is past.
 	SepoliaChainID = 11155111
-	// MainnetUntilRound is the first round the lane does not play: from
-	// it on, the new contract is the contract of the round (Bee v2.8.4).
-	MainnetUntilRound = 329983
-	// ABIHash is the sha256 of RedistributionABIv095.
+	// ABIHash is the sha256 of the v0.9.5 Redistribution ABI of
+	// go-storage-incentives-abi, the ABI of RedistributionABIv095.
 	ABIHash = "89456e5b5276592a1fe12742cf3cb9c6f869dc133f85b0e7513a78202d98abcb"
 )
 
-// MainnetAddress is the new mainnet Redistribution contract (ABI v0.9.5).
-var MainnetAddress = common.HexToAddress("0xf33A7b949C077b5c88534180B84876E07F8A4d06")
+// The lane plays version 1 of the mainnet redistribution list, the one
+// contract that list adds (wasp #946).
+var (
+	mainnetNew = config.Mainnet.RedistributionVersions[1]
+	// MainnetAddress is the new mainnet Redistribution contract (ABI v0.9.5).
+	MainnetAddress = mainnetNew.Address
+	// MainnetUntilRound is the first round the lane does not play: the
+	// round from which the main play plays the new contract
+	// (MainPlaySwitchRound).
+	MainnetUntilRound = MainPlaySwitchRound()
+	// RedistributionABIv095 is the new contract's ABI, v0.9.5.
+	RedistributionABIv095 = mainnetNew.ABI
+)
+
+// legacyMainnetUntilRound is the round the lane stopped at before #946:
+// the switch round of Bee v2.8.4 and v2.8.5.
+const legacyMainnetUntilRound = 329983
+
+// MainPlaySwitchRound is the first mainnet round in which the main play
+// sends to the new contract. The lane plays until that round and no
+// longer, so the two never leave a round in which the node plays neither
+// contract. With #946 alone the main play keeps version 0 of the list in
+// every round, so it never switches by itself, and the lane keeps the end
+// round it had before #946, 329983, whatever the list's version 1 round.
+// #947, which makes the main play select by round, returns the list's
+// switch round here.
+func MainPlaySwitchRound() uint64 {
+	return legacyMainnetUntilRound
+}
 
 // CommittedTopic is the topic of Committed(uint256,bytes32,uint8).
 var CommittedTopic = crypto.Keccak256Hash([]byte("Committed(uint256,bytes32,uint8)"))

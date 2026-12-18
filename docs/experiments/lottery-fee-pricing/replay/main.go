@@ -63,6 +63,7 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum"
+	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	chaincfg "github.com/ethersphere/bee/v2/pkg/config"
@@ -560,9 +561,23 @@ type outcome struct {
 
 var (
 	signerKey     = mustKey()
-	redistABI     = abiutil.MustParseABI(chaincfg.Mainnet.RedistributionABI)
 	redistAddress = common.HexToAddress("0xffff")
+	// redistABIs is the parsed ABI of each version of the mainnet
+	// redistribution list (#946)
+	redistABIs = func() []abi.ABI {
+		out := make([]abi.ABI, len(chaincfg.Mainnet.RedistributionVersions))
+		for i, v := range chaincfg.Mainnet.RedistributionVersions {
+			out[i] = abiutil.MustParseABI(v.ABI)
+		}
+		return out
+	}()
 )
+
+// redistABIFor is the ABI of the mainnet contract version that plays the
+// replayed round, so a call is encoded as it was in that round (#946).
+func redistABIFor(round uint64) abi.ABI {
+	return redistABIs[chaincfg.VersionIndex(chaincfg.Mainnet.RedistributionVersions, round)]
+}
 
 func mustKey() crypto.Signer {
 	k, err := crypto.DecodeSecp256k1PrivateKey(common.HexToHash("0x0101010101010101010101010101010101010101010101010101010101010101").Bytes())
@@ -617,7 +632,7 @@ func replayInBubble(t *testing.T, d *feeData, j job) outcome {
 		txs = mainService{svc}
 	}
 	overlay := swarm.MustParseHexAddress("ca1e9f3938cc1425c6061b96ad9eb93e134dfe8734ad490164ef20af9d1cf59c")
-	contract := redistribution.New(overlay, sender, log.Noop, txs, redistAddress, redistABI, gasUsed[j.kind])
+	contract := redistribution.New(overlay, sender, log.Noop, txs, redistAddress, redistABIFor(j.round), gasUsed[j.kind])
 	state, err := storageincentives.NewRedistributionState(log.Noop, sender, mock.NewStateStore(), nil, txs)
 	if err != nil {
 		t.Fatal(err)

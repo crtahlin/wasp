@@ -115,6 +115,13 @@ func (b *Bee) startJoinEarly(in joinEarlyInputs) (*storageincentives.JoinEarly, 
 			}
 		}
 	}
+	// the switch round is past: from it on the new contract is the
+	// contract of every round, so there is nothing to join (#946); an
+	// owed or claimable lane round is still revealed and claimed below
+	if play && switchPast(block, in.roundLength, lane.UntilRound) {
+		in.logger.Info(fmt.Sprintf("join-early has nothing to do after round %d; the switch round is past", lane.UntilRound-1), "until_round", lane.UntilRound)
+		play = false
+	}
 	live, err := storageincentives.JoinEarlyLiveRounds(in.store, block, in.roundLength)
 	if err != nil {
 		return nil, refusal, fmt.Errorf("join-early state: %w", err)
@@ -208,4 +215,10 @@ func joinEarlyAgentOptions(lane *storageincentives.JoinEarly) []storageincentive
 		return nil
 	}
 	return []storageincentives.AgentOption{storageincentives.WithJoinEarly(lane)}
+}
+
+// switchPast reports whether the round of the estimated block is at or
+// past untilRound, the switch round; false while no block was seen.
+func switchPast(block, roundLength, untilRound uint64) bool {
+	return block != 0 && roundLength != 0 && block/roundLength >= untilRound
 }

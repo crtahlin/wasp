@@ -1227,8 +1227,10 @@ func TestLaneStopsAtSwitch(t *testing.T) {
 	}
 	mainnet := joinearly.Lane{Address: joinearly.MainnetAddress, UntilRound: joinearly.MainnetUntilRound}
 	l := &JoinEarly{play: true, lane: mainnet}
-	if !l.active(329982) || l.active(329983) {
-		t.Fatal("mainnet lane must play 329982 and not 329983")
+	// #946 alone: the main play does not switch, so the lane keeps
+	// playing until 329983
+	if !l.active(327969) || !l.active(329982) || l.active(329983) {
+		t.Fatal("mainnet lane must play up to 329982 and not 329983")
 	}
 }
 

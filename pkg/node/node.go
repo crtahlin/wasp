@@ -833,6 +833,9 @@ func NewBee(
 	logger.Info("using chain with network", "chain_id", chainID, "network_id", networkID)
 
 	chainCfg, knownChain := profile.ChainConfig(chainID)
+	// the contract version lists (#946); a malformed list refuses the
+	// start, after the early reveal like every start refusal
+	pending = errors.Join(pending, validateContractVersions(chainCfg))
 	if chainEnabled && profile.ChainID == chainprofile.FromEndpoint && !knownChain {
 		logger.Warning("no chain profile preset describes this chain; using the built-in contract ABI set",
 			"chain_id", chainID, "abi", chainprofile.ABIV094)

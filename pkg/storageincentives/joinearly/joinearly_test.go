@@ -19,7 +19,8 @@ import (
 	"github.com/ethersphere/bee/v2/pkg/storageincentives/joinearly"
 )
 
-// TestCopiedABIHash pins the copied v0.9.5 ABI (spec section 5).
+// TestCopiedABIHash pins the v0.9.5 ABI the lane reads from version 1
+// of the mainnet list (spec section 5; #946 replaced the copy).
 func TestCopiedABIHash(t *testing.T) {
 	t.Parallel()
 	sum := sha256.Sum256([]byte(joinearly.RedistributionABIv095))
