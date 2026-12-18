@@ -53,6 +53,21 @@ type rawAddress struct {
 	Address *string `yaml:"address"`
 }
 
+// rawVersioned is a contract that takes either one address, which
+// replaces version 0 of the list the node would otherwise use, or its own
+// version list (#948).
+type rawVersioned struct {
+	Address  *string      `yaml:"address"`
+	Versions []rawVersion `yaml:"versions"`
+}
+
+// rawVersion is one entry of a versions list; every key is required.
+type rawVersion struct {
+	Address   *string `yaml:"address"`
+	ABI       *string `yaml:"abi"`
+	FromRound *uint64 `yaml:"from-round"`
+}
+
 type rawPostageStamp struct {
 	Address     *string `yaml:"address"`
 	DeployBlock *uint64 `yaml:"deploy-block"`
@@ -61,8 +76,8 @@ type rawPostageStamp struct {
 type rawContracts struct {
 	ABI                      *string           `yaml:"abi"`
 	PostageStamp             *rawPostageStamp  `yaml:"postage-stamp"`
-	Redistribution           *rawAddress       `yaml:"redistribution"`
-	Staking                  *rawAddress       `yaml:"staking"`
+	Redistribution           *rawVersioned     `yaml:"redistribution"`
+	Staking                  *rawVersioned     `yaml:"staking"`
 	StoragePriceOracle       *rawAddress       `yaml:"storage-price-oracle"`
 	SwapFactory              *string           `yaml:"swap-factory"`
 	SwapPriceOracle          *string           `yaml:"swap-price-oracle"`
@@ -252,11 +267,40 @@ func fromFile(path string) (Profile, []error) {
 				add(errors.New("contracts.postage-stamp.deploy-block: required when contracts.postage-stamp.address is set"))
 			}
 		}
-		if c.Redistribution != nil && c.Redistribution.Address != nil {
-			setAddrErr(&p.Contracts.Redistribution, *c.Redistribution.Address, "contracts.redistribution.address", add)
+		ownVersions := false
+		versioned := func(name string, r *rawVersioned, abiOf func(string) (string, bool), single *common.Address, list *[]config.ContractVersion) {
+			if r == nil {
+				return
+			}
+			key := "contracts." + name
+			if r.Address != nil && r.Versions != nil {
+				add(fmt.Errorf("%s: give address or versions, not both", key))
+				return
+			}
+			if r.Address != nil {
+				setAddrErr(single, *r.Address, key+".address", add)
+			}
+			if r.Versions != nil {
+				ownVersions = true
+				// the file's own list: a single address inherited from
+				// base would replace its version 0, so it is dropped
+				*single = common.Address{}
+				*list = parseVersions(key+".versions", r.Versions, abiOf, add)
+			}
 		}
-		if c.Staking != nil && c.Staking.Address != nil {
-			setAddrErr(&p.Contracts.Staking, *c.Staking.Address, "contracts.staking.address", add)
+		versioned("redistribution", c.Redistribution, RedistributionABI, &p.Contracts.Redistribution, &p.Contracts.RedistributionVersions)
+		versioned("staking", c.Staking, StakingABI, &p.Contracts.Staking, &p.Contracts.StakingVersions)
+		switch {
+		case c.ABI != nil && ownVersions:
+			add(errors.New("contracts.abi: not allowed in a file with a versions list; each entry names its own abi"))
+		case c.ABI != nil:
+			if _, ok := RedistributionABI(*c.ABI); !ok {
+				add(fmt.Errorf("contracts.abi: %q is not supported by this build; accepted: %s (#904)", *c.ABI, strings.Join(ABINames(), ", ")))
+			}
+		case ownVersions:
+			// an ABI inherited from base does not apply to the file's
+			// own list, whose entries name their ABIs
+			p.Contracts.ABI = ""
 		}
 		if c.StoragePriceOracle != nil && c.StoragePriceOracle.Address != nil {
 			var a common.Address
@@ -387,11 +431,11 @@ func missingRequired(raw *rawProfile) []error {
 	if c == nil || c.PostageStamp == nil || c.PostageStamp.DeployBlock == nil {
 		missing = append(missing, "contracts.postage-stamp.deploy-block")
 	}
-	if c == nil || c.Redistribution == nil || c.Redistribution.Address == nil {
-		missing = append(missing, "contracts.redistribution.address")
+	if c == nil || !c.Redistribution.given() {
+		missing = append(missing, "contracts.redistribution.address or contracts.redistribution.versions")
 	}
-	if c == nil || c.Staking == nil || c.Staking.Address == nil {
-		missing = append(missing, "contracts.staking.address")
+	if c == nil || !c.Staking.given() {
+		missing = append(missing, "contracts.staking.address or contracts.staking.versions")
 	}
 	if raw.BlockTime == nil || raw.BlockTime.Fallback == nil {
 		missing = append(missing, "block-time.fallback")
@@ -406,6 +450,56 @@ func missingRequired(raw *rawProfile) []error {
 		return nil
 	}
 	return []error{fmt.Errorf("a profile without base must set %s", strings.Join(missing, ", "))}
+}
+
+// given reports whether the file names the contract, by address or by a
+// versions list.
+func (r *rawVersioned) given() bool {
+	return r != nil && (r.Address != nil || r.Versions != nil)
+}
+
+// parseVersions reads a versions list (#948): every entry needs address,
+// abi and from-round, abi is one of ABINames, and the list must pass
+// config.ValidateContractVersions.
+func parseVersions(key string, raw []rawVersion, abiOf func(string) (string, bool), add func(error)) []config.ContractVersion {
+	out := make([]config.ContractVersion, 0, len(raw))
+	ok := true
+	for i, e := range raw {
+		entry := fmt.Sprintf("%s[%d]", key, i)
+		var missing []string
+		if e.Address == nil {
+			missing = append(missing, "address")
+		}
+		if e.ABI == nil {
+			missing = append(missing, "abi")
+		}
+		if e.FromRound == nil {
+			missing = append(missing, "from-round")
+		}
+		if len(missing) > 0 {
+			add(fmt.Errorf("%s: must set %s", entry, strings.Join(missing, ", ")))
+			ok = false
+			continue
+		}
+		var v config.ContractVersion
+		if !setAddrErr(&v.Address, *e.Address, entry+".address", add) {
+			ok = false
+		}
+		abi, known := abiOf(*e.ABI)
+		if !known {
+			add(fmt.Errorf("%s.abi: %q is not supported by this build; accepted: %s", entry, *e.ABI, strings.Join(ABINames(), ", ")))
+			ok = false
+		}
+		v.ABI = abi
+		v.FromRound = *e.FromRound
+		out = append(out, v)
+	}
+	if ok {
+		if err := config.ValidateContractVersions(out); err != nil {
+			add(fmt.Errorf("%s: %w", key, err))
+		}
+	}
+	return out
 }
 
 func setStr(dst *string, v *string) {

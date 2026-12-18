@@ -1,0 +1,13 @@
+# The gnosis preset with the mainnet redistribution list written out, as
+# docs/experiments/redistribution-contract-switch/chain-profile-versions.md
+# shows it. It gives the same list as the preset.
+base: gnosis
+contracts:
+  redistribution:
+    versions:
+      - address: "0x5069cdfB3D9E56d23B1cAeE83CE6109A7E4fd62d"
+        abi: v0.9.4
+        from-round: 0
+      - address: "0xf33A7b949C077b5c88534180B84876E07F8A4d06"
+        abi: v0.9.5
+        from-round: 329983

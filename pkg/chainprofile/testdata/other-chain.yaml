@@ -1,0 +1,19 @@
+# The example of docs/operators/chain-switch.md ("Configure the new
+# chain"), with its placeholders filled in.
+base: ethereum
+chain-id: 4242
+block-time:
+  fallback: 2s
+contracts:
+  postage-stamp:
+    address: "0x1000000000000000000000000000000000000001"
+    deploy-block: 7
+  redistribution:
+    address: "0x1000000000000000000000000000000000000002"
+  staking:
+    address: "0x1000000000000000000000000000000000000003"
+tokens:
+  swarm:
+    address: "0x1000000000000000000000000000000000000004"
+postage:
+  snapshot: off
