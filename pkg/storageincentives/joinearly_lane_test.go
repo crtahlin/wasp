@@ -1317,3 +1317,25 @@ func TestLaneClaimNeedsAnotherRevealer(t *testing.T) {
 		})
 	}
 }
+
+// TestLaneSendWindow: no lane commit is first sent after block-in-round
+// L/4 - 3, so a pending lane commit cannot reach into the reveal phase
+// ahead of the main reveal's nonce (spec section 9, J11). Mutation caught:
+// no send bound.
+func TestLaneSendWindow(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		h := newLaneHarness(t, ljRound*ljL, laneOpts{play: true})
+		h.storeSample(ljRound, true)
+		h.logs.add(ljRound, common.Hash{7}, ljRound*ljL+1)
+		// the node's last block seen is past L/4 - 3
+		h.state.SetCurrentBlock(ljRound*ljL + ljL/4 - 2)
+		h.agent.laneCommit(commitPhaseCtx(t, h, ljRound), ljRound)
+		if n := h.log.count("commit:lane"); n != 0 {
+			t.Fatalf("%d lane commits sent after block-in-round L/4 - 3", n)
+		}
+		if got := skips(t, h.lane, skipSampleLate); got != 1 {
+			t.Fatalf("sample_late %v, want 1", got)
+		}
+	})
+}

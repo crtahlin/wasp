@@ -324,6 +324,9 @@ func TestEstimateRevertAskedAgain(t *testing.T) {
 		{"commit, CommitRoundNotStarted", commit.String(), ptCommitStart, ptRevealStart, func(t *testing.T) error { t.Helper(); return contractRevert(t, "CommitRoundNotStarted") }},
 		{"claim, NotClaimPhase", "claim", ptClaimStart, ptRoundEnd, func(t *testing.T) error { t.Helper(); return contractRevert(t, "NotClaimPhase") }},
 		{"commit, Pausable: paused", commit.String(), ptCommitStart, ptRevealStart, pausedRevert},
+		// only a claim ends on PriceAlreadyAdjusted(); a commit answered
+		// with its selector is asked again (#1001)
+		{"commit, PriceAlreadyAdjusted", commit.String(), ptCommitStart, ptRevealStart, func(*testing.T) error { return errPriceAlreadyAdjusted }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
