@@ -23,6 +23,8 @@ import (
 const (
 	// MainnetChainID is the only chain with compiled-in lane values.
 	MainnetChainID = 100
+	// SepoliaChainID: the lane does not apply there, its switch is past.
+	SepoliaChainID = 11155111
 	// MainnetUntilRound is the first round the lane does not play: from
 	// it on, the new contract is the contract of the round (Bee v2.8.4).
 	MainnetUntilRound = 329983
@@ -37,8 +39,20 @@ var MainnetAddress = common.HexToAddress("0xf33A7b949C077b5c88534180B84876E07F8A
 var CommittedTopic = crypto.Keccak256Hash([]byte("Committed(uint256,bytes32,uint8)"))
 
 // ErrOverrideOnMainnet refuses a test override on chain 100, so the
-// compiled-in mainnet address cannot be replaced by mistake.
-var ErrOverrideOnMainnet = errors.New("redistribution-join-early-contract-address and redistribution-join-early-until-round are for test chains and are refused on chain 100")
+// compiled-in mainnet address cannot be replaced by mistake, and on
+// Sepolia, where the lane does not apply.
+var ErrOverrideOnMainnet = errors.New("redistribution-join-early-contract-address and redistribution-join-early-until-round are for test chains and are refused on chains 100 and 11155111")
+
+// ParseAddress parses the address override; empty is unset.
+func ParseAddress(raw string) (common.Address, error) {
+	if raw == "" {
+		return common.Address{}, nil
+	}
+	if !common.IsHexAddress(raw) {
+		return common.Address{}, fmt.Errorf("redistribution-join-early-contract-address %q is not an address", raw)
+	}
+	return common.HexToAddress(raw), nil
+}
 
 // Options are the operator's settings.
 type Options struct {
@@ -79,14 +93,17 @@ func (o Options) Validate() error {
 }
 
 // ForChain returns the lane for a chain: the compiled-in values on chain
-// 100, the overrides on another chain when both are set. ok is false when
-// the lane has nothing to play on the chain. An override on chain 100 is
-// an error.
+// 100, the overrides on a test chain when both are set. ok is false when
+// the lane has nothing to play on the chain. An override on chain 100 or
+// on Sepolia is an error.
 func (o Options) ForChain(chainID int64) (lane Lane, ok bool, err error) {
 	overridden := o.OverrideAddress != (common.Address{})
-	if chainID == MainnetChainID {
+	if chainID == MainnetChainID || chainID == SepoliaChainID {
 		if overridden || o.OverrideUntilRound != 0 {
 			return Lane{}, false, ErrOverrideOnMainnet
+		}
+		if chainID == SepoliaChainID {
+			return Lane{}, false, nil
 		}
 		return Lane{Address: MainnetAddress, UntilRound: MainnetUntilRound}, true, nil
 	}

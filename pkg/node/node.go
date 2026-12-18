@@ -206,7 +206,10 @@ type Options struct {
 	PushsyncWaitOnOverdraft bool
 	// StopWaitForReveal makes a stop wait for a pending storage-lottery
 	// reveal, bounded by the end of its reveal phase (#725).
-	StopWaitForReveal               bool
+	StopWaitForReveal bool
+	// JoinEarly are the join-early settings (#1001), checked after the
+	// early reveals have started.
+	JoinEarly                       JoinEarlyOptions
 	BlockSyncInterval               uint64
 	BootnodeMode                    bool
 	Bootnodes                       []string
@@ -858,6 +861,7 @@ func NewBee(
 		redistributionContract redistribution.Contract
 		revealer               *storageincentives.Revealer
 		roundTracker           *storageincentives.RoundTracker
+		joinEarlyLane          *storageincentives.JoinEarly
 	)
 	runsLottery := o.FullNodeMode && !o.BootnodeMode && o.EnableStorageIncentives
 	pending = withLotteryRefusal(pending, o.ChainProfileLotteryRefusal, runsLottery)
@@ -905,6 +909,24 @@ func NewBee(
 		}))
 		if plan.startEarlyReveal {
 			b.startRevealer(revealer, o.StopWaitForReveal)
+			// the join-early lane (#1001): its early reveal starts here,
+			// and its settings' refusal joins the pending ones, raised
+			// below after both early reveals have started
+			lane, laneRefusal, laneErr := b.startJoinEarly(joinEarlyInputs{
+				opts:      o.JoinEarly,
+				chainID:   chainID,
+				mainAddr:  redistributionContractAddress,
+				main:      revealer,
+				txService: transactionService,
+				logs:      chainBackend,
+				store:     stateStore,
+				overlay:   swarmAddress,
+				owner:     overlayEthAddress,
+				gasLimit:  contractGasLimit,
+				logger:    logger,
+			})
+			joinEarlyLane = lane
+			pending = errors.Join(pending, laneRefusal, laneErr)
 		} else {
 			revealer = nil
 		}
@@ -931,7 +953,7 @@ func NewBee(
 	// one may be what was refused (spec section 12).
 	if pending != nil {
 		if revealer != nil {
-			revealer.SetMinWaitBlockTime(max(o.BlockTime, chainprofile.NetworkBlockTime(networkID)))
+			setMinWaitBlockTime(revealer, joinEarlyLane, max(o.BlockTime, chainprofile.NetworkBlockTime(networkID)))
 		}
 		return nil, pending
 	}
@@ -1045,7 +1067,7 @@ func NewBee(
 		startChecks.add(res)
 		if err != nil {
 			if revealer != nil {
-				revealer.SetMinWaitBlockTime(refusalWaitBlockTime(o.BlockTime, chainprofile.NetworkBlockTime(networkID), res.MeasuredBlockTime))
+				setMinWaitBlockTime(revealer, joinEarlyLane, refusalWaitBlockTime(o.BlockTime, chainprofile.NetworkBlockTime(networkID), res.MeasuredBlockTime))
 			}
 			return nil, err
 		}
@@ -1906,6 +1928,7 @@ func NewBee(
 				saludService,
 				logger,
 				o.ReserveProofMode,
+				joinEarlyAgentOptions(joinEarlyLane)...,
 			)
 			if err != nil {
 				return nil, fmt.Errorf("storage incentives agent: %w", err)

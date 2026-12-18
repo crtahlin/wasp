@@ -430,6 +430,14 @@ func buildBeeNode(ctx context.Context, c *command, cmd *cobra.Command, logger lo
 		WhitelistedWithdrawalAddress:    c.config.GetStringSlice(optionNameWhitelistedWithdrawalAddress),
 	}
 	applyChainProfile(nodeOptions, chainProfile)
+	// checked by the node after the early reveals have started (#1001)
+	nodeOptions.JoinEarly = node.JoinEarlyOptions{
+		Enabled:          c.config.GetBool(optionNameJoinEarlyContract),
+		WatchBlocks:      c.config.GetUint64(optionNameJoinEarlyWatchBlocks),
+		PrecedenceRounds: c.config.GetUint64(optionNameJoinEarlyPrecedenceRounds),
+		OverrideAddress:  c.config.GetString(optionNameJoinEarlyContractAddress),
+		OverrideUntil:    c.config.GetUint64(optionNameJoinEarlyUntilRound),
+	}
 
 	b, err := node.NewBee(ctx, c.config.GetString(optionNameP2PAddr), signerConfig.publicKey, signerConfig.signer, networkID, logger, signerConfig.libp2pPrivateKey, signerConfig.pssPrivateKey, signerConfig.session, nodeOptions)
 

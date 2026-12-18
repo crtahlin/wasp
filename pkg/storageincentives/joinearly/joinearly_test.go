@@ -150,6 +150,12 @@ func TestLaneOnlyOnMainnetOrOverride(t *testing.T) {
 	if _, _, err := ov.ForChain(100); !errors.Is(err, joinearly.ErrOverrideOnMainnet) {
 		t.Fatalf("override on chain 100: %v", err)
 	}
+	if _, _, err := ov.ForChain(11155111); !errors.Is(err, joinearly.ErrOverrideOnMainnet) {
+		t.Fatalf("override on Sepolia: %v", err)
+	}
+	if _, err := joinearly.ParseAddress("0xnothex"); err == nil {
+		t.Fatal("bad address parsed")
+	}
 	lane, ok, err = ov.ForChain(4242)
 	if err != nil || !ok || lane.Address != ov.OverrideAddress || lane.UntilRound != 500 {
 		t.Fatalf("override on 4242: %+v %v %v", lane, ok, err)
