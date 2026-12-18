@@ -15,6 +15,11 @@ echo "source_commit $(cat .git/HEAD)" >/out/build.txt
 mkdir -p /tmp/orig
 cp src/Redistribution.sol src/PriceOracle.sol hardhat.config.ts helper-hardhat-config.ts /tmp/orig/
 cp -R artifacts /tmp/orig-artifacts
+# a clean copy of the v0.9.4 tree, with node_modules, for the second build
+if [ -n "$SECOND" ]; then
+	mkdir -p /tmp/orig-app
+	cp -R /app/. /tmp/orig-app/
+fi
 
 # edit FILE OLD NEW: replace a text that must occur exactly once.
 edit() {
@@ -56,6 +61,12 @@ if [ "$L" = 152 ] && grep -q ' false$' /out/build.txt; then
 	exit 5
 fi
 
+if [ "$URL" = dry ]; then
+	DRY=1
+else
+	DRY=
+fi
+if [ -z "$DRY" ]; then
 node "$H" fund "$URL" >/out/deployer.txt
 rm -f /tmp/keys.json
 rm -rf deployments/localhost
@@ -64,17 +75,21 @@ if ! npx hardhat deploy --network localhost >/out/deploy.log 2>&1; then
 	exit 6
 fi
 node "$H" summarise localhost_deployed.json >/out/deployed.json
+fi
 
 # A second Redistribution contract at storage-incentives v0.9.5 (wasp
-# #1001): its own working folder with the image's node_modules, the same
-# ROUND_LENGTH edit, its own bytecode check against the ABI module v0.9.5
-# bin at L = 152, then deployed and granted its roles.
+# #1001): a copy of /app, the image's v0.9.4 configuration and node_modules,
+# with only src/Redistribution.sol replaced by v0.9.5's (mounted at
+# /si-v095/Redistribution.sol), the same ROUND_LENGTH edit, and its own
+# bytecode check against the ABI module v0.9.5 bin at L = 152; then deployed
+# and granted its roles. RPC_URL dry stops after the builds.
 if [ "$SECOND" = v0.9.5 ]; then
 	W=/tmp/si-v095
 	rm -rf "$W"
-	cp -R /si-v095 "$W"
-	ln -s /app/node_modules "$W/node_modules"
-	cp /si-v095/src/Redistribution.sol /tmp/orig-v095.sol
+	mkdir -p "$W"
+	cp -R /tmp/orig-app/. "$W"/
+	cp /si-v095/Redistribution.sol "$W/src/Redistribution.sol"
+	cp /si-v095/Redistribution.sol /tmp/orig-v095.sol
 	edit "$W/src/Redistribution.sol" "uint256 private constant ROUND_LENGTH = 152;" "uint256 private constant ROUND_LENGTH = $L;"
 	diff -u /tmp/orig-v095.sol "$W/src/Redistribution.sol" >>/out/diff.patch || true
 	if ! (cd "$W" && npx hardhat compile --force) >/out/compile-v095.log 2>&1; then
@@ -87,8 +102,10 @@ if [ "$SECOND" = v0.9.5 ]; then
 		echo "storage-incentives v0.9.5 did not reproduce the ABI module v0.9.5 bytecode" >&2
 		exit 8
 	fi
-	if ! node "$H" deploy-second "$URL" "$ART" /out/deployed.json >/out/deploy-v095.log 2>&1; then
-		tail -20 /out/deploy-v095.log >&2
-		exit 9
+	if [ "$URL" != dry ]; then
+		if ! node "$H" deploy-second "$URL" "$ART" /out/deployed.json >/out/deploy-v095.log 2>&1; then
+			tail -20 /out/deploy-v095.log >&2
+			exit 9
+		fi
 	fi
 fi

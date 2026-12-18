@@ -20,13 +20,19 @@
 # deploy funds each of them with anvil_setBalance first.
 #
 # With LC_SECOND_REDISTRIBUTION=v0.9.5 it also builds and deploys a second
-# Redistribution contract from storage-incentives v0.9.5 (commit 86242daa),
-# the early-live contract of wasp #1001: the source archive is fetched on the
-# host and checked against a pinned sha256, compiled in its own folder with
-# the same ROUND_LENGTH edit, checked against the ABI module v0.9.5 bytecode
-# at L = 152, deployed with the first deploy's staking, postage stamp and
-# price oracle, and granted their roles. Its address goes to deployed.json as
+# Redistribution contract, the early-live contract of wasp #1001. Only one
+# file differs from the image's v0.9.4 sources: src/Redistribution.sol of
+# storage-incentives v0.9.5 (commit 86242daa; the src/echidna folder, which
+# only v0.9.5 has, and its hardhat changes are not used). That file is
+# fetched on the host and checked against a pinned sha256, then compiled in a
+# copy of /app with the image's v0.9.4 configuration and node_modules and the
+# same ROUND_LENGTH edit, checked against the ABI module v0.9.5 bytecode at
+# L = 152, deployed with the first deploy's staking, postage stamp and price
+# oracle, and granted their roles. Its address goes to deployed.json as
 # redistribution_v095.
+#
+# RPC_PORT dry compiles both builds and checks their bytecode without a
+# chain: the step to run before a local-chain run.
 #
 # Outputs in OUT_DIR: image.txt, build.txt (source commit, bytecode check),
 # diff.patch, compile.log, deploy.log, deployed.json (addresses and deploy
@@ -45,7 +51,8 @@ SECOND=${LC_SECOND_REDISTRIBUTION:-}
 # storage-incentives v0.9.5 (wasp #1001): the archive GitHub serves for
 # the commit, and its sha256 measured on 2026-12-18
 SI_V095_COMMIT=86242daaab637376c5c7e543815f1f0e74ac94e5
-SI_V095_SHA256=801418ca612b241e6baf24dddda0b4a8a636aa8e63deed9bcffb62f382d6f517
+# sha256 of src/Redistribution.sol at that commit, measured on 2026-12-18
+SI_V095_SHA256=421ec47147c1a4097a927bd43b9eca237f5a483c412b6a4e28f3717ed57d41f2
 
 case $L in '' | *[!0-9]*)
 	echo "round length must be a number" >&2
@@ -63,20 +70,19 @@ SECOND_MOUNT=()
 case $SECOND in
 '') ;;
 v0.9.5)
-	SRC=$(dirname "$CACHE")/storage-incentives-$SI_V095_COMMIT
-	if [ ! -d "$SRC" ]; then
-		tgz=$(dirname "$CACHE")/storage-incentives-$SI_V095_COMMIT.tar.gz
-		curl -sSfL -o "$tgz" "https://codeload.github.com/ethersphere/storage-incentives/tar.gz/$SI_V095_COMMIT"
-		got=$(shasum -a 256 "$tgz" 2>/dev/null || sha256sum "$tgz")
-		if [ "${got%% *}" != "$SI_V095_SHA256" ]; then
-			echo "storage-incentives v0.9.5 archive sha256 ${got%% *}, want $SI_V095_SHA256" >&2
-			exit 2
-		fi
-		tar xzf "$tgz" -C "$(dirname "$CACHE")"
+	SRC=$(dirname "$CACHE")/Redistribution-$SI_V095_COMMIT.sol
+	if [ ! -f "$SRC" ]; then
+		curl -sSfL -o "$SRC.part" "https://raw.githubusercontent.com/ethersphere/storage-incentives/$SI_V095_COMMIT/src/Redistribution.sol"
+		mv "$SRC.part" "$SRC"
+	fi
+	got=$(shasum -a 256 "$SRC" 2>/dev/null || sha256sum "$SRC")
+	if [ "${got%% *}" != "$SI_V095_SHA256" ]; then
+		echo "storage-incentives v0.9.5 Redistribution.sol sha256 ${got%% *}, want $SI_V095_SHA256" >&2
+		exit 2
 	fi
 	echo "second_source_commit $SI_V095_COMMIT" >"$OUT/second.txt"
 	echo "second_source_sha256 $SI_V095_SHA256" >>"$OUT/second.txt"
-	SECOND_MOUNT=(-v "$SRC:/si-v095:ro")
+	SECOND_MOUNT=(-v "$SRC:/si-v095/Redistribution.sol:ro")
 	;;
 *)
 	echo "LC_SECOND_REDISTRIBUTION $SECOND: only v0.9.5 is known" >&2
@@ -84,6 +90,10 @@ v0.9.5)
 	;;
 esac
 
+if [ "$PORT" = dry ]; then
+	NET=none
+	URL=dry
+else
 # Reach the host's anvil, which listens on 127.0.0.1 only. Docker Desktop
 # forwards host.docker.internal to the host's loopback; on Linux the
 # container shares the host network instead.
@@ -93,6 +103,7 @@ if [ "$(uname -s)" = Linux ]; then
 else
 	NET=bridge
 	URL="http://host.docker.internal:$PORT"
+fi
 fi
 
 docker image inspect --format '{{index .RepoDigests 0}} {{.Id}}' "$IMG" >"$OUT/image.txt"
@@ -109,6 +120,11 @@ docker run --rm --name "$NAME" --network "$NET" \
 	"${SECOND_MOUNT[@]}" \
 	--entrypoint sh "$IMG" /lc/deploy-inner.sh "$L" "$URL" "$NETWORK_ID" "$SECOND"
 
+if [ "$URL" = dry ]; then
+	echo "dry build of round length $L"
+	cat "$OUT/build.txt"
+	exit 0
+fi
 grep -q '"redistribution"' "$OUT/deployed.json"
 if [ -n "$SECOND" ]; then
 	grep -q '"redistribution_v095"' "$OUT/deployed.json"
