@@ -9,9 +9,9 @@ import (
 	"testing/synctest"
 )
 
-// priceAlreadyAdjusted is the shared PriceOracle's answer once a claim on
+// errPriceAlreadyAdjusted is the shared PriceOracle's answer once a claim on
 // any contract sharing it adjusted the round's price (#1001).
-var priceAlreadyAdjusted = estimateRevertError{"0x08a5cb4c"}
+var errPriceAlreadyAdjusted = estimateRevertError{"0x08a5cb4c"}
 
 // TestPriceAlreadyAdjustedEndsClaim: a claim whose estimate answers
 // PriceAlreadyAdjusted() at two heads sends nothing, asks twice, logs one
@@ -22,7 +22,7 @@ func TestPriceAlreadyAdjustedEndsClaim(t *testing.T) {
 	t.Parallel()
 
 	synctest.Test(t, func(t *testing.T) {
-		h, logs := estimating(t, ptClaimStart, func(string, int) error { return priceAlreadyAdjusted })
+		h, logs := estimating(t, ptClaimStart, func(string, int) error { return errPriceAlreadyAdjusted })
 		claimHarness(t, h)
 
 		if err := h.agent.handleClaim(roundCtx(t), 1); err != nil {
@@ -56,7 +56,7 @@ func TestPriceAlreadyAdjustedOnceThenClaims(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h, logs := estimating(t, ptClaimStart, func(_ string, n int) error {
 			if n == 1 {
-				return priceAlreadyAdjusted
+				return errPriceAlreadyAdjusted
 			}
 			return nil
 		})

@@ -82,11 +82,10 @@ type laneFakeContract struct {
 	salt    []byte
 	winner  bool
 	// round answers CurrentRound; nil fails it.
-	round      func() uint64
-	commitAt   []uint64 // blocks the commits were sent at
-	claimErr   error
-	saltReads  int
-	revealsFor []uint64
+	round     func() uint64
+	commitAt  []uint64 // blocks the commits were sent at
+	claimErr  error
+	saltReads int
 }
 
 func (c *laneFakeContract) ReserveSalt(context.Context) ([]byte, error) {

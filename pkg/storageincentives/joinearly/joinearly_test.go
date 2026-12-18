@@ -64,7 +64,7 @@ func TestCopiedABIEncodesLikeMain(t *testing.T) {
 	}
 }
 
-func committedLog(t testing.TB, round uint64, overlay common.Hash, height uint8, block uint64) types.Log {
+func committedLog(t *testing.T, round uint64, overlay common.Hash, height uint8, block uint64) types.Log {
 	t.Helper()
 	data := make([]byte, 96)
 	new(big.Int).SetUint64(round).FillBytes(data[0:32])
