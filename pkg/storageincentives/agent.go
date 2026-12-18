@@ -933,6 +933,12 @@ func (a *Agent) handleClaim(ctx context.Context, round uint64) error {
 		// the same
 		a.logger.Info("round already claimed; the reward goes to the winner whoever sent the claim", "round", round)
 		return nil
+	case errors.Is(err, errPriceAdjusted):
+		// a claim on another contract sharing the PriceOracle took the
+		// round; a claim here reverts for the rest of it (#1001)
+		a.metrics.ClaimPriceAdjusted.WithLabelValues(claimContractCurrent).Inc()
+		a.logger.Info(priceAdjustedLine, "round", round)
+		return nil
 	case errors.Is(err, errRoundLongRevert), errors.Is(err, errNotMinedInPhase), errors.Is(err, errNotSentInPhase):
 		// logged once by the claim loop (#851, #847)
 		a.metrics.ErrClaim.Inc()

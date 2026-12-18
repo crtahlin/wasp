@@ -32,6 +32,20 @@ var (
 	// errClaimedByOther: a claim was not sent because the contract
 	// answered AlreadyClaimed() (#851).
 	errClaimedByOther = errors.New("round already claimed")
+	// errPriceAdjusted: a claim was not sent because the shared
+	// PriceOracle answered PriceAlreadyAdjusted(): a claim on another
+	// contract took the round's price adjustment (#1001).
+	errPriceAdjusted = errors.New("round's price already adjusted")
+)
+
+// priceAdjustedLine is logged once when a claim is not sent because of
+// errPriceAdjusted.
+const priceAdjustedLine = "round's price already adjusted by a claim on another contract; not claiming here"
+
+// The contract label of ClaimPriceAdjusted.
+const (
+	claimContractCurrent = "current"
+	claimContractEarly   = "early"
 )
 
 // stepBackend is the part of the chain backend the phase steps read.
@@ -365,6 +379,9 @@ func (p *phaseTx) estimateReverted(err error) (bool, error) {
 		return true, nil
 	case kind == redistribution.RevertClaimed && p.name == claim.String():
 		p.finish(common.Hash{}, fmt.Errorf("%w: %w", errClaimedByOther, err))
+		return true, nil
+	case kind == redistribution.RevertPriceAdjusted && p.name == claim.String():
+		p.finish(common.Hash{}, fmt.Errorf("%w: %w", errPriceAdjusted, err))
 		return true, nil
 	}
 	p.revertLog.log(p.logger, p.name, p.round, err)

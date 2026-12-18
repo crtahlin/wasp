@@ -208,3 +208,17 @@ func TestLotteryRequestsNotSentOnEstimateRevert(t *testing.T) {
 		}
 	})
 }
+
+// TestEstimateRevertPriceAlreadyAdjusted: the PriceOracle's
+// PriceAlreadyAdjusted() (0x08a5cb4c), which reaches a claim's estimate
+// unchanged, is RevertPriceAdjusted with its name (#1001).
+func TestEstimateRevertPriceAlreadyAdjusted(t *testing.T) {
+	t.Parallel()
+	kind, name := redistribution.EstimateRevert(fmt.Errorf("claim: %w", revertError{"0x08a5cb4c"}))
+	if kind != redistribution.RevertPriceAdjusted || name != "PriceAlreadyAdjusted()" {
+		t.Fatalf("%v %q, want price-adjusted PriceAlreadyAdjusted()", kind, name)
+	}
+	if redistribution.RevertPriceAdjusted.String() != "price-adjusted" {
+		t.Fatal(redistribution.RevertPriceAdjusted.String())
+	}
+}

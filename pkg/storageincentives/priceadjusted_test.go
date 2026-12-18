@@ -1,0 +1,47 @@
+// Copyright 2026 The Wasp Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package storageincentives
+
+import (
+	"testing"
+	"testing/synctest"
+)
+
+// priceAlreadyAdjusted is the shared PriceOracle's answer once a claim on
+// any contract sharing it adjusted the round's price (#1001).
+var priceAlreadyAdjusted = estimateRevertError{"0x08a5cb4c"}
+
+// TestPriceAlreadyAdjustedEndsClaim: a claim whose estimate answers
+// PriceAlreadyAdjusted() sends nothing, asks once, logs one info line and
+// counts it under "current"; nothing at error level (spec section 7).
+// Mutation caught: the class RevertRetry, which asks again at every block
+// until the claim phase ends.
+func TestPriceAlreadyAdjustedEndsClaim(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		h, logs := estimating(t, ptClaimStart, func(string, int) error { return priceAlreadyAdjusted })
+		claimHarness(t, h)
+
+		if err := h.agent.handleClaim(roundCtx(t), 1); err != nil {
+			t.Fatalf("handleClaim: %v", err)
+		}
+		if n := len(h.chain.signedTxs()); n != 0 || h.chain.estimateCalls != 1 {
+			t.Fatalf("signed %d, estimates %d; want none and one", n, h.chain.estimateCalls)
+		}
+		if n := lines(logs, levelInfo, priceAdjustedLine); n != 1 {
+			t.Fatalf("price-adjusted line logged %d times\n%s", n, logs)
+		}
+		if n := lines(logs, levelError); n != 0 {
+			t.Fatalf("%d error lines, want none\n%s", n, logs)
+		}
+		if got := gaugeValue(t, h.agent.metrics.ClaimPriceAdjusted.WithLabelValues(claimContractCurrent)); got != 1 {
+			t.Fatalf("claim_price_adjusted_total{current} %v, want 1", got)
+		}
+		if got := gaugeValue(t, h.agent.metrics.ErrClaim); got != 0 {
+			t.Fatalf("claim_phase_errors %v, want 0", got)
+		}
+	})
+}
