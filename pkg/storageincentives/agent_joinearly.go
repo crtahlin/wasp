@@ -575,15 +575,6 @@ func (a *Agent) laneClaim(ctx context.Context, round uint64) {
 		a.logger.Info("join-early: not a winner on the early-live contract", "round", round)
 		return
 	}
-	// Claim only when another overlay revealed on the new contract in the
-	// round, 2 blocks deep: alone there, this node's claim would take the
-	// round's single price adjustment from the old contract's winner. The
-	// reveal was sent either way (spec section 7).
-	if !a.otherRevealed(ctx, round) {
-		l.metrics.ClaimSkippedSoleRevealer.Inc()
-		a.logger.Info("join-early: not claiming on the early-live contract: no other overlay revealed there in the round", "round", round)
-		return
-	}
 	c.won = true
 	c.decide()
 	if a.skipBehindBlockedNonce(claim, round) {
@@ -629,47 +620,6 @@ func (a *Agent) laneClaim(ctx context.Context, round uint64) {
 	c.mined = true
 	a.logger.Info("join-early: claimed win on the early-live contract", "round", round)
 	l.state.AddFee(ctx, txHash)
-}
-
-// otherRevealed reports whether a Revealed event of another overlay in
-// the round, at least joinEarlyDepth blocks deep, is on the new contract.
-// It reads once per block until it has an answer or the claim phase is
-// half over; an unanswered read counts as no reveal, so the lane does not
-// claim.
-func (a *Agent) otherRevealed(ctx context.Context, round uint64) bool {
-	l := a.lane
-	length := a.rounds.Length()
-	if length == 0 {
-		return false
-	}
-	revealStart, claimStart := phaseOffsets(length)
-	from, until := round*length+revealStart, round*length+claimStart+length/4
-	for {
-		head, err := a.backend.BlockNumber(ctx)
-		if err == nil {
-			evs, rerr := l.readReveals(ctx, from, head)
-			if rerr == nil {
-				for _, ev := range evs {
-					if ev.Round == round && ev.Overlay != l.overlay && ev.Block+joinEarlyDepth <= head {
-						return true
-					}
-				}
-				if head >= round*length+claimStart+joinEarlyDepth {
-					return false
-				}
-			} else {
-				l.metrics.ReadErrors.WithLabelValues("reveals").Inc()
-			}
-			if head >= until {
-				return false
-			}
-		}
-		select {
-		case <-ctx.Done():
-			return false
-		case <-time.After(a.blockTime()):
-		}
-	}
 }
 
 // beforeMainClaim is asked by the main claim just before it is sent. When

@@ -177,23 +177,10 @@ func (c *laneFakeContract) commits() []uint64 {
 	return append([]uint64(nil), c.commitAt...)
 }
 
-// fakeEvent is a Committed event, or a Revealed one when reveal is set.
-type fakeEvent struct {
-	joinearly.CommitEvent
-	reveal bool
-}
-
-func (e fakeEvent) topic() common.Hash {
-	if e.reveal {
-		return joinearly.RevealedTopic
-	}
-	return joinearly.CommittedTopic
-}
-
-// fakeLogs answers eth_getLogs with Committed and Revealed events.
+// fakeLogs answers eth_getLogs with Committed events.
 type fakeLogs struct {
 	mu    sync.Mutex
-	evs   []fakeEvent
+	evs   []joinearly.CommitEvent
 	err   error
 	calls int
 }
@@ -201,13 +188,7 @@ type fakeLogs struct {
 func (f *fakeLogs) add(round uint64, overlay common.Hash, block uint64) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.evs = append(f.evs, fakeEvent{CommitEvent: joinearly.CommitEvent{Round: round, Overlay: overlay, Block: block}})
-}
-
-func (f *fakeLogs) addReveal(round uint64, overlay common.Hash, block uint64) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.evs = append(f.evs, fakeEvent{CommitEvent: joinearly.CommitEvent{Round: round, Overlay: overlay, Block: block}, reveal: true})
+	f.evs = append(f.evs, joinearly.CommitEvent{Round: round, Overlay: overlay, Block: block})
 }
 
 func (f *fakeLogs) FilterLogs(_ context.Context, q ethereum.FilterQuery) ([]types.Log, error) {
@@ -219,17 +200,13 @@ func (f *fakeLogs) FilterLogs(_ context.Context, q ethereum.FilterQuery) ([]type
 	}
 	var out []types.Log
 	for _, ev := range f.evs {
-		if ev.Block < q.FromBlock.Uint64() || ev.Block > q.ToBlock.Uint64() || ev.topic() != q.Topics[0][0] {
+		if ev.Block < q.FromBlock.Uint64() || ev.Block > q.ToBlock.Uint64() || q.Topics[0][0] != joinearly.CommittedTopic {
 			continue
 		}
-		size := 96
-		if ev.reveal {
-			size = 192
-		}
-		data := make([]byte, size)
+		data := make([]byte, 96)
 		new(big.Int).SetUint64(ev.Round).FillBytes(data[:32])
 		copy(data[32:64], ev.Overlay[:])
-		out = append(out, types.Log{Address: q.Addresses[0], Topics: []common.Hash{ev.topic()}, Data: data, BlockNumber: ev.Block})
+		out = append(out, types.Log{Address: q.Addresses[0], Topics: []common.Hash{joinearly.CommittedTopic}, Data: data, BlockNumber: ev.Block})
 	}
 	return out, nil
 }
@@ -1106,8 +1083,6 @@ func TestClaimOrderBothWon(t *testing.T) {
 		sample := storer.RandSample(t, []byte{9})
 		h.lane.state.SetSampleData(ljRound-1, SampleData{Anchor1: []byte{9}, ReserveSampleItems: sample.Items, StorageRadius: 1}, 0)
 		h.laneC.winner = true
-		// another overlay revealed in the round, deep enough
-		h.logs.addReveal(ljRound, common.Hash{7}, ljRound*ljL+ljL/4+1)
 		return h
 	}
 	t.Run("lane claim mined", func(t *testing.T) {
@@ -1269,52 +1244,6 @@ func TestLanePurgeAtBuild(t *testing.T) {
 	}
 	if rounds, err := JoinEarlyLiveRounds(h.state.stateStore, 0, 0); err != nil || len(rounds) != 0 {
 		t.Fatalf("stored lane rounds after the build's purge: %+v %v", rounds, err)
-	}
-}
-
-// TestLaneClaimNeedsAnotherRevealer: a won lane round is claimed only when
-// another overlay revealed on the new contract in the round, 2 blocks
-// deep; alone there, the lane does not claim and the main claim is not
-// held (spec section 7). Mutations caught: claiming as the sole revealer;
-// counting the own overlay's reveal; ignoring the depth.
-func TestLaneClaimNeedsAnotherRevealer(t *testing.T) {
-	t.Parallel()
-	for _, tc := range []struct {
-		name   string
-		reveal func(h *laneHarness)
-		claims int
-	}{
-		{"no other reveal", func(*laneHarness) {}, 0},
-		{"only the own overlay", func(h *laneHarness) { h.logs.addReveal(ljRound, h.own, ljRound*ljL+ljL/4+1) }, 0},
-		{"another overlay", func(h *laneHarness) { h.logs.addReveal(ljRound, common.Hash{7}, ljRound*ljL+ljL/4+1) }, 1},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			synctest.Test(t, func(t *testing.T) {
-				h := newLaneHarness(t, ljRound*ljL+ljL/2, laneOpts{play: true})
-				h.agent.batchExpirer = noExpire{}
-				if err := h.lane.state.SetCommitKey(ljRound, []byte{1}); err != nil {
-					t.Fatal(err)
-				}
-				h.lane.state.SetHasRevealed(ljRound)
-				sample := storer.RandSample(t, []byte{9})
-				h.lane.state.SetSampleData(ljRound-1, SampleData{Anchor1: []byte{9}, ReserveSampleItems: sample.Items, StorageRadius: 1}, 0)
-				h.laneC.winner = true
-				tc.reveal(h)
-				h.agent.laneClaim(context.Background(), ljRound)
-				if n := h.log.count("claim:lane"); n != tc.claims {
-					t.Fatalf("%d lane claims, want %d", n, tc.claims)
-				}
-				if tc.claims == 0 {
-					if got := gaugeValue(t, h.lane.metrics.ClaimSkippedSoleRevealer); got != 1 {
-						t.Fatalf("claim_skipped_sole_revealer %v, want 1", got)
-					}
-					if h.agent.beforeMainClaim(context.Background(), ljRound) {
-						t.Fatal("main claim held although the lane did not claim")
-					}
-				}
-			})
-		})
 	}
 }
 

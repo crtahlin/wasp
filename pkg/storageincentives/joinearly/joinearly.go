@@ -38,10 +38,6 @@ var MainnetAddress = common.HexToAddress("0xf33A7b949C077b5c88534180B84876E07F8A
 // CommittedTopic is the topic of Committed(uint256,bytes32,uint8).
 var CommittedTopic = crypto.Keccak256Hash([]byte("Committed(uint256,bytes32,uint8)"))
 
-// RevealedTopic is the topic of
-// Revealed(uint256,bytes32,uint256,uint256,bytes32,uint8).
-var RevealedTopic = crypto.Keccak256Hash([]byte("Revealed(uint256,bytes32,uint256,uint256,bytes32,uint8)"))
-
 // ErrOverrideOnMainnet refuses a test override on chain 100, so the
 // compiled-in mainnet address cannot be replaced by mistake, and on
 // Sepolia, where the lane does not apply.
@@ -176,24 +172,4 @@ func DecodeCommitted(l types.Log) (CommitEvent, error) {
 		Height:  uint8(height.Uint64()),
 		Block:   l.BlockNumber,
 	}, nil
-}
-
-// ErrNotRevealed: the log is not a Revealed event.
-var ErrNotRevealed = errors.New("not a Revealed event")
-
-// DecodeRevealed decodes the round and overlay of a Revealed log. Its
-// fields are not indexed: roundNumber, overlay, stake, stakeDensity,
-// reserveCommitment, depth.
-func DecodeRevealed(l types.Log) (CommitEvent, error) {
-	if len(l.Topics) == 0 || l.Topics[0] != RevealedTopic {
-		return CommitEvent{}, ErrNotRevealed
-	}
-	if len(l.Data) != 192 {
-		return CommitEvent{}, fmt.Errorf("revealed event: %d bytes of data, want 192", len(l.Data))
-	}
-	round := new(big.Int).SetBytes(l.Data[0:32])
-	if !round.IsUint64() {
-		return CommitEvent{}, fmt.Errorf("revealed event: round %s out of range", round)
-	}
-	return CommitEvent{Round: round.Uint64(), Overlay: common.BytesToHash(l.Data[32:64]), Block: l.BlockNumber}, nil
 }

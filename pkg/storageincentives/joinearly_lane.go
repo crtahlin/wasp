@@ -305,29 +305,6 @@ func (l *JoinEarly) readCommits(ctx context.Context, from, to uint64) ([]joinear
 	return evs, nil
 }
 
-// readReveals reads the new contract's Revealed events in [from, to].
-func (l *JoinEarly) readReveals(ctx context.Context, from, to uint64) ([]joinearly.CommitEvent, error) {
-	logs, err := l.logs.FilterLogs(ctx, ethereum.FilterQuery{
-		FromBlock: new(big.Int).SetUint64(from),
-		ToBlock:   new(big.Int).SetUint64(to),
-		Addresses: []common.Address{l.lane.Address},
-		Topics:    [][]common.Hash{{joinearly.RevealedTopic}},
-	})
-	if err != nil {
-		return nil, err
-	}
-	evs := make([]joinearly.CommitEvent, 0, len(logs))
-	for _, lg := range logs {
-		if lg.Removed {
-			continue
-		}
-		if ev, err := joinearly.DecodeRevealed(lg); err == nil {
-			evs = append(evs, ev)
-		}
-	}
-	return evs, nil
-}
-
 // recordEvidence stores, for each round of [fromRound, toRound], the other
 // overlays that committed in it, and updates the overlays-seen gauge.
 func (l *JoinEarly) recordEvidence(evs []joinearly.CommitEvent, fromRound, toRound uint64) {
@@ -385,9 +362,6 @@ type joinEarlyMetrics struct {
 	OldSkipped   prometheus.Counter
 	OverlaysSeen prometheus.Gauge
 	ReadErrors   *prometheus.CounterVec
-	// ClaimSkippedSoleRevealer counts won lane rounds not claimed because
-	// no other overlay revealed on the new contract in the round.
-	ClaimSkippedSoleRevealer prometheus.Counter
 }
 
 func newJoinEarlyMetrics() joinEarlyMetrics {
@@ -429,12 +403,6 @@ func newJoinEarlyMetrics() joinEarlyMetrics {
 			Name:      "early_contract_read_errors_total",
 			Help:      "Failed reads of the early-live contract's Committed events, by read (round, watch, backfill; wasp #1001).",
 		}, []string{"read"}),
-		ClaimSkippedSoleRevealer: prometheus.NewCounter(prometheus.CounterOpts{
-			Namespace: m.Namespace,
-			Subsystem: subsystem,
-			Name:      "early_contract_claim_skipped_sole_revealer_total",
-			Help:      "Won rounds on the early-live contract not claimed because no other overlay revealed there in the round; the reveal was still sent (wasp #1001).",
-		}),
 	}
 }
 
