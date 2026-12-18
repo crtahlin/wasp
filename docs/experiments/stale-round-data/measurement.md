@@ -11,6 +11,7 @@ Terms are those of the spec. In short: `k` is the round after which the chain's 
 - **Scenario R (restart with `--resync`), three valid runs per arm.** `main` sent a commit of the sample it had produced before the step back in round `k + 2` in all seven of its runs. In the three valid runs (1, 2 and 7) that commit was mined and revealed with exactly that sample's hash. In the other four (3 to 6) it was sent but never mined, because the node signed it above the account's real nonce on the new history; those runs are recorded and not counted (see below). The change sent no commit in round `k + 2` in any of its three runs. It removed the stale commit key of round `k + 1`, committed round `k + 1` with a fresh sample, and its commit was mined, in all three runs; `main` skipped round `k + 1` in all seven. Both arms skipped round `k` in every run: the save was made after round `k - 1`'s reveals, so both histories share round `k`'s anchor, and the change's check found the stored key's anchor equal and kept the key (on the change, the debug line `the round anchor matches the stored commit key's` for round 5 in all three runs). That is the spec's remaining case of equal anchors in two histories (section 5): a skipped round, no freeze.
 - **Scenario W (step back within one run, no restart), three runs per arm.** `main` sent commits for round `R + 1` (6, 7 and 6 sends: the first send and its fee replacements) in all three runs, with no `produced sample` line for round `R` after the step back. The change sent none, logged the stale-sample error once and counted `sample=1`, in all three runs.
 - **Scenario U (no step back), three runs of `main`, four of the change.** No difference in what was sent: in every run of both arms the commit after a restart between sample and commit was sent and mined and its reveal equalled the round's `TruthSelected` hash, and a restart in the commit phase after a commit sent no second commit and the reveal was mined. Over the normal rounds the commit was mined at phase block 2.54 on average on `main` (24 commits, per-run means 2.12 to 2.88) and 2.62 on the change (32 commits, per-run means 2.12 to 3.38), a difference of 0.08 blocks. No stale round data line other than the debug lines that found the anchor equal, and the counter stayed at 0.
+- **Anchor probes on live chains, run 1 per chain (2026-12-16 to 2026-12-18).** Gnosis Chain, 114 rounds, and Sepolia, 48 rounds: in every round at least one endpoint answered the read at the round's first block by the deadline, and the value always matched the claim-phase value of the round before. One Sepolia endpoint was unusable for the whole run; see "Anchor probes on live chains, run 1".
 - **None of the spec's negative-result conditions holds.** The spec's expectation for scenario R step 7 on the change (a stale-sample error and `sample=1` in round `k + 2`) did not occur, for a reason the spec's own design gives; see "Departures".
 
 ## Setup
@@ -108,9 +109,25 @@ The change committed 0.08 blocks later than `main` on average, less than the spe
 - **Run order.** U change 4 and R main 4 to 7 ran after the others, not in alternation.
 - **The driver's end-of-run nonce read** (`eth_getTransactionCount` of `n1`) was added after R main 4; runs 5 to 7 have it.
 
+## Anchor probes on live chains, run 1
+
+**Measured 2026-12-16 to 2026-12-18** with `scripts/anchor-probe.py` from this branch (the Sepolia run with the version that also makes the first read when the loop starts at or past the deadline; the Gnosis run with the earlier version, which differs only in that case and can only over-count unanswered rounds, of which there were none). Contracts: the Redistribution addresses wasp uses (`go-storage-incentives-abi` v0.9.4). Endpoints are public ones, named here by position only (rule 10).
+
+**Table: anchor reads at a round's first block, run 1 per chain**
+
+| Chain | Rounds | Endpoints | Rounds in which no endpoint answered by phase block L/8 | Rounds in which the value at `r x L` differed from the claim-phase value of `r - 1` | Failures by endpoint |
+|---|---|---|---|---|---|
+| Gnosis Chain (5 s blocks) | 114 (about 24.5 h) | 3 | 0 | 0 | none: every read of every endpoint answered with a value |
+| Sepolia (12 s blocks) | 48 (about 25 h) | 3 | 0 | 0 | endpoint-3 answered `Forbidden` to every read (1,188 reads), so it was unusable for the whole run although it answered a single test read before the start; endpoint-2 answered `block not found` once, at phase block 1 of one round, and its retry a block time later answered; endpoint-1 answered every read |
+
+- On both chains the anchor read at a round's first block always matched the value read in the claim phase of the round before, so the check refused no valid sample (measured on a live chain, as the spec asked).
+- The single `block not found` on Sepolia is the case the spec's retry is for: a backend behind the endpoint that has not reached block `r x L` yet. It cost nothing.
+- Sepolia's run had in effect two working endpoints, not three. An endpoint that blocks repeated calls looks fine in a one-off test; the next runs check each endpoint over several minutes first.
+- These are one run per chain. Runs 2 and 3 are recorded in a separate change.
+
 ## Still open
 
-- **The anchor probes on Gnosis and Sepolia** (spec, "How often the anchor read fails on real endpoints"): three runs of 24 hours per chain, with the endpoints the bench nodes use, with `scripts/anchor-probe.py`. Not run here. Until they are, the share of rounds in which no endpoint answers by phase block 19, and whether the anchor at `r x L` always equals the claim-phase value of `r - 1` on a live chain, are not measured. The probe was checked once on this local chain for two rounds, with one working and one unreachable endpoint: every read of the working endpoint answered and equalled the claim-phase value, every read of the unreachable one was recorded as a transport failure.
+- **Anchor probe runs 2 and 3 per chain** (spec: three runs of 24 hours per chain). Run 1 per chain is above; runs 2 and 3 follow in a separate change.
 - **The freeze itself** is not reproduced here (spec, "Not covered on this setup"): with `n2` switched off, `n1`'s reveal is the round's only reveal and becomes the truth.
 - **Leftover pending transactions after a history replacement.** In R main runs 3 to 6 a claim of the replaced history, still stored as pending at the restart, kept the node's next nonce above its account nonce even after `transaction-reset-nonce-floor`, so no new transaction could be mined. That a winning claim sent just before the step back is the leftover is read from seven runs, not tested. Whether an operator's node after a real history replacement can end up the same way, and what clears it, is outside #933 and not measured here.
 
