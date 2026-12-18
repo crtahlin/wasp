@@ -315,7 +315,7 @@ func (f *resetFixture) startErr(reset bool) error {
 	if err != nil {
 		return err
 	}
-	svc.SetLotteryContract(lotteryContract)
+	svc.SetLotteryContracts(lotteryContract)
 	f.svc, f.closed = svc, false
 	f.t.Cleanup(func() { _ = svc.Close() })
 	return nil
