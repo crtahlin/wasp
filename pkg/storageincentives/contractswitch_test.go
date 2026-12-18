@@ -6,6 +6,7 @@ package storageincentives
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -18,6 +19,7 @@ import (
 	"github.com/ethersphere/bee/v2/pkg/storer"
 	"github.com/ethersphere/bee/v2/pkg/swarm"
 	"github.com/ethersphere/bee/v2/pkg/transaction"
+	transactionmock "github.com/ethersphere/bee/v2/pkg/transaction/mock"
 )
 
 // The contract switch (#947, the #945 spec, section 2). The tests play a
@@ -348,5 +350,77 @@ func TestSwitchPastAtStart(t *testing.T) {
 				t.Fatalf("the old contract was asked: %v", h.log.list())
 			}
 		})
+	})
+}
+
+// TestRoundReadsNearSwitch: with a start-up length (40) that maps a block
+// of round S-1 (by the chain's 48-block rounds) into a later round, the
+// round reads go to the version of the mapped round, the new contract;
+// its answer disagrees with the node's round, so the tracker stops play
+// in that round; and the reveal owed for S-1 is still sent, to the old
+// contract its commit went to (#947, the #945 spec, section 2, R15).
+// Mutation caught: the revealer waits for the tracker's MayPlay before a
+// reveal.
+func TestRoundReadsNearSwitch(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		const startupLength = 40
+		h := newSwitchHarness(t, (swS-1)*ljL+ljL/4)
+		var (
+			mu    sync.Mutex
+			reads = map[uint64]common.Address{}
+		)
+		redistABI := h.cs.ABI(0)
+		oracle := common.HexToAddress("0x0bac1e")
+		txs := transactionmock.New(transactionmock.WithCallAtFunc(func(_ context.Context, req *transaction.TxRequest, block uint64, _ bool) ([]byte, error) {
+			if *req.To != oracle {
+				mu.Lock()
+				reads[block] = *req.To
+				mu.Unlock()
+			}
+			// the contracts' round by the chain's own 48-block rounds
+			return redistABI.Methods["currentRound"].Outputs.Pack(block / ljL)
+		}))
+		roundOf := func(block uint64) uint64 { return block / startupLength }
+		reader := redistribution.NewVersionedRoundReader(txs, redistribution.RoundReaderVersionsOf(h.cs), roundOf, &oracle)
+		tracker := NewRoundTracker(RoundTrackerOptions{
+			Length:    startupLength,
+			Reader:    reader,
+			Head:      func(context.Context) (uint64, error) { return h.chain.block(), nil },
+			BlockTime: func() time.Duration { return testBlockTime },
+		})
+		// round 11 by the start-up length starts at block 440, which is in
+		// round 9 = S-1 by the chain's rounds
+		mapped := uint64(11)
+		tracker.Pin(context.Background(), mapped)
+		mu.Lock()
+		for _, b := range []uint64{mapped*startupLength - 1, mapped * startupLength} {
+			if reads[b] != swNew {
+				t.Fatalf("read at block %d went to %s, want the version of the mapped round, %s", b, reads[b], swNew)
+			}
+		}
+		mu.Unlock()
+		if tracker.MayPlay(mapped) {
+			t.Fatal("the tracker plays a round whose reads disagree")
+		}
+
+		// the owed reveal of S-1, committed to the old contract before
+		// the start, with the start-up length of that commit
+		h.committed(t, swS-1, swOld)
+		h.state.SetSampleData(swS-2, SampleData{ReserveSampleHash: swarm.RandAddress(t), StorageRadius: 1}, 0)
+		h.state.SetCurrentBlock(h.chain.block())
+		rv := NewRevealer(h.state, h.cs, h.txs, h.chain, func() time.Duration { return testBlockTime }, ljL, log.Noop)
+		defer rv.Close()
+		rv.SetStartupRoundLength(ljL)
+		rv.UseRoundTracker(tracker)
+		h.agent.revealer = rv
+		// a second, confirmed disagreement stops play for the run, the
+		// owed round included; the reveal must still go out
+		tracker.disagreed("pin", swS-1, "test", true, false)
+		if tracker.MayPlay(swS-1) || !tracker.Stopped() {
+			t.Fatal("the tracker still plays")
+		}
+		h.revealRound(t, swS-1)
+		h.only(t, "reveal", "old")
 	})
 }
