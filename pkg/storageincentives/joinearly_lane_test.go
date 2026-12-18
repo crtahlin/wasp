@@ -261,6 +261,7 @@ type laneOpts struct {
 	reserve    []resmock.Option
 	watch      uint64      // the watch-blocks setting; 0 is ljWatch
 	order      *BlockOrder // a real block order check on the main Revealer
+	watchUnset bool        // the watch-blocks setting left unset
 	balance    *big.Int    // the node's balance; nil is plenty
 	noLane     bool        // the lane has no compiled-in address (Sepolia, refused)
 	chain      *ChainState // set on the main Revealer before the lane is built
@@ -306,7 +307,10 @@ func newLaneHarness(t *testing.T, block uint64, o laneOpts) *laneHarness {
 	overlay := swarm.RandAddress(t)
 	h.own = common.BytesToHash(overlay.Bytes())
 	watch := o.watch
-	if watch == 0 {
+	switch {
+	case o.watchUnset:
+		watch = 0
+	case watch == 0:
 		watch = ljWatch
 	}
 	settings := joinearly.Options{Enabled: true, WatchBlocks: watch, PrecedenceRounds: o.precedence}
@@ -453,6 +457,33 @@ func TestJoinWatchBlock(t *testing.T) {
 					t.Fatalf("joins %v, want 1", got)
 				}
 			})
+		})
+	}
+}
+
+// TestJoinWatchBlockDefaultIsMax: an unset watch block is the largest valid
+// value for the round length, L/4 - 5 (7 at 48): a commit there is
+// answered, by the last commit block; a commit one block later is in the
+// blind spot and is not (spec section 1). Mutation caught: a fixed default
+// below the maximum.
+func TestJoinWatchBlockDefaultIsMax(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		at   uint64
+		join bool
+	}{{ljL/4 - 5, true}, {ljL/4 - 4, false}} {
+		synctest.Test(t, func(t *testing.T) {
+			h := newLaneHarness(t, ljRound*ljL, laneOpts{play: true, watchUnset: true})
+			h.storeSample(ljRound, true)
+			h.logs.add(ljRound, common.Hash{7}, ljRound*ljL+tc.at)
+			h.agent.laneCommit(commitPhaseCtx(t, h, ljRound), ljRound)
+			commits := h.laneC.commits()
+			if tc.join != (len(commits) == 1) {
+				t.Fatalf("commit at block-in-round %d: %d lane commits, want join %v", tc.at, len(commits), tc.join)
+			}
+			if tc.join && commits[0] > ljRound*ljL+ljL/4-2 {
+				t.Fatalf("committed at block %d, after the last commit block", commits[0])
+			}
 		})
 	}
 }

@@ -167,8 +167,15 @@ func TestLaneOnlyOnMainnetOrOverride(t *testing.T) {
 	}
 	zero := o
 	zero.WatchBlocks = 0
-	if err := zero.Validate(); err == nil {
-		t.Fatal("watch blocks 0 accepted")
+	if err := zero.Validate(); err != nil {
+		t.Fatalf("unset watch blocks refused: %v", err)
+	}
+	// unset is the largest valid value for the round length, computed,
+	// not a fixed 33
+	for _, tc := range []struct{ l, want uint64 }{{152, 33}, {76, 14}, {48, 7}} {
+		if w, capped := zero.WatchBlocksFor(tc.l); w != tc.want || capped {
+			t.Fatalf("unset watch blocks at L=%d: %d %v, want %d", tc.l, w, capped, tc.want)
+		}
 	}
 	big := o
 	big.PrecedenceRounds = 65

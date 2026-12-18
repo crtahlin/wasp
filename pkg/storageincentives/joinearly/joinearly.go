@@ -65,9 +65,11 @@ type Options struct {
 	OverrideUntilRound uint64
 }
 
-// Defaults of the settings.
+// Defaults of the settings. The watch block has no fixed default: unset
+// (0) is the largest valid value for the round length in use, L/4 - 5
+// (WatchBlocksFor), because the lane's sample is taken ahead of the
+// commit phase and waiting costs the main play nothing.
 const (
-	DefaultWatchBlocks      = 20
 	DefaultPrecedenceRounds = 4
 	MaxPrecedenceRounds     = 64
 )
@@ -80,9 +82,6 @@ type Lane struct {
 
 // Validate checks the settings that do not depend on the chain.
 func (o Options) Validate() error {
-	if o.WatchBlocks == 0 {
-		return errors.New("redistribution-join-early-watch-blocks must be at least 1")
-	}
 	if o.PrecedenceRounds > MaxPrecedenceRounds {
 		return fmt.Errorf("redistribution-join-early-precedence-rounds must be at most %d", MaxPrecedenceRounds)
 	}
@@ -117,11 +116,15 @@ func (o Options) ForChain(chainID int64) (lane Lane, ok bool, err error) {
 // 152): a commit seen at the watch block W counts 2 blocks deep, at W + 2,
 // and the lane's own commit, mined at W + 3 at the earliest, must still be
 // mined by L/4 - 2, the last block before PhaseLastBlock(). capped reports
-// a cap.
+// a cap. An unset watch block (0) is that largest valid value, computed
+// for the round length, not a fixed number.
 func (o Options) WatchBlocksFor(roundLength uint64) (watch uint64, capped bool) {
 	limit := uint64(1)
 	if roundLength/4 > 6 {
 		limit = roundLength/4 - 5
+	}
+	if o.WatchBlocks == 0 {
+		return limit, false
 	}
 	if o.WatchBlocks > limit {
 		return limit, true

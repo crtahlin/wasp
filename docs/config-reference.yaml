@@ -361,11 +361,15 @@
 # redistribution-join-early-contract: false
 
 ## the last block-in-round at which another overlay's commit on the new
-## contract counts (default 20; 1 to L/4 - 5, 33 at 152-block rounds; 0 is a
-## start refusal). Raising it joins overlays that commit later and leaves less
-## of the commit phase for the commit; lowering it misses them (measured on
-## 2026-12-18: 73 of 84 commits at block 2, 83 by block 7, one at 36).
-# redistribution-join-early-watch-blocks: 20
+## contract counts (default 0: the largest valid value for the round length,
+## L/4 - 5, which is 33 at 152-block rounds; a larger value is capped there).
+## Waiting costs nothing: the lane's sample is taken before the commit phase
+## and the main play never waits for it. Lowering it misses overlays that
+## commit later. A commit mined after L/4 - 5 can never be answered: it needs
+## 2 blocks of depth and the node's own commit 1 more block, before the
+## contract stops accepting commits at L/4 - 2 (measured on 2026-12-18: 73 of
+## 84 commits at block 2, 83 by block 7, one at 36).
+# redistribution-join-early-watch-blocks: 0
 
 ## when another overlay committed on the new contract in one of the last N
 ## rounds, sample for the new contract first and for the current one only if
