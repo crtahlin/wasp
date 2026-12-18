@@ -4,6 +4,21 @@ Changes this fork makes to upstream Bee. Upstream's own changes are absorbed as
 single `chore(upstream)` entries — see `.upstream-base` for the release this
 build derives from, and upstream's release notes for what it contains.
 
+## [0.1.6-rc.3](https://github.com/crtahlin/wasp/releases/tag/v0.1.6-rc.3) - 2026-12-18
+
+### Bug fixes
+- switch to the v0.9.5 redistribution contract per round (#946, #947) ([#1007](https://github.com/crtahlin/wasp/pull/1007))
+
+### Documentation
+- spec for versioned redistribution contracts and the round-329983 switch ([#945](https://github.com/crtahlin/wasp/pull/945)) ([#998](https://github.com/crtahlin/wasp/pull/998))
+- spec for playing the early-live lottery contract next to the current one ([#1001](https://github.com/crtahlin/wasp/pull/1001)) ([#1002](https://github.com/crtahlin/wasp/pull/1002))
+
+### Features
+- versioned contracts in presets and profile files ([#948](https://github.com/crtahlin/wasp/pull/948)) ([#1011](https://github.com/crtahlin/wasp/pull/1011))
+
+### Testing
+- check the revert table against every listed ABI ([#949](https://github.com/crtahlin/wasp/pull/949)) ([#1013](https://github.com/crtahlin/wasp/pull/1013))
+
 ## [0.1.6-rc.2](https://github.com/crtahlin/wasp/releases/tag/v0.1.6-rc.2) - 2026-12-18
 
 ### Bug fixes
