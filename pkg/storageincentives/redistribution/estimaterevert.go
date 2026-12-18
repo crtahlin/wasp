@@ -58,11 +58,16 @@ func (k RevertKind) String() string {
 	return "unknown"
 }
 
-// revertTable classifies every error of the Redistribution contract
-// (Redistribution.sol in ethersphere/bee-localchain:0.9.4, the ABI module
-// v0.9.4) by its signature. It follows the contract source and is checked
-// again with every new contract version; the test fails when the bound ABI
-// has an error this table does not list.
+// revertTable classifies every error of the Redistribution contract by its
+// signature. It holds the union of the errors of every Redistribution ABI
+// in the compiled-in version lists (pkg/config): v0.9.4 and v0.9.3-rc5,
+// and v0.9.5 and v0.9.5-rc1, which have the same errors less OutOfDepth()
+// (#949). A selector is computed from the signature, not from an ABI, so
+// one table serves the contract of every version, and a reveal owed to
+// the old contract after the switch is classified as before it. It
+// follows Redistribution.sol of each version. TestEstimateRevert fails
+// when an ABI in the lists has an error this table does not list, and
+// TestRevertTableNoStaleEntries when an entry is in none of them.
 var revertTable = map[string]RevertKind{
 	// can pass later in the phase (#838, #855)
 	"CommitRoundNotStarted()": RevertRetry,
@@ -71,7 +76,7 @@ var revertTable = map[string]RevertKind{
 	// missed reveal freezes the stake
 	"NotRevealPhase()":          RevertRetry,
 	"NoCommitsReceived()":       RevertRetry,
-	"OutOfDepth()":              RevertRetry,
+	"OutOfDepth()":              RevertRetry, // v0.9.4 and v0.9.3-rc5 only
 	"OutOfDepthReveal(bytes32)": RevertRetry,
 	"NoMatchingCommit()":        RevertRetry,
 	// not raised by commit, reveal or claim

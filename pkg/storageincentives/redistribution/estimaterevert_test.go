@@ -5,10 +5,12 @@
 package redistribution_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"math/big"
+	"strings"
 	"sync"
 	"testing"
 
@@ -16,7 +18,10 @@ import (
 	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
+	abimain "github.com/ethersphere/go-storage-incentives-abi/abi_main"
+	abitest "github.com/ethersphere/go-storage-incentives-abi/abi_test"
 
+	"github.com/ethersphere/bee/v2/pkg/config"
 	signermock "github.com/ethersphere/bee/v2/pkg/crypto/mock"
 	"github.com/ethersphere/bee/v2/pkg/log"
 	storemock "github.com/ethersphere/bee/v2/pkg/statestore/mock"
@@ -25,19 +30,68 @@ import (
 	"github.com/ethersphere/bee/v2/pkg/transaction"
 	"github.com/ethersphere/bee/v2/pkg/transaction/backendmock"
 	"github.com/ethersphere/bee/v2/pkg/transaction/monitormock"
+	"github.com/ethersphere/bee/v2/pkg/util/abiutil"
 	"github.com/ethersphere/bee/v2/pkg/util/testutil"
 )
 
-// Test 15 of the reveal-owed spec: every error of the bound Redistribution
-// ABI is classified as the spec's table says, by its name and selector,
-// with arguments or without; the table covers the whole ABI, so a new
-// contract version fails here until its errors are classified; an unknown
-// selector, short data, no data and a revert string are RevertRetry.
-func TestEstimateRevert(t *testing.T) {
-	t.Parallel()
+// listedABI is one entry of a compiled-in Redistribution version list.
+type listedABI struct {
+	chain   string
+	index   int
+	version string
+	abi     abi.ABI
+}
 
+// unknownChainID is a chain ID that pkg/config does not know.
+const unknownChainID = 424242
+
+// listedABIs returns every entry of the Redistribution version lists of
+// mainnet, Sepolia and an unknown chain, each with the name of its ABI
+// version. It fails when an entry is not the version this test expects at
+// that place, so a new or reordered entry is noticed here and classified.
+func listedABIs(t *testing.T) []listedABI {
+	t.Helper()
+	unknown, ok := config.GetByChainID(unknownChainID)
+	if ok {
+		t.Fatalf("chain %d is known", unknownChainID)
+	}
+	type want struct {
+		version string
+		raw     string
+	}
+	expected := map[string][]want{
+		"mainnet": {{"v0.9.4", abimain.RedistributionABIv0_9_4}, {"v0.9.5", abimain.RedistributionABIv0_9_5}},
+		"sepolia": {{"v0.9.3-rc5", abitest.RedistributionABIv0_9_3_rc5}, {"v0.9.5-rc1", abitest.RedistributionABIv0_9_5_rc1}},
+		"unknown": {{"v0.9.3-rc5", abitest.RedistributionABIv0_9_3_rc5}},
+	}
+	var out []listedABI
+	for _, c := range []struct {
+		name     string
+		versions []config.ContractVersion
+	}{
+		{"mainnet", config.Mainnet.RedistributionVersions},
+		{"sepolia", config.Testnet.RedistributionVersions},
+		{"unknown", unknown.RedistributionVersions},
+	} {
+		if len(c.versions) != len(expected[c.name]) {
+			t.Fatalf("%s: %d versions, want %d: add the new ones to this test", c.name, len(c.versions), len(expected[c.name]))
+		}
+		for i, v := range c.versions {
+			w := expected[c.name][i]
+			if v.ABI != w.raw {
+				t.Fatalf("%s version %d: the ABI is not %s", c.name, i, w.version)
+			}
+			out = append(out, listedABI{chain: c.name, index: i, version: w.version, abi: abiutil.MustParseABI(v.ABI)})
+		}
+	}
+	return out
+}
+
+// revertWant is the class of every error of every listed Redistribution
+// ABI, by name.
+func revertWant() map[string]redistribution.RevertKind {
 	r, rl := redistribution.RevertRetry, redistribution.RevertRoundLong
-	want := map[string]redistribution.RevertKind{
+	return map[string]redistribution.RevertKind{
 		"CommitRoundNotStarted": r, "NotClaimPhase": r,
 		"NotRevealPhase": r, "NoCommitsReceived": r, "OutOfDepth": r, "OutOfDepthReveal": r, "NoMatchingCommit": r,
 		"WrongPhase": r, "FirstRevealDone": r, "NotMatchingOwner": r, "NotAdmin": r, "OnlyPauser": r,
@@ -50,21 +104,52 @@ func TestEstimateRevert(t *testing.T) {
 		"AlreadyClaimed":   redistribution.RevertClaimed,
 		"AlreadyRevealed":  redistribution.RevertRevealed,
 	}
-	if len(redistributionContractABI.Errors) != len(want) {
-		t.Fatalf("the ABI has %d errors, the table %d: classify the new ones", len(redistributionContractABI.Errors), len(want))
-	}
-	for name, abiErr := range redistributionContractABI.Errors {
-		wantKind, ok := want[name]
-		if !ok {
-			t.Errorf("%s: not classified", abiErr.Sig)
-			continue
-		}
-		selector := fmt.Sprintf("0x%x", abiErr.ID[:4])
-		for _, data := range []string{selector, selector + "00000000000000000000000000000000000000000000000000000000000000ff"} {
-			kind, gotName := redistribution.EstimateRevert(fmt.Errorf("commit: %w", revertError{data}))
-			if kind != wantKind || gotName != abiErr.Sig {
-				t.Errorf("%s (%s): %v %q, want %v %q", abiErr.Sig, data, kind, gotName, wantKind, abiErr.Sig)
+}
+
+// Test 15 of the reveal-owed spec, once per entry of the Redistribution
+// version lists of mainnet, Sepolia and an unknown chain (#949): every
+// error of the entry's ABI is classified as the spec's table says, by its
+// name and selector, with arguments or without; each ABI has exactly its
+// version's errors (33 in v0.9.4 and v0.9.3-rc5, 32 without OutOfDepth()
+// in v0.9.5 and v0.9.5-rc1), so a new contract version fails here until
+// its errors are classified. Every listed version must be run. An unknown
+// selector, short data, no data and a revert string are RevertRetry.
+func TestEstimateRevert(t *testing.T) {
+	t.Parallel()
+
+	want := revertWant()
+	errorCount := map[string]int{"v0.9.4": 33, "v0.9.3-rc5": 33, "v0.9.5": 32, "v0.9.5-rc1": 32}
+	ran := make(map[string]bool)
+	for _, l := range listedABIs(t) {
+		ran[l.version] = true
+		t.Run(fmt.Sprintf("%s/%d/%s", l.chain, l.index, l.version), func(t *testing.T) {
+			t.Parallel()
+			if len(l.abi.Errors) != errorCount[l.version] {
+				t.Fatalf("the ABI has %d errors, want %d: classify the new ones", len(l.abi.Errors), errorCount[l.version])
 			}
+			_, hasOutOfDepth := l.abi.Errors["OutOfDepth"]
+			if wantOOD := errorCount[l.version] == 33; hasOutOfDepth != wantOOD {
+				t.Fatalf("OutOfDepth() in the ABI: %v, want %v", hasOutOfDepth, wantOOD)
+			}
+			for name, abiErr := range l.abi.Errors {
+				wantKind, ok := want[name]
+				if !ok {
+					t.Errorf("%s: not classified", abiErr.Sig)
+					continue
+				}
+				selector := fmt.Sprintf("0x%x", abiErr.ID[:4])
+				for _, data := range []string{selector, selector + "00000000000000000000000000000000000000000000000000000000000000ff"} {
+					kind, gotName := redistribution.EstimateRevert(fmt.Errorf("commit: %w", revertError{data}))
+					if kind != wantKind || gotName != abiErr.Sig {
+						t.Errorf("%s (%s): %v %q, want %v %q", abiErr.Sig, data, kind, gotName, wantKind, abiErr.Sig)
+					}
+				}
+			}
+		})
+	}
+	for v := range errorCount {
+		if !ran[v] {
+			t.Errorf("ABI %s was not checked", v)
 		}
 	}
 
@@ -93,6 +178,131 @@ func TestEstimateRevert(t *testing.T) {
 			t.Errorf("%s: %v %q, want retry %q", tc.name, kind, name, tc.wantName)
 		}
 	}
+}
+
+// TestRevertTableNoStaleEntries: every entry of the revert table is an
+// error of at least one Redistribution ABI in the version lists, so an
+// entry that only an old version had is noticed when that version leaves
+// the lists, and is then removed or kept on purpose (#949).
+func TestRevertTableNoStaleEntries(t *testing.T) {
+	t.Parallel()
+
+	inSome := make(map[string]bool)
+	for _, l := range listedABIs(t) {
+		for _, e := range l.abi.Errors {
+			inSome[e.Sig] = true
+		}
+	}
+	for sig := range redistribution.RevertTable {
+		if !inSome[sig] {
+			t.Errorf("%s is in the revert table but in no listed Redistribution ABI", sig)
+		}
+	}
+}
+
+// TestRevertTableAsInRC1: every class of the revert table is the one
+// v0.1.6-rc.1 gave, and the table has no other entry, so the contract
+// switch changes how no revert of the old contract is read (#949, risk
+// R9 of the contract switch spec). The literal is a copy of the
+// v0.1.6-rc.1 table.
+func TestRevertTableAsInRC1(t *testing.T) {
+	t.Parallel()
+
+	r, rl := redistribution.RevertRetry, redistribution.RevertRoundLong
+	rc1 := map[string]redistribution.RevertKind{
+		"CommitRoundNotStarted()":             r,
+		"NotClaimPhase()":                     r,
+		"NotRevealPhase()":                    r,
+		"NoCommitsReceived()":                 r,
+		"OutOfDepth()":                        r,
+		"OutOfDepthReveal(bytes32)":           r,
+		"NoMatchingCommit()":                  r,
+		"WrongPhase()":                        r,
+		"FirstRevealDone()":                   r,
+		"NotMatchingOwner()":                  r,
+		"NotAdmin()":                          r,
+		"OnlyPauser()":                        r,
+		"CommitRoundOver()":                   rl,
+		"NotCommitPhase()":                    rl,
+		"PhaseLastBlock()":                    rl,
+		"NotStaked()":                         rl,
+		"MustStake2Rounds()":                  rl,
+		"NoReveals()":                         rl,
+		"OutOfDepthClaim(uint8)":              rl,
+		"InclusionProofFailed(uint8,bytes32)": rl,
+		"BatchDoesNotExist(bytes32)":          rl,
+		"IndexOutsideSet(bytes32)":            rl,
+		"BucketDiffers(bytes32)":              rl,
+		"SigRecoveryFailed(bytes32)":          rl,
+		"InvalidSignatureLength()":            rl,
+		"SocVerificationFailed(bytes32)":      rl,
+		"SocCalcNotMatching(bytes32)":         rl,
+		"RandomElementCheckFailed()":          rl,
+		"LastElementCheckFailed()":            rl,
+		"ReserveCheckFailed(bytes32)":         rl,
+		"AlreadyCommitted()":                  redistribution.RevertCommitted,
+		"AlreadyClaimed()":                    redistribution.RevertClaimed,
+		"AlreadyRevealed()":                   redistribution.RevertRevealed,
+	}
+	if len(redistribution.RevertTable) != len(rc1) {
+		t.Errorf("the table has %d entries, v0.1.6-rc.1 had %d", len(redistribution.RevertTable), len(rc1))
+	}
+	for sig, want := range rc1 {
+		got, ok := redistribution.RevertTable[sig]
+		if !ok {
+			t.Errorf("%s: missing, v0.1.6-rc.1 had %v", sig, want)
+			continue
+		}
+		if got != want {
+			t.Errorf("%s: %v, v0.1.6-rc.1 had %v", sig, got, want)
+		}
+	}
+}
+
+// TestLotteryCallsSameInEveryVersion: every Redistribution function wasp
+// calls has the same selector, inputs and outputs in every ABI of the
+// version lists. So the tests that bind one listed ABI (version 0 of the
+// Sepolia list, redistributionContractABI here and lotteryABI in
+// storageincentives) cover how every version's calls are encoded and
+// decoded (#949).
+func TestLotteryCallsSameInEveryVersion(t *testing.T) {
+	t.Parallel()
+
+	methods := []string{
+		// redistribution.go, the lottery's sends and reads
+		"commit", "reveal", "claim", "isParticipatingInUpcomingRound", "isWinner", "currentRound", "currentRoundAnchor",
+		// roundreads.go and oraclepaused.go
+		"currentPhaseCommit", "currentPhaseReveal", "currentPhaseClaim", "OracleContract",
+		// pkg/chaincheck, the start checks
+		"PostageContract", "Stakes",
+	}
+	listed := listedABIs(t)
+	ref := listed[0]
+	for _, l := range listed[1:] {
+		for _, name := range methods {
+			want, ok := ref.abi.Methods[name]
+			if !ok {
+				t.Fatalf("%s: not in %s", name, ref.version)
+			}
+			got, ok := l.abi.Methods[name]
+			if !ok {
+				t.Errorf("%s/%d %s: no %s", l.chain, l.index, l.version, name)
+				continue
+			}
+			if got.Sig != want.Sig || !bytes.Equal(got.ID, want.ID) || outputTypes(got.Outputs) != outputTypes(want.Outputs) {
+				t.Errorf("%s/%d %s: %s differs from %s", l.chain, l.index, l.version, name, ref.version)
+			}
+		}
+	}
+}
+
+// outputTypes lists the types of a method's outputs.
+func outputTypes(args abi.Arguments) string {
+	out := make([]string, 0, len(args))
+	for _, a := range args {
+		out = append(out, a.Type.String())
+	}
+	return strings.Join(out, ",")
 }
 
 // lotteryService is a real transaction service whose gas estimate answers

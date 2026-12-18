@@ -14,6 +14,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 
@@ -28,6 +29,10 @@ import (
 	"github.com/ethersphere/bee/v2/pkg/util/testutil"
 )
 
+// redistributionContractABI is version 0 of the Sepolia list, the
+// v0.9.3-rc5 ABI. The tests that bind it hold for every listed version:
+// TestLotteryCallsSameInEveryVersion checks that each function wasp calls
+// is the same in all of them, and TestRedistribution runs per version.
 var redistributionContractABI = abiutil.MustParseABI(chaincfg.Testnet.RedistributionVersions[0].ABI)
 
 func randChunkInclusionProof(t *testing.T) redistribution.ChunkInclusionProof {
@@ -60,8 +65,24 @@ func randChunkInclusionProofs(t *testing.T) redistribution.ChunkInclusionProofs 
 	}
 }
 
+// TestRedistribution runs once per entry of the Redistribution version
+// lists of mainnet, Sepolia and an unknown chain, with that entry's ABI
+// (#949).
 func TestRedistribution(t *testing.T) {
 	t.Parallel()
+
+	for _, l := range listedABIs(t) {
+		t.Run(fmt.Sprintf("%s/%d/%s", l.chain, l.index, l.version), func(t *testing.T) {
+			t.Parallel()
+			testRedistribution(t, l.abi)
+		})
+	}
+}
+
+// testRedistribution checks the lottery's calls with one Redistribution
+// ABI; the parameter shadows the package's redistributionContractABI.
+func testRedistribution(t *testing.T, redistributionContractABI abi.ABI) {
+	t.Helper()
 
 	ctx := context.Background()
 	ctx = sctx.SetGasPrice(ctx, big.NewInt(100))
