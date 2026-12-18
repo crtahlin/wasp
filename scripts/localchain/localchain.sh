@@ -48,10 +48,6 @@
 #   LC_SECOND_REDISTRIBUTION
 #                    v0.9.5 also deploys a second Redistribution contract at
 #                    storage-incentives v0.9.5 (wasp #1001), see deploy.sh
-#   LC_JOIN_EARLY_N<i>
-#                    true turns on the join-early lane of node i, pointed at
-#                    that contract; LC_JOIN_EARLY_UNTIL_ROUND sets its end
-#                    round (default 1000000)
 #
 # Nothing is written into the repository. Keys are created by `bee init` in
 # each node's data directory under the run directory and never printed.
@@ -283,24 +279,6 @@ resolver-options: []
 bootnode: [$boot]
 verbosity: info
 EOF
-	# the join-early lane (wasp #1001) on the second contract, for the
-	# nodes LC_JOIN_EARLY_N<i>=true names; the overrides are the only way
-	# to point the lane at a test chain
-	# LC_REDISTRIBUTION_N<i>=v095 points node i's main play at the second
-	# contract: an honest early player with the same reserve (#1001)
-	local rv="LC_REDISTRIBUTION_N$i"
-	if [ "${!rv:-}" = v095 ]; then
-		sed -i.bak "s|^redistribution-address: .*|redistribution-address: \"$(addr redistribution_v095 address)\"|" "$nd/bee.yaml"
-		rm -f "$nd/bee.yaml.bak"
-	fi
-	local je="LC_JOIN_EARLY_N$i"
-	if [ "${!je:-false}" = true ]; then
-		cat >>"$nd/bee.yaml" <<EOF
-redistribution-join-early-contract: true
-redistribution-join-early-contract-address: "$(addr redistribution_v095 address)"
-redistribution-join-early-until-round: ${LC_JOIN_EARLY_UNTIL_ROUND:-1000000}
-EOF
-	fi
 	echo "$nbt"
 }
 

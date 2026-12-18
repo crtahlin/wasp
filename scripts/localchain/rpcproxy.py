@@ -19,8 +19,8 @@ CONTROL is a JSON file read again whenever it changes:
                                       eth_call gets no answer for S seconds
                                       (default 60), then the connection closes
   {"mode": "nologs-error"}            eth_getLogs answers with an error;
-                                      every other method is forwarded (the
-                                      join-early lane's reads, wasp #1001)
+                                      every other method is forwarded (wasp
+                                      #1001)
 
 Every eth_sendRawTransaction passed on, in any mode, is written to LOG as
 one line: "<unix time> sent" with the transaction hash the upstream
