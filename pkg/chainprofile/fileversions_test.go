@@ -309,6 +309,9 @@ func TestTestdataProfilesLoad(t *testing.T) {
 		"versions-gnosis.yaml":       {100, 329983},
 		"single-address-gnosis.yaml": {100, 329983},
 		"other-chain.yaml":           {4242, 0},
+		// written by scripts/localchain's profile_yaml; its unit test
+		// compares the output with this file
+		"localchain-switch.yaml": {12345, 26},
 	}
 	for _, f := range files {
 		res, _ := load(t, f, 1, chainprofile.Flags{})

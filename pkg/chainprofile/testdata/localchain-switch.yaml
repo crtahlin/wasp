@@ -1,0 +1,30 @@
+# Written by scripts/localchain (wasp #948): the redistribution
+# contract switches to the second one at round 26.
+name: localchain
+chain-id: 12345
+block-time:
+  fallback: 1s
+randomness: beacon
+contracts:
+  postage-stamp:
+    address: "0x1000000000000000000000000000000000000001"
+    deploy-block: 7
+  redistribution:
+    versions:
+      - address: "0x1000000000000000000000000000000000000002"
+        abi: v0.9.4
+        from-round: 0
+      - address: "0x1000000000000000000000000000000000000005"
+        abi: v0.9.5
+        from-round: 26
+  staking:
+    address: "0x1000000000000000000000000000000000000003"
+tokens:
+  swarm:
+    address: "0x1000000000000000000000000000000000000004"
+storage-incentives:
+  blocks-per-round: 76
+  reveal-guard:
+    cancel-at-remaining-blocks: 10
+postage:
+  snapshot: off
