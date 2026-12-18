@@ -6,6 +6,7 @@ package pullsync
 
 import (
 	"context"
+	"time"
 
 	"github.com/ethersphere/bee/v2/pkg/p2p"
 	"github.com/ethersphere/bee/v2/pkg/swarm"
@@ -152,3 +153,49 @@ func (s *Syncer) SyncStreamsInUse(peer swarm.Address) int { return s.syncStreams
 
 // CursorStreamsInUse returns how many cursor stream slots the peer holds.
 func (s *Syncer) CursorStreamsInUse(peer swarm.Address) int { return s.cursorStreams.inUse(peer) }
+
+// SetRangeClock replaces the range repeat tracker with a new one that reads
+// the given clock (#967).
+func (s *Syncer) SetRangeClock(now func() time.Time) {
+	s.ranges = newRangeTracker(s.metrics, now)
+}
+
+// HistogramCount returns the number of observations and their sum.
+func histogramCount(h prometheus.Histogram) (count uint64, sum float64) {
+	var d dto.Metric
+	if err := h.Write(&d); err != nil {
+		return 0, -1
+	}
+	return d.GetHistogram().GetSampleCount(), d.GetHistogram().GetSampleSum()
+}
+
+// OfferedPerRequest returns the observations of offered_per_request.
+func (s *Syncer) OfferedPerRequest() (uint64, float64) {
+	return histogramCount(s.metrics.OfferedPerRequest)
+}
+
+// WantedPerRequest returns the observations of wanted_per_request.
+func (s *Syncer) WantedPerRequest() (uint64, float64) {
+	return histogramCount(s.metrics.WantedPerRequest)
+}
+
+// OfferBuildSeconds returns the observations of offer_build_seconds.
+func (s *Syncer) OfferBuildSeconds() (uint64, float64) {
+	return histogramCount(s.metrics.OfferBuildSeconds)
+}
+
+// RangeRepeatsPerRange returns the observations of
+// range_repeats_per_peer_range.
+func (s *Syncer) RangeRepeatsPerRange() (uint64, float64) {
+	return histogramCount(s.metrics.RangeRepeatsPerRange)
+}
+
+// RequestsSameRange returns requests_same_range_total.
+func (s *Syncer) RequestsSameRange() float64 {
+	return metricValue(s.metrics.RequestsSameRange)
+}
+
+// RangeTrackerDropped returns range_tracker_dropped_total.
+func (s *Syncer) RangeTrackerDropped() float64 {
+	return metricValue(s.metrics.RangeTrackerDropped)
+}

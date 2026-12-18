@@ -549,6 +549,29 @@ func (db *DB) ReserveHas(addr swarm.Address, batchID []byte, stampHash []byte) (
 	return db.reserve.Has(addr, batchID, stampHash)
 }
 
+// ReserveContains reports whether the reserve holds this address, batch
+// and stamp hash. It is ReserveHas without the reserve-has-concurrency
+// bound, for callers other than pullsync, so that they neither wait for
+// pullsync's slots nor show in its method_calls series (wasp #967). It
+// returns false and no error on a node without a reserve.
+func (db *DB) ReserveContains(addr swarm.Address, batchID, stampHash []byte) (has bool, err error) {
+	if db.reserve == nil {
+		return false, nil
+	}
+
+	dur := captureDuration(time.Now())
+	defer func() {
+		db.metrics.MethodCallsDuration.WithLabelValues("reserve", "ReserveContains").Observe(dur())
+		if err == nil {
+			db.metrics.MethodCalls.WithLabelValues("reserve", "ReserveContains", "success").Inc()
+		} else {
+			db.metrics.MethodCalls.WithLabelValues("reserve", "ReserveContains", "failure").Inc()
+		}
+	}()
+
+	return db.reserve.Has(addr, batchID, stampHash)
+}
+
 // ReservePutter returns a Putter for inserting chunks into the reserve.
 func (db *DB) ReservePutter() storage.Putter {
 	return db.reservePutter(swarm.ChunkTypeUnspecified)

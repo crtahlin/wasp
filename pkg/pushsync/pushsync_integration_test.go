@@ -197,6 +197,11 @@ func (t *testIntegrationStorer) ReservePutVerified(ctx context.Context, chunk sw
 	return t.Put(ctx, chunk)
 }
 
+// ReserveContains answers false: these tests do not count repeats (#967).
+func (t *testIntegrationStorer) ReserveContains(swarm.Address, []byte, []byte) (bool, error) {
+	return false, nil
+}
+
 func mustGenerateKey(t *testing.T) *ecdsa.PrivateKey {
 	t.Helper()
 	k, err := crypto.GenerateSecp256k1Key()

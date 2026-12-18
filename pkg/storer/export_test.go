@@ -299,3 +299,17 @@ func (db *DB) PutLegacyBinItemWithData(ctx context.Context, bin uint8, binID uin
 		})
 	})
 }
+
+// HoldReserveHasSlots takes every reserve-has-concurrency slot and returns
+// a function that gives them back, so a test can check that a lookup does or
+// does not wait for them (#967).
+func (db *DB) HoldReserveHasSlots() (release func()) {
+	for range cap(db.reserveHasLimiter) {
+		db.reserveHasLimiter <- struct{}{}
+	}
+	return func() {
+		for range cap(db.reserveHasLimiter) {
+			<-db.reserveHasLimiter
+		}
+	}
+}

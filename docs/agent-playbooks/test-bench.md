@@ -259,6 +259,101 @@ first: anvil at a chosen block time, with the storage-incentive contracts built
 for a chosen round length. See `local-test-chain.md`. A bench run on a real
 chain follows where the spec asks for one.
 
+## The abuse client
+
+`docs/experiments/abuse-client/abuseclient` is a test-only tool that connects
+to **one** bench node as one or more ultra-light peers and repeats push-sync
+deliveries at a set rate. It exists to measure the push-flood hardening items
+(#969, #970, #979, #986) against the patterns seen on mainnet in December 2026.
+The design and the honest-traffic baseline it is measured against are in
+[`../experiments/abuse-client/spec.md`](../experiments/abuse-client/spec.md).
+
+**Bench only.** The tool refuses to run without `-target` (a full multiaddress
+ending in `/p2p/<peer id>`) and `-network-id`, refuses network id 1 (mainnet),
+and the handshake refuses a target on any other network than the one given.
+Never point it at a node that is not a throwaway bench node, and never at a
+staked node without the operator's approval.
+
+Build it on the bench machine from the commit under test:
+
+```bash
+go build -o abuseclient ./docs/experiments/abuse-client/abuseclient
+```
+
+What it needs:
+
+- **The target's multiaddress**, from the target's `GET /addresses`
+  (`underlay`), choosing the address the tool's machine can reach.
+- **A bench batch and a stamping node.** Stamps come from a bench node that
+  owns the batch, through its `POST /envelope/{address}` API. Pass its API
+  address as `-stamper-api` and the batch as `-batch-id`. Keep both out of
+  anything committed (rule 10 in `AGENTS.md`); the tool's output does not
+  contain them. Before it asks for any stamp, the tool reads the stamping
+  node's `GET /wallet` and refuses it when `chainID` is the mainnet chain, or
+  is not the chain `-network-id` implies (the testnet chain for network 10).
+  The API has no endpoint for the network id, so the chain id stands in for
+  it; a private network's chain is accepted as long as it is not mainnet's.
+- **The target's storage radius**, from `GET /status` (`storageRadius`), for
+  `-po-min` in the repeat-held pattern.
+
+Two patterns are implemented:
+
+```bash
+# (a) Repeats of chunks the target holds: 10 pushes/s for 10 minutes.
+./abuseclient -target "$TARGET" -network-id 10 -pattern repeat-held \
+  -rate 10 -duration 10m -identities 8 -chunks 32 -po-min "$RADIUS" \
+  -stamper-api "$STAMPER" -batch-id "$BATCH" > run-a1.json
+
+# (b) A strict-receipt origin: push, and push again on a shallow receipt,
+#     as Bee v2.8.4 does, up to 192 pushes per chunk.
+./abuseclient -target "$TARGET" -network-id 10 -pattern strict-origin \
+  -rate 10 -duration 10m -identities 8 -chunks 64 \
+  -po-min $((RADIUS - 1)) -po-max $((RADIUS - 1)) \
+  -stamper-api "$STAMPER" -batch-id "$BATCH" > run-b1.json
+```
+
+**strict-origin is an upper-bound model of Bee v2.8.4's retries, not a
+replica.** It spends the whole 32 x 6 budget per chunk on the target as fast as
+`-rate` allows, and leaves out the 5-minute skip of a failed first hop (shared
+across the pusher's retries), the 5 s preemptive retry, the multiplexed
+parallel pushes and the pusher's unlimited retries on `ErrNoPush`. Compare runs
+with a setting off and on; do not compare its absolute repeat rates with the
+mainnet figures.
+
+`-anchor` measures the chunk proximity to another overlay than the target's,
+for chunks the target should forward (#986). `-origin-radius` sets the
+origin's own radius in the receipt check.
+
+**The rate is bounded by accounting.** The target charges each identity for
+every receipt and grants an ultra-light peer only 450,000 accounting units per
+second. The tool pays that allowance with pseudosettle and never lets an
+identity's debt pass the threshold the target announced, so it is never
+blocklisted; a push held back for this is counted as `skipped_budget`, not
+sent late. At start it prints the sustainable rate per identity (about 1.9
+pushes per second for chunks at proximity 8 to the target). Use more
+identities for a higher rate; the target admits at most `light-node-limit`
+(and `ultra-light-node-limit`) of them.
+
+The result is one JSON object on standard output: the schedule (operations
+due, started, `skipped_busy`), the pushes (receipts, shallow receipts, error
+receipts by text, stream errors, receipt time percentiles, and the achieved
+rate over the wall-clock run and over the scheduled `-duration`), and
+for strict-origin the pushes per chunk and how each chunk ended. Keep it
+outside the repository and quote the numbers in the item's `results.md`.
+`started` counts operations, not pushes: an operation can end without a push
+when the budget holds it back (`skipped_budget`) or, in strict-origin, when
+no chunk is ready (`skipped_no_chunk_ready`). The pushes sent are `sent`. The
+repeat-held setup is bounded by `-duration`; a target that never receipts
+ends the run with an error.
+
+Before an item uses the tool for the first time on a build, check that the
+target's `bee_pushsync_total_received` grew by the `sent` count of the run,
+and that the target's log has no `ErrDisconnectThresholdExceeded` for the
+tool's peers.
+
+The tool does not yet repeat pull-sync range requests or open many idle
+streams; both are designed in the spec and follow with #971 and #972.
+
 ## Self-hosted CI runner
 
 Only after the roles above are stable, and with one hard constraint: **this is a

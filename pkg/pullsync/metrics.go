@@ -28,7 +28,28 @@ type metrics struct {
 	RequestsRefused      *prometheus.CounterVec // requests refused before they were served (#643)
 	RequestsUnwatched    prometheus.Counter     // requests that waited without a watcher (#641)
 	StreamLimitExceeded  prometheus.Counter     // number of peers disconnected for exceeding the concurrent stream limit
+
+	// Measurement only (#967).
+	OfferedPerRequest    prometheus.Histogram // chunks offered per request, server side
+	WantedPerRequest     prometheus.Histogram // chunks wanted per request, server side
+	OfferBuildSeconds    prometheus.Histogram // time a request is held before its offer
+	RequestsSameRange    prometheus.Counter   // requests repeating a bin and start of the same peer within the window
+	RangeRepeatsPerRange prometheus.Histogram // repeats of one (peer, bin, start) entry
+	RangeTrackerDropped  prometheus.Counter   // requests not tracked because the tracker was full
 }
+
+// perRequestBuckets are the buckets of the per-request chunk histograms; an
+// offer holds at most a page of 250 chunks by default.
+var perRequestBuckets = []float64{0, 1, 2, 5, 10, 25, 50, 100, 150, 200, 250}
+
+// offerBuildBuckets are the buckets of offer_build_seconds. A request in a
+// quiet bin waits without limit for a new chunk, which can take hours, so
+// the buckets go up to a day (#967).
+var offerBuildBuckets = []float64{0.001, 0.01, 0.1, 0.25, 0.5, 1, 5, 30, 60, 300, 1800, 3600, 14400, 86400}
+
+// rangeRepeatBuckets are the buckets of the repeats-per-entry histogram,
+// the same as pushsync's.
+var rangeRepeatBuckets = []float64{0, 1, 2, 3, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000}
 
 func newMetrics() metrics {
 	subsystem := "pullsync"
@@ -145,6 +166,46 @@ func newMetrics() metrics {
 			Subsystem: subsystem,
 			Name:      "stream_limit_exceeded",
 			Help:      "Total peers disconnected for exceeding the concurrent stream limit.",
+		}),
+		OfferedPerRequest: prometheus.NewHistogram(prometheus.HistogramOpts{
+			Namespace: m.Namespace,
+			Subsystem: subsystem,
+			Name:      "offered_per_request",
+			Help:      "Chunks offered per inbound request, zero included, observed when the offer is written (#967).",
+			Buckets:   perRequestBuckets,
+		}),
+		WantedPerRequest: prometheus.NewHistogram(prometheus.HistogramOpts{
+			Namespace: m.Namespace,
+			Subsystem: subsystem,
+			Name:      "wanted_per_request",
+			Help:      "Chunks the requester wanted per inbound request, including chunks no longer found; not observed for an empty offer (#967).",
+			Buckets:   perRequestBuckets,
+		}),
+		OfferBuildSeconds: prometheus.NewHistogram(prometheus.HistogramOpts{
+			Namespace: m.Namespace,
+			Subsystem: subsystem,
+			Name:      "offer_build_seconds",
+			Help:      "Wall time of building an offer, observed when it succeeds. Mostly the wait for the first chunk of the range, not CPU time: the time a request is held before its offer (#967).",
+			Buckets:   offerBuildBuckets,
+		}),
+		RequestsSameRange: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: m.Namespace,
+			Subsystem: subsystem,
+			Name:      "requests_same_range_total",
+			Help:      "Inbound requests from a peer for a bin and start the same peer asked for within the last 5 minutes, finished or not; overlaps requests_replaced_total{reason=same_start} (#967).",
+		}),
+		RangeRepeatsPerRange: prometheus.NewHistogram(prometheus.HistogramOpts{
+			Namespace: m.Namespace,
+			Subsystem: subsystem,
+			Name:      "range_repeats_per_peer_range",
+			Help:      "Repeats of one (peer, bin, start) entry within its 5-minute window, observed when the entry leaves the tracker or is reset after its window; zero included (#967).",
+			Buckets:   rangeRepeatBuckets,
+		}),
+		RangeTrackerDropped: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: m.Namespace,
+			Subsystem: subsystem,
+			Name:      "range_tracker_dropped_total",
+			Help:      "Inbound requests not tracked for repeats because the tracker was full; the range repeat histogram undercounts while this grows (#967).",
 		}),
 	}
 }

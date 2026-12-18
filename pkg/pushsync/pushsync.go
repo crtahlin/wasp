@@ -22,6 +22,7 @@ import (
 	"github.com/ethersphere/bee/v2/pkg/postage"
 	"github.com/ethersphere/bee/v2/pkg/pricer"
 	"github.com/ethersphere/bee/v2/pkg/pushsync/pb"
+	"github.com/ethersphere/bee/v2/pkg/repeatwatch"
 	"github.com/ethersphere/bee/v2/pkg/safe"
 	"github.com/ethersphere/bee/v2/pkg/skippeers"
 	"github.com/ethersphere/bee/v2/pkg/soc"
@@ -30,6 +31,7 @@ import (
 	"github.com/ethersphere/bee/v2/pkg/swarm"
 	"github.com/ethersphere/bee/v2/pkg/topology"
 	"github.com/ethersphere/bee/v2/pkg/tracing"
+	lru "github.com/hashicorp/golang-lru/v2"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/time/rate"
@@ -54,6 +56,10 @@ const (
 const (
 	maxMultiplexForwards = 2 // number of extra peers to forward the request from the multiplex node
 	maxPushErrors        = 32
+	// maxOverdraftWaits caps the overdraft waits of one forwarded delivery
+	// under pushsync-wait-on-overdraft (#986). A refused credit does not
+	// use the error budget, so without a cap only the context ends them.
+	maxOverdraftWaits = 3
 )
 
 var (
@@ -83,6 +89,11 @@ type Storer interface {
 	// ReservePutVerified stores a chunk whose type the handler has already
 	// established with cac.Valid and soc.FromChunkValidate (#810).
 	ReservePutVerified(ctx context.Context, chunk swarm.Chunk, chunkType swarm.ChunkType) error
+	// ReserveContains reports whether the reserve holds this address,
+	// batch and stamp hash. pushsync uses it to count repeats (#967) and,
+	// with pushsync-repeat-fast-path on, to find repeats it can answer
+	// without repeating the work (#969).
+	ReserveContains(addr swarm.Address, batchID, stampHash []byte) (bool, error)
 }
 
 type PushSync struct {
@@ -112,6 +123,25 @@ type PushSync struct {
 	shallowReceiptTolerance uint8
 	capacityDoubling        uint8
 	overDraftRefreshLimiter *rate.Limiter
+
+	// repeats counts repeated deliveries per peer, chunk and stamp. It only
+	// counts; nil turns the counting off (#967).
+	repeats *repeatwatch.Tracker
+
+	// batches and signatures are the repeat fast path; nil turns it off
+	// (#969).
+	batches    BatchGetter
+	signatures *lru.Cache[[swarm.HashSize]byte, [signatureLen]byte]
+
+	// widenOnWantSelf makes closestPeer try a closer reachable peer that is
+	// not healthy when no healthy peer is closer than this node (#979). Off
+	// keeps the behaviour of Bee v2.8.3.
+	widenOnWantSelf bool
+
+	// waitOnOverdraft makes a forwarder wait for the overdraft refresh and
+	// search again before storing as want self when closer peers were
+	// skipped for overdraft (#986). Off keeps the earlier behaviour.
+	waitOnOverdraft bool
 }
 
 type receiptResult struct {
@@ -125,6 +155,22 @@ type receiptResult struct {
 // yet while its batch store is stale (#583).
 func (ps *PushSync) SetChunkHolder(h postage.ChunkHolder) {
 	ps.holder = h
+}
+
+// SetWidenOnWantSelf sets pushsync-widen-on-want-self: a forwarder that
+// finds no healthy peer closer than itself tries a closer reachable peer
+// that is not healthy before storing the chunk itself (#979). Call it before
+// the protocol starts serving.
+func (ps *PushSync) SetWidenOnWantSelf(on bool) {
+	ps.widenOnWantSelf = on
+}
+
+// SetWaitOnOverdraft sets pushsync-wait-on-overdraft: a forwarder whose
+// closer peers were skipped for overdraft waits for the refresh and searches
+// again, up to maxOverdraftWaits times, before storing the chunk itself
+// (#986). Call it before the protocol starts serving.
+func (ps *PushSync) SetWaitOnOverdraft(on bool) {
+	ps.waitOnOverdraft = on
 }
 
 func New(
@@ -173,7 +219,18 @@ func New(
 	}
 
 	ps.validStamp = ps.validStampWrapper(validStamp)
+	ps.repeats = newRepeatTracker(ps.metrics, time.Now)
 	return ps
+}
+
+// newRepeatTracker returns the tracker of repeated deliveries, feeding the
+// given metrics (#967).
+func newRepeatTracker(m metrics, now func() time.Time) *repeatwatch.Tracker {
+	return repeatwatch.New(repeatwatch.Options{
+		Now:            now,
+		ObserveRepeats: func(n uint32) { m.RepeatsPerPeerChunk.Observe(float64(n)) },
+		Dropped:        m.RepeatTrackerDropped.Inc,
+	})
 }
 
 func (s *PushSync) Protocol() p2p.ProtocolSpec {
@@ -261,19 +318,32 @@ func (ps *PushSync) handler(ctx context.Context, p p2p.Peer, stream p2p.Stream) 
 	}
 	chunk.WithStamp(stamp)
 
-	var chunkType swarm.ChunkType
+	var (
+		chunkType swarm.ChunkType
+		sch       *soc.SOC
+	)
 	if cac.Valid(chunk) {
 		chunkType = swarm.ChunkTypeContentAddressed
 		safe.Go(ps.logger, "pushsync-unwrap-chunk", func() {
 			ps.unwrap(chunk)
 		})
-	} else if sch, err := soc.FromChunkValidate(chunk); err == nil {
+	} else if s, socErr := soc.FromChunkValidate(chunk); socErr == nil {
+		sch = s
 		chunkType = swarm.ChunkTypeSingleOwner
 		ps.logger.Debug("handle gsoc", "peer_address", p.Address, "chunk_address", chunkAddress, "wrapped_chunk_address", sch.WrappedChunk().Address())
 		ps.gsocHandler(sch)
 	} else {
 		return swarm.ErrInvalidChunk
 	}
+
+	// Counting only (#967): neither the stamp hash nor the tracker decides
+	// anything below. A stamp that unmarshalled always hashes; on an error
+	// the delivery is simply not counted.
+	stampHash, hashErr := stamp.Hash()
+	if hashErr != nil {
+		stampHash = nil
+	}
+	ps.trackRepeat(p.Address, chunkAddress, sch, stampHash)
 
 	price := ps.pricer.Price(chunkAddress)
 
@@ -282,8 +352,48 @@ func (ps *PushSync) handler(ctx context.Context, p p2p.Peer, stream p2p.Stream) 
 		return fmt.Errorf("pushsync: storage radius: %w", err)
 	}
 
+	// writeReceipt debits the peer and sends the receipt for a stored chunk,
+	// on the full path and on the repeat fast path alike.
+	writeReceipt := func(ctx context.Context, addr swarm.Address, signature []byte) error {
+		// return back receipt
+		debit, err := ps.accounting.PrepareDebit(ctx, p.Address, price)
+		if err != nil {
+			return fmt.Errorf("prepare debit to peer %s before writeback: %w", p.Address.String(), err)
+		}
+		defer debit.Cleanup()
+
+		attemptedWrite = true
+
+		receipt := pb.Receipt{Address: addr.Bytes(), Signature: signature, Nonce: ps.nonce, StorageRadius: uint32(rad)}
+		if err := w.WriteMsgWithContext(ctx, &receipt); err != nil {
+			return fmt.Errorf("send receipt to peer %s: %w", p.Address.String(), err)
+		}
+
+		return debit.Apply()
+	}
+
 	store := func(ctx context.Context) error {
 		ps.metrics.Storer.Inc()
+
+		held := ps.countRepeatHeld(p.Address, chunk, stampHash)
+
+		// The repeat fast path (#969): the chunk, its batch and this
+		// exact stamp are in the reserve, so skip stamp validation and
+		// the put, and answer with the cached receipt signature.
+		if held && ps.batches != nil && ps.repeatFastPath(chunk) {
+			signature, ok := ps.cachedSignature(chunkAddress)
+			if !ok {
+				sig, signErr := ps.signer.Sign(chunkAddress.Bytes())
+				if signErr != nil {
+					return fmt.Errorf("receipt signature: %w", signErr)
+				}
+				ps.metrics.ReceiptsSigned.Inc()
+				ps.cacheSignature(chunkAddress, sig)
+				signature = sig
+			}
+			ps.metrics.RepeatFastPath.Inc()
+			return writeReceipt(ctx, chunkAddress, signature)
+		}
 
 		chunkToPut, err := ps.validStamp(chunk)
 		if err != nil {
@@ -313,22 +423,10 @@ func (ps *PushSync) handler(ctx context.Context, p p2p.Peer, stream p2p.Stream) 
 		if err != nil {
 			return fmt.Errorf("receipt signature: %w", err)
 		}
+		ps.metrics.ReceiptsSigned.Inc()
+		ps.cacheSignature(chunkToPut.Address(), signature) // no-op while the fast path is off
 
-		// return back receipt
-		debit, err := ps.accounting.PrepareDebit(ctx, p.Address, price)
-		if err != nil {
-			return fmt.Errorf("prepare debit to peer %s before writeback: %w", p.Address.String(), err)
-		}
-		defer debit.Cleanup()
-
-		attemptedWrite = true
-
-		receipt := pb.Receipt{Address: chunkToPut.Address().Bytes(), Signature: signature, Nonce: ps.nonce, StorageRadius: uint32(rad)}
-		if err := w.WriteMsgWithContext(ctx, &receipt); err != nil {
-			return fmt.Errorf("send receipt to peer %s: %w", p.Address.String(), err)
-		}
-
-		return debit.Apply()
+		return writeReceipt(ctx, chunkToPut.Address(), signature)
 	}
 
 	// Gate the direct-store decision on committed depth, not the lowered storage
@@ -347,8 +445,23 @@ func (ps *PushSync) handler(ctx context.Context, p p2p.Peer, stream p2p.Stream) 
 
 	switch receipt, err := ps.pushToClosest(ctx, chunk, false); {
 	case errors.Is(err, topology.ErrWantSelf):
+		// The storage radius, not committedDepth: a store below it is what
+		// #958 is about (#967).
+		if swarm.Proximity(ps.address.Bytes(), chunkAddress.Bytes()) < rad {
+			ps.metrics.WantSelfOutOfRadius.Inc()
+		}
 		stored, reason = true, "want self"
-		return store(ctx)
+		if err := store(ctx); err != nil {
+			return err
+		}
+		// Below the committed depth, the direct-store gate, the receipt is
+		// shallow for an uploader whose radius is the network radius.
+		depth := "inside"
+		if swarm.Proximity(ps.address.Bytes(), chunkAddress.Bytes()) < committedDepth {
+			depth = "outside"
+		}
+		ps.metrics.WantSelfStored.WithLabelValues(depth).Inc()
+		return nil
 	case err == nil:
 		ps.metrics.Forwarder.Inc()
 
@@ -449,6 +562,8 @@ func (ps *PushSync) pushToClosest(ctx context.Context, ch swarm.Chunk, origin bo
 	skip := skippeers.NewList(0)
 	defer skip.Close()
 
+	overdraftWaits := 0
+
 	for sentErrorsLeft > 0 {
 		select {
 		case <-ctx.Done():
@@ -496,6 +611,25 @@ func (ps *PushSync) pushToClosest(ctx context.Context, ch swarm.Chunk, origin bo
 
 			if err != nil {
 				if inflight == 0 {
+					// Closer peers skipped for overdraft also end in want
+					// self (#979). The skip list is dropped on return, so
+					// pruning it here changes nothing else.
+					if errors.Is(err, topology.ErrWantSelf) && skip.PruneExpiresAfter(idAddress, overDraftRefresh) > 0 {
+						// The pruned peers can be picked again after the
+						// refresh (#986).
+						if ps.waitOnOverdraft && overdraftWaits < maxOverdraftWaits {
+							overdraftWaits++
+							ps.metrics.WantSelfOverdraftWait.Inc()
+							select {
+							case <-time.After(overDraftRefresh):
+								retry()
+								continue
+							case <-ctx.Done():
+								return nil, ctx.Err()
+							}
+						}
+						ps.metrics.WantSelfOverdraft.Inc()
+					}
 					return nil, err
 				}
 				// inflight request in progress, wait for it's result
@@ -570,6 +704,27 @@ func (ps *PushSync) closestPeer(chunkAddress swarm.Address, origin bool, skipLis
 			return ps.topologyDriver.ClosestPeer(chunkAddress, includeSelf, topology.Select{}, skipList...)
 		}
 		return peer, err
+	}
+
+	// With self included, ErrWantSelf only says that no healthy peer is
+	// closer than this node. With pushsync-widen-on-want-self on, a closer
+	// peer that is merely unhealthy is still a better destination than this
+	// node (#979). Unlike Bee v2.8.4, the search stops at reachable peers:
+	// a peer that is not publicly reachable may leave itself out of its own
+	// search and send the chunk back, a forwarding cycle.
+	if ps.widenOnWantSelf && errors.Is(err, topology.ErrWantSelf) {
+		wider, werr := ps.topologyDriver.ClosestPeer(chunkAddress, includeSelf, topology.Select{Reachable: true}, skipList...)
+		switch {
+		case werr == nil:
+			ps.metrics.WantSelfWidened.Inc()
+			return wider, nil
+		case errors.Is(werr, topology.ErrNotFound):
+			// peers left between the two searches; this node is still
+			// the closest candidate
+			return swarm.Address{}, err
+		default:
+			return wider, werr
+		}
 	}
 
 	return peer, err

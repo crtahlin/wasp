@@ -30,7 +30,30 @@ type metrics struct {
 	ShallowReceiptDepth *prometheus.CounterVec
 	ShallowReceipt      prometheus.Counter
 	OverdraftRefresh    prometheus.Counter
+
+	// Repeat counters, measurement only (#967).
+	RepeatHeld           prometheus.Counter
+	RepeatSamePeer       prometheus.Counter
+	RepeatsPerPeerChunk  prometheus.Histogram
+	RepeatTrackerDropped prometheus.Counter
+	WantSelfOutOfRadius  prometheus.Counter
+	ReceiptsSigned       prometheus.Counter
+
+	// RepeatFastPath counts deliveries answered by the repeat fast path
+	// (#969).
+	RepeatFastPath prometheus.Counter
+
+	WantSelfStored    *prometheus.CounterVec
+	WantSelfWidened   prometheus.Counter
+	WantSelfOverdraft prometheus.Counter
+
+	WantSelfOverdraftWait prometheus.Counter
 }
+
+// repeatBuckets are the buckets of the repeats-per-entry histograms. A flood
+// measured 722 to 1,348 repeats of one chunk in 2 minutes (#966), so a
+// 5-minute window can pass 2000.
+var repeatBuckets = []float64{0, 1, 2, 3, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000}
 
 func newMetrics() metrics {
 	subsystem := "pushsync"
@@ -159,6 +182,76 @@ func newMetrics() metrics {
 			Subsystem: subsystem,
 			Name:      "overdraft_refresh",
 			Help:      "Total number of times peers were skipped due to overdraft, requiring a wait to refresh balance.",
+		}),
+		RepeatHeld: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: m.Namespace,
+			Subsystem: subsystem,
+			Name:      "repeat_held_total",
+			Help:      "Store-path deliveries whose address, batch and stamp hash are already in the reserve, checked before stamp validation. Unrelated to chunks_held (#583). Counting only (#967).",
+		}),
+		RepeatSamePeer: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: m.Namespace,
+			Subsystem: subsystem,
+			Name:      "repeat_same_peer_total",
+			Help:      "Deliveries from a peer that delivered a chunk with the same identity address and the same stamp within the last 5 minutes, on every path. Counting only (#967).",
+		}),
+		RepeatsPerPeerChunk: prometheus.NewHistogram(prometheus.HistogramOpts{
+			Namespace: m.Namespace,
+			Subsystem: subsystem,
+			Name:      "repeats_per_peer_chunk",
+			Help:      "Repeats of one (peer, chunk, stamp) entry within its 5-minute window, observed when the entry leaves the tracker or is reset after its window; zero included (#967).",
+			Buckets:   repeatBuckets,
+		}),
+		RepeatTrackerDropped: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: m.Namespace,
+			Subsystem: subsystem,
+			Name:      "repeat_tracker_dropped_total",
+			Help:      "Deliveries not tracked for repeats because the tracker was full; the repeat histogram undercounts while this grows (#967).",
+		}),
+		WantSelfOutOfRadius: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: m.Namespace,
+			Subsystem: subsystem,
+			Name:      "want_self_out_of_radius_total",
+			Help:      "Attempts to store a chunk on the want-self path at a proximity below the storage radius, counted before the store, so including stores whose stamp then fails (#967).",
+		}),
+		ReceiptsSigned: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: m.Namespace,
+			Subsystem: subsystem,
+			Name:      "receipts_signed_total",
+			Help:      "Receipt signatures made for stored chunks; the receipt write can still fail afterwards (#967).",
+		}),
+		RepeatFastPath: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: m.Namespace,
+			Subsystem: subsystem,
+			Name:      "repeat_fast_path_total",
+			Help:      "Store-path deliveries already in the reserve answered without stamp validation or a reserve put, with a cached receipt signature when there is one (pushsync-repeat-fast-path, #969).",
+		}),
+		WantSelfStored: prometheus.NewCounterVec(
+			prometheus.CounterOpts{
+				Namespace: m.Namespace,
+				Subsystem: subsystem,
+				Name:      "want_self_stored_total",
+				Help:      "Pushed chunks this node stored and receipted because no closer peer was found (want self), by depth: outside means below the committed depth, so the receipt is shallow for an uploader at the network radius.",
+			},
+			[]string{"depth"},
+		),
+		WantSelfWidened: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: m.Namespace,
+			Subsystem: subsystem,
+			Name:      "want_self_widened_total",
+			Help:      "Peer searches where no healthy peer was closer than this node and pushsync-widen-on-want-self found a closer reachable peer.",
+		}),
+		WantSelfOverdraft: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: m.Namespace,
+			Subsystem: subsystem,
+			Name:      "want_self_overdraft_total",
+			Help:      "Forwarded pushes that ended in want self while closer peers were skipped for overdraft.",
+		}),
+		WantSelfOverdraftWait: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: m.Namespace,
+			Subsystem: subsystem,
+			Name:      "want_self_overdraft_wait_total",
+			Help:      "Overdraft refresh waits a forwarder took, under pushsync-wait-on-overdraft, instead of storing as want self.",
 		}),
 	}
 }
