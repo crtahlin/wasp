@@ -303,3 +303,53 @@ func TestRevealerPairCoversLane(t *testing.T) {
 		h.only(t, "reveal", "new")
 	})
 }
+
+// TestJoinEarlyDrainEstimateAhead: the estimated head is past the lane
+// round's claim start, as after a downtime in which blocks came slower
+// than the block time, while the real head is still in its reveal phase.
+// The key is not deleted on the estimate: the reveal is sent, and the key
+// goes once it is mined (#1008). Mutation caught: dropping the round on
+// the estimate alone.
+func TestJoinEarlyDrainEstimateAhead(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		h := newSwitchHarness(t, (swS-1)*ljL+ljL/4)
+		h.state.SetCurrentBlock(h.chain.block())
+		storeLaneRound(t, h, swS-1, swNew, 100, false, true)
+		in := drainInputs(h, 100)
+		in.Block = (swS-1)*ljL + ljL/2 + 5 // the estimate: claim phase
+		rv, refusal, err := StartJoinEarlyDrain(in)
+		if err != nil || refusal != nil || rv == nil {
+			t.Fatalf("drain: rv %v refusal %v err %v", rv != nil, refusal, err)
+		}
+		time.Sleep(time.Duration(ljL/4) * testBlockTime)
+		synctest.Wait()
+		_ = rv.Close()
+		h.only(t, "reveal", "new")
+		if laneKeyExists(t, h) {
+			t.Fatal("the key was kept after the reveal was mined")
+		}
+	})
+	// the same estimate with a real head that cannot be read: the key
+	// stays for the next start
+	synctest.Test(t, func(t *testing.T) {
+		h := newSwitchHarness(t, (swS-1)*ljL+ljL/4)
+		storeLaneRound(t, h, swS-1, swNew, 100, false, true)
+		h.state.SetCurrentBlock((swS-1)*ljL + ljL/2 + 5)
+		h.agent.revealer.backend = headFails{h.chain}
+		in := drainInputs(h, 100)
+		in.Block = (swS-1)*ljL + ljL/2 + 5
+		rv, _, err := StartJoinEarlyDrain(in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rv != nil {
+			time.Sleep(10 * testBlockTime)
+			synctest.Wait()
+			_ = rv.Close()
+		}
+		if !laneKeyExists(t, h) {
+			t.Fatal("the key was deleted on an estimate that no real head confirmed")
+		}
+	})
+}

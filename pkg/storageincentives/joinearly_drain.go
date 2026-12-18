@@ -65,6 +65,17 @@ func StartJoinEarlyDrain(in JoinEarlyDrainInputs) (rv *Revealer, refusal, err er
 		}
 		owed = append(owed, r)
 	}
+	// The estimate of the head runs ahead of the chain when blocks came
+	// slower than the block time during the downtime. A round it counts
+	// as past its reveal phase is dropped only when a real head confirms
+	// that; otherwise it is treated as owed, and the drain sends its
+	// reveal if it still can and settles the key by laneSettled.
+	past, otherChain := unconfirmedPast(store, in, live)
+	owed = append(owed, past...)
+	if len(owed) == 0 && otherChain {
+		in.Logger.Warning("join-early state: kept; a lane round committed on another chain may still be in its reveal phase")
+		return nil, nil, nil
+	}
 	if len(owed) == 0 {
 		return nil, nil, deleteJoinEarlyState(store, in.Logger)
 	}
@@ -224,4 +235,55 @@ func (p RevealerPair) SetMinWaitBlockTime(d time.Duration) {
 // Close closes both.
 func (p RevealerPair) Close() error {
 	return errors.Join(p.Main.Close(), p.Lane.Close())
+}
+
+// realHeadTimeout bounds the real head read that confirms the estimate.
+const realHeadTimeout = 10 * time.Second
+
+// unconfirmedPast returns the unrevealed lane rounds with a key on the
+// endpoint's chain that the estimated block in.Block counts as past
+// their reveal phase and that no real head confirms as past it, and
+// whether such a round exists on another chain, whose key must then stay.
+// A failed read of the state counts as unconfirmed on another chain, so
+// the key stays.
+func unconfirmedPast(store storage.StateStorer, in JoinEarlyDrainInputs, live []JoinEarlyRound) ([]JoinEarlyRound, bool) {
+	if in.Block == 0 || in.RoundLength == 0 {
+		return nil, false
+	}
+	all, err := JoinEarlyLiveRounds(store, 0, in.RoundLength)
+	if err != nil {
+		return nil, true
+	}
+	kept := make(map[uint64]struct{}, len(live))
+	for _, r := range live {
+		kept[r.Round] = struct{}{}
+	}
+	var dropped []JoinEarlyRound
+	for _, r := range all {
+		if _, ok := kept[r.Round]; ok || r.Revealed {
+			continue
+		}
+		dropped = append(dropped, r)
+	}
+	if len(dropped) == 0 {
+		return nil, false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), realHeadTimeout)
+	defer cancel()
+	head, ok := in.Main.realHead(ctx)
+	var (
+		out        []JoinEarlyRound
+		otherChain bool
+	)
+	for _, r := range dropped {
+		if ok && head > LastRevealBlock(r.Round, in.RoundLength) {
+			continue
+		}
+		if r.ChainID != nil && *r.ChainID != in.ChainID {
+			otherChain = true
+			continue
+		}
+		out = append(out, r)
+	}
+	return out, otherChain
 }
