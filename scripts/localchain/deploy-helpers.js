@@ -11,8 +11,11 @@
 //                             account; prints the deployer address
 //   summarise FILE            addresses and deploy blocks from the deploy's
 //                             localhost_deployed.json
-//   compare-bin ART SHA256    print whether the artifact's creation bytecode
-//                             has the sha256 of the ABI module v0.9.5 bin
+//   compare-bin ART FULL CODE print whether the artifact's creation bytecode
+//                             has the sha256 FULL of the ABI module v0.9.5
+//                             bin, and whether it does without its CBOR
+//                             metadata trailer (sha256 CODE); both hash the
+//                             0x-prefixed lowercase hex string
 //   deploy-second URL ART DEPLOYED
 //                             deploy the v0.9.5 Redistribution of ART with the
 //                             staking, postage stamp and price oracle of
@@ -66,11 +69,17 @@ function summarise(file) {
   console.log(JSON.stringify(o, null, 2));
 }
 
-function compareBin(art, want) {
+function compareBin(art, wantFull, wantCode) {
   const crypto = require('crypto');
+  const sha = (x) => crypto.createHash('sha256').update(x).digest('hex');
   const b = JSON.parse(fs.readFileSync(art, 'utf8')).bytecode.toLowerCase();
-  const got = crypto.createHash('sha256').update(b).digest('hex');
-  console.log('same_bytecode_as_abi_module_Redistribution_v095 ' + (got === want));
+  // the creation code without its CBOR metadata trailer, whose last two
+  // bytes give its length: the metadata hashes the compiler input (source
+  // paths, settings), not the code
+  const n = parseInt(b.slice(-4), 16);
+  const code = b.slice(0, b.length - 2 * (n + 2));
+  console.log('same_bytecode_as_abi_module_Redistribution_v095 ' + (sha(b) === wantFull));
+  console.log('same_code_as_abi_module_Redistribution_v095 ' + (sha(code) === wantCode));
 }
 
 // contractAddr finds a contract of the first deploy by a name pattern.
@@ -118,7 +127,7 @@ async function deploySecond(url, art, deployedFile) {
     case 'compare-bytecode': return compareBytecode(a1, a2);
     case 'fund': return fund(a1);
     case 'summarise': return summarise(a1);
-    case 'compare-bin': return compareBin(a1, a2);
+    case 'compare-bin': return compareBin(a1, a2, a3);
     case 'deploy-second': return deploySecond(a1, a2, a3);
     default: throw new Error('unknown command ' + cmd);
   }

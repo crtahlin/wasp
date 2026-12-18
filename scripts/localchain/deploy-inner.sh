@@ -97,9 +97,13 @@ if [ "$SECOND" = v0.9.5 ]; then
 		exit 7
 	fi
 	ART=$W/artifacts/src/Redistribution.sol/Redistribution.json
-	node "$H" compare-bin "$ART" 80c1d9bad26847f5d33cf28e188876550be23356d47ad4c7e5871de907882ea0 >>/out/build.txt
-	if [ "$L" = 152 ] && grep -q '^same_bytecode_as_abi_module_Redistribution_v095 false$' /out/build.txt; then
-		echo "storage-incentives v0.9.5 did not reproduce the ABI module v0.9.5 bytecode" >&2
+	cp "$ART" /out/redistribution-v095.json
+	# the executable code must match the ABI module's; the metadata trailer
+	# differs because the compiler input is the v0.9.4 tree's (recorded,
+	# not checked)
+	node "$H" compare-bin "$ART" 80c1d9bad26847f5d33cf28e188876550be23356d47ad4c7e5871de907882ea0 586ee8f87e0dd38843bd208f6f229df38c76ff0b3343d562f2567e13beb3ae56 >>/out/build.txt
+	if [ "$L" = 152 ] && grep -q '^same_code_as_abi_module_Redistribution_v095 false$' /out/build.txt; then
+		echo "storage-incentives v0.9.5 did not reproduce the ABI module v0.9.5 code" >&2
 		exit 8
 	fi
 	if [ "$URL" != dry ]; then

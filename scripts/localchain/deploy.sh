@@ -32,7 +32,8 @@
 # redistribution_v095.
 #
 # RPC_PORT dry compiles both builds and checks their bytecode without a
-# chain: the step to run before a local-chain run.
+# chain: the step to run before a local-chain run. The container keeps
+# network access for the compiler download.
 #
 # Outputs in OUT_DIR: image.txt, build.txt (source commit, bytecode check),
 # diff.patch, compile.log, deploy.log, deployed.json (addresses and deploy
@@ -91,7 +92,9 @@ v0.9.5)
 esac
 
 if [ "$PORT" = dry ]; then
-	NET=none
+	# no chain; the network stays for hardhat's compiler download, which
+	# a cold compiler cache needs
+	NET=bridge
 	URL=dry
 else
 # Reach the host's anvil, which listens on 127.0.0.1 only. Docker Desktop
