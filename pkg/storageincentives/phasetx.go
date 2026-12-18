@@ -187,6 +187,12 @@ type phaseTx struct {
 
 	revertLog revertLog // the estimate reverts logged in the phase
 
+	// priceAdjustedAt is the block of the first PriceAlreadyAdjusted()
+	// answer to a claim's estimate; the claim ends on a second answer at
+	// another block, which covers a short reorganisation (#1001).
+	priceAdjustedAt   uint64
+	priceAdjustedSeen bool
+
 	block          uint64        // the block of the current step
 	txs            []common.Hash // sent, oldest first
 	sentBlock      uint64        // the block the newest was sent at
@@ -381,6 +387,11 @@ func (p *phaseTx) estimateReverted(err error) (bool, error) {
 		p.finish(common.Hash{}, fmt.Errorf("%w: %w", errClaimedByOther, err))
 		return true, nil
 	case kind == redistribution.RevertPriceAdjusted && p.name == claim.String():
+		if !p.priceAdjustedSeen || p.priceAdjustedAt == p.block {
+			p.priceAdjustedSeen, p.priceAdjustedAt = true, p.block
+			p.logger.Debug("claim estimate answers PriceAlreadyAdjusted(); asking again at the next block", "round", p.round, "block", p.block)
+			return false, nil
+		}
 		p.finish(common.Hash{}, fmt.Errorf("%w: %w", errPriceAdjusted, err))
 		return true, nil
 	}
