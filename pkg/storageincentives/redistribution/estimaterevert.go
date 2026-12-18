@@ -34,6 +34,10 @@ const (
 	RevertClaimed
 	// RevertRevealed: AlreadyRevealed(), the node's reveal is on chain.
 	RevertRevealed
+	// RevertPriceAdjusted: the PriceOracle's PriceAlreadyAdjusted(), a
+	// claim on another contract sharing the oracle adjusted the price this
+	// round; a claim here reverts for the rest of the round (#1001).
+	RevertPriceAdjusted
 )
 
 func (k RevertKind) String() string {
@@ -48,6 +52,8 @@ func (k RevertKind) String() string {
 		return "claimed"
 	case RevertRevealed:
 		return "revealed"
+	case RevertPriceAdjusted:
+		return "price-adjusted"
 	}
 	return "unknown"
 }
@@ -100,6 +106,16 @@ var revertTable = map[string]RevertKind{
 	"AlreadyRevealed()":  RevertRevealed,
 }
 
+// oracleRevertTable classifies the errors of the PriceOracle that reach a
+// claim's gas estimate unchanged: claim() calls adjustPrice() in
+// winnerSelection(), and PriceAlreadyAdjusted() (0x08a5cb4c) reverts the
+// whole claim once a claim on any contract sharing the oracle adjusted the
+// price in the round (PriceOracle.sol v0.9.5 102-151; wasp #1001). It is
+// kept apart from revertTable, whose test covers the Redistribution ABI.
+var oracleRevertTable = map[string]RevertKind{
+	"PriceAlreadyAdjusted()": RevertPriceAdjusted,
+}
+
 type revertEntry struct {
 	kind RevertKind
 	name string
@@ -107,11 +123,13 @@ type revertEntry struct {
 
 // revertSelectors is revertTable by 4-byte selector.
 var revertSelectors = func() map[[4]byte]revertEntry {
-	m := make(map[[4]byte]revertEntry, len(revertTable))
-	for sig, kind := range revertTable {
-		var id [4]byte
-		copy(id[:], crypto.Keccak256([]byte(sig))[:4])
-		m[id] = revertEntry{kind: kind, name: sig}
+	m := make(map[[4]byte]revertEntry, len(revertTable)+len(oracleRevertTable))
+	for _, table := range []map[string]RevertKind{revertTable, oracleRevertTable} {
+		for sig, kind := range table {
+			var id [4]byte
+			copy(id[:], crypto.Keccak256([]byte(sig))[:4])
+			m[id] = revertEntry{kind: kind, name: sig}
+		}
 	}
 	return m
 }()

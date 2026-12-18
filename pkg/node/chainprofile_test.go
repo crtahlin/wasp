@@ -144,7 +144,11 @@ func TestNewBeeReadsProfileKeys(t *testing.T) {
 		"revealer.SetChain(plan.persist)",
 		"pending = plan.refusal",
 		"redistributionContractAddress := plan.contract",
-		"if plan.startEarlyReveal { b.startRevealer(revealer, o.StopWaitForReveal) } else { revealer = nil }",
+		"if plan.startEarlyReveal { b.startRevealer(revealer, o.StopWaitForReveal)",
+		// #1001: the lane starts after the main Revealer, and its refusal
+		// joins the pending ones raised after both early reveals
+		"lane, laneRefusal, laneErr := b.startJoinEarly(joinEarlyInputs{",
+		"pending = errors.Join(pending, laneRefusal, laneErr) } else { revealer = nil }",
 		"pending: pending,",
 		"chainID: chainID,",
 		"persisted: persistedChain,",
@@ -156,12 +160,18 @@ func TestNewBeeReadsProfileKeys(t *testing.T) {
 		"profile: *profile,",
 		"fallback: o.ChainProfileFallback,",
 		"Persisted:     persistedChain.ChainID",
-		"revealer.SetMinWaitBlockTime(max(o.BlockTime, chainprofile.NetworkBlockTime(networkID)))",
+		"setMinWaitBlockTime(revealer, joinEarlyLane, max(o.BlockTime, chainprofile.NetworkBlockTime(networkID)))",
 		// #903: the round tracker and its keys
 		"storageincentives.NewRevealer(redistributionState, redistributionContract, transactionService, chainBackend, blockTime, plan.roundLength, logger)",
 		"revealer.SetCancelAtRemainingBlocks(profile.StorageIncentives.CancelAtRemainingBlocks)",
 		"roundTracker = newRoundTracker(logger, profile.StorageIncentives, plan.roundLength, chainBackend, blockTime, o.BlockSyncInterval, revealer,",
-		"redistribution.NewRoundReader(transactionService, redistributionContractAddress, abiutil.MustParseABI(chainCfg.RedistributionABI), profile.Contracts.StoragePriceOracle)",
+		"redistribution.NewRoundReader(transactionService, redistributionContractAddress, redistributionABI, profile.Contracts.StoragePriceOracle)",
+		// #1001: redistribution-use-new-contract, its refusal raised with
+		// the others, and the routing of rounds committed before the start
+		"useNewAddr, useNewRefusal := useNewContract(o.JoinEarly, chainID)",
+		"useNew: useNewAddr,",
+		"pending = errors.Join(pending, useNewRefusal)",
+		"routeEarlierRounds(revealer, redistributionContractAddress, earlierRecord(persistedChain.RedistributionAddress, havePersistedChain, chainCfg.RedistributionAddress),",
 		"revealer.UseRoundTracker(roundTracker)",
 		"if pending == nil && !profile.StorageIncentives.Auto {",
 		"pending = roundTracker.CheckAtStart(cctx)",

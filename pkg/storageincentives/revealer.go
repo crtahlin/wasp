@@ -203,6 +203,15 @@ type Revealer struct {
 	owedLogged map[owedKey]struct{}
 
 	metrics revealerMetrics
+
+	// revealTarget, when not nil, gives the contract a round's reveal goes
+	// to: the join-early lane's owed-reveal routing (#1001). Set before
+	// the revealer runs.
+	revealTarget func(round uint64) redistribution.Contract
+	// roundAddr and mainAddr, when roundAddr is not nil, are the main
+	// play's earlier-contract routing (SetEarlierContract).
+	roundAddr func(round uint64) common.Address
+	mainAddr  common.Address
 }
 
 var _ RevealGuard = (*Revealer)(nil)
@@ -251,6 +260,97 @@ func NewRevealer(
 	state.mtx.Unlock()
 
 	return r
+}
+
+// NewSibling builds a Revealer on another state and contract that shares
+// r's transaction service, backend, block times, round length, block order,
+// startup round length and cancel threshold: the join-early lane's (#1001).
+// The sibling never records the chain state (SetChain is not called), so
+// redistribution_chain keeps the main play's values. Call it after r is
+// set up and before either runs.
+func (r *Revealer) NewSibling(state *RedistributionState, contract redistribution.Contract, logger log.Logger) *Revealer {
+	s := NewRevealer(state, contract, r.txService, r.backend, r.blockTime, 0, logger)
+	s.roundLength = r.roundLength
+	s.stepBlockTime = r.stepBlockTime
+	s.startupLength = r.startupLength
+	s.cancelAtRemaining = r.cancelAtRemaining
+	s.order = r.order
+	return s
+}
+
+// SetRevealTarget sets the function that gives the contract a round's
+// reveal goes to (#1001). Call it before the revealer runs.
+func (r *Revealer) SetRevealTarget(f func(round uint64) redistribution.Contract) {
+	r.revealTarget = f
+}
+
+// SetEarlierContract routes a round committed before this start to the
+// contract it was committed to, when that may differ from r's
+// (redistribution-use-new-contract, #1001): the target of its stored
+// commit transaction, else, for a round with a commit key at the call,
+// record, the contract the persisted chain state named at start. A round
+// committed in this run goes to r's contract,
+// mainAddr. Its claim is skipped (Elsewhere). forAddress builds a contract
+// for an address. Call it before the revealer runs.
+func (r *Revealer) SetEarlierContract(mainAddr, record common.Address, forAddress func(common.Address) redistribution.Contract) {
+	var (
+		mu     sync.Mutex
+		others = make(map[common.Address]redistribution.Contract)
+	)
+	// every round with a commit key at start, revealed or not: a revealed
+	// one's claim is skipped too
+	earlier := make(map[uint64]struct{})
+	r.state.mtx.Lock()
+	for round, rd := range r.state.status.RoundData {
+		if rd.CommitKey != nil {
+			earlier[round] = struct{}{}
+		}
+	}
+	r.state.mtx.Unlock()
+	r.mainAddr = mainAddr
+	r.roundAddr = func(round uint64) common.Address {
+		if tx := r.state.CommitTx(round); tx != (common.Hash{}) {
+			if st, err := r.txService.StoredTransaction(tx); err == nil && st.To != nil {
+				return *st.To
+			}
+		}
+		if _, ok := earlier[round]; ok && record != (common.Address{}) {
+			return record
+		}
+		return mainAddr
+	}
+	r.revealTarget = func(round uint64) redistribution.Contract {
+		addr := r.roundAddr(round)
+		if addr == mainAddr {
+			return r.contract
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if c, ok := others[addr]; ok {
+			return c
+		}
+		c := forAddress(addr)
+		others[addr] = c
+		return c
+	}
+}
+
+// Elsewhere reports whether the round was committed to another contract
+// than the main play's (SetEarlierContract), and which.
+func (r *Revealer) Elsewhere(round uint64) (common.Address, bool) {
+	if r.roundAddr == nil {
+		return common.Address{}, false
+	}
+	addr := r.roundAddr(round)
+	return addr, addr != r.mainAddr
+}
+
+// revealContract is the contract the round's reveal goes to.
+func (r *Revealer) revealContract(round uint64) redistribution.Contract {
+	if r.revealTarget != nil {
+		return r.revealTarget(round)
+	}
+	return r.contract
 }
 
 // State returns the shared redistribution state.
@@ -540,7 +640,13 @@ func (r *Revealer) checkStaleKey(ctx context.Context, round uint64, key []byte) 
 		}
 	}
 
-	err := r.contract.EstimateCommit(ctx, round)
+	// a round from before a restart that changed the main play's contract
+	// is asked where it was committed (SetEarlierContract, #1001)
+	c := r.contract
+	if r.roundAddr != nil {
+		c = r.revealContract(round)
+	}
+	err := c.EstimateCommit(ctx, round)
 	if err != nil {
 		if kind, _ := redistribution.EstimateRevert(err); kind == redistribution.RevertCommitted {
 			r.state.trustKey(round)
@@ -892,7 +998,7 @@ func (r *Revealer) revealStep(ctx context.Context, round uint64) (bool, error) {
 		}
 	}
 
-	txHash, err := r.contract.Reveal(revealCtx, sample.StorageRadius, sample.ReserveSampleHash.Bytes(), key, hook)
+	txHash, err := r.revealContract(round).Reveal(revealCtx, sample.StorageRadius, sample.ReserveSampleHash.Bytes(), key, hook)
 	if errors.Is(err, transaction.ErrEstimateReverted) {
 		return r.revealEstimateReverted(ctx, round, err)
 	}

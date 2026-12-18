@@ -526,3 +526,56 @@ func TestCancelAtRemainingBlocksIsConfigurable(t *testing.T) {
 		t.Fatal("did not act with 10 blocks left and a threshold of 10")
 	}
 }
+
+// commitData is commit(bytes32,uint64) calldata for round.
+func commitData(round uint64) []byte {
+	d := make([]byte, 4+64)
+	copy(d, commitSelector[:])
+	new(big.Int).SetUint64(round).FillBytes(d[4+32:])
+	return d
+}
+
+// TestGuardCancelsStaleLaneCommit: a lottery commit of the round, still
+// pending after the round's commit phase (a stuck join-early lane commit),
+// with the owed main reveal behind it, is cancelled within
+// cancel-at-remaining-blocks, and the reveal is sent again; a lottery
+// commit of a later round, which could still succeed, and a lottery
+// transaction that is not a commit, are never cancelled (#1001, spec
+// section 9, J11). Mutation caught: keeping the lottery exemption for
+// stale commits.
+func TestGuardCancelsStaleLaneCommit(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		data   []byte
+		cancel bool
+	}{
+		{"commit of the round, its phase over", commitData(guardRound), true},
+		{"commit of a later round", commitData(guardRound + 1), false},
+		{"a lottery claim", []byte{0x63, 0xf5, 0xcf, 0x7c}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newGuardFixture(t)
+			f.txs.lottery[blockerHash] = true
+			f.txs.stored[blockerHash].Data = tc.data
+			f.chain.set(func(c *guardChain) { c.balance = f.need(blockerHash) })
+			f.at(cancelAtRemainingBlocks + 1)
+			if calls := f.txs.callList(); len(calls) != 0 {
+				t.Fatalf("acted before cancel-at-remaining-blocks: %v", calls)
+			}
+			f.at(cancelAtRemainingBlocks)
+			calls := f.txs.callList()
+			if !tc.cancel {
+				if len(calls) != 0 {
+					t.Fatalf("cancelled a lottery transaction that may still succeed: %v", calls)
+				}
+				return
+			}
+			want := []string{"cancel " + blockerHash.Hex(), "resend " + revealHash.Hex()}
+			if fmt.Sprint(calls) != fmt.Sprint(want) {
+				t.Fatalf("calls %v, want %v", calls, want)
+			}
+		})
+	}
+}

@@ -51,6 +51,7 @@ var calledFunctions = map[string][]string{
 	ContractStoragePriceOracle: {
 		"currentPrice", "currentRound",
 		"postageStamp", // check 3
+		"isPaused",     // a claim's PriceAlreadyAdjusted() while paused (#1001)
 	},
 }
 

@@ -126,6 +126,7 @@ func TestCalledFunctionsCoverTheCode(t *testing.T) {
 		"redistABI":               {chaincheck.ContractRedistribution},
 		"stakingContractABI":      {chaincheck.ContractStaking},
 		"priceOracleABI":          {chaincheck.ContractStoragePriceOracle},
+		"oraclePausedABI":         {chaincheck.ContractStoragePriceOracle},
 		// roundAt reads currentRound() on Redistribution or the PriceOracle
 		"a": {chaincheck.ContractRedistribution, chaincheck.ContractStoragePriceOracle},
 	}

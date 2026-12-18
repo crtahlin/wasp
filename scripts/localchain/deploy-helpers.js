@@ -11,11 +11,25 @@
 //                             account; prints the deployer address
 //   summarise FILE            addresses and deploy blocks from the deploy's
 //                             localhost_deployed.json
+//   compare-bin ART FULL CODE print whether the artifact's creation bytecode
+//                             has the sha256 FULL of the ABI module v0.9.5
+//                             bin, and whether it does without its CBOR
+//                             metadata trailer (sha256 CODE); both hash the
+//                             0x-prefixed lowercase hex string
+//   deploy-second URL ART DEPLOYED
+//                             deploy the v0.9.5 Redistribution of ART with the
+//                             staking, postage stamp and price oracle of
+//                             DEPLOYED, grant it PRICE_UPDATER_ROLE on the
+//                             oracle and REDISTRIBUTOR_ROLE on staking and the
+//                             postage stamp, set its sample maximum as the
+//                             harness does for the first contract, read every
+//                             role back, and add it to DEPLOYED as
+//                             redistribution_v095 (wasp #1001)
 'use strict';
 const fs = require('fs');
 const path = require('path');
 
-const [cmd, a1, a2] = process.argv.slice(2);
+const [cmd, a1, a2, a3] = process.argv.slice(2);
 
 function patchConfig(url) {
   const file = '/app/hardhat.config.ts';
@@ -55,12 +69,70 @@ function summarise(file) {
   console.log(JSON.stringify(o, null, 2));
 }
 
+function compareBin(art, wantFull, wantCode) {
+  const crypto = require('crypto');
+  const sha = (x) => crypto.createHash('sha256').update(x).digest('hex');
+  const b = JSON.parse(fs.readFileSync(art, 'utf8')).bytecode.toLowerCase();
+  // the creation code without its CBOR metadata trailer, whose last two
+  // bytes give its length: the metadata hashes the compiler input (source
+  // paths, settings), not the code
+  const n = parseInt(b.slice(-4), 16);
+  const code = b.slice(0, b.length - 2 * (n + 2));
+  console.log('same_bytecode_as_abi_module_Redistribution_v095 ' + (sha(b) === wantFull));
+  console.log('same_code_as_abi_module_Redistribution_v095 ' + (sha(code) === wantCode));
+}
+
+// contractAddr finds a contract of the first deploy by a name pattern.
+function contractAddr(d, re) {
+  const k = Object.keys(d.contracts).find((n) => re.test(n));
+  if (!k) throw new Error('no contract matching ' + re + ' in deployed.json');
+  return d.contracts[k].address;
+}
+
+async function deploySecond(url, art, deployedFile) {
+  const { ethers } = require('/app/node_modules/ethers');
+  const p = new ethers.providers.JsonRpcProvider(url);
+  // the deployer, the contracts' admin, through anvil's impersonation: the
+  // test keys were removed before the first deploy
+  const deployer = fs.readFileSync('/out/deployer.txt', 'utf8').trim();
+  await p.send('anvil_impersonateAccount', [deployer]);
+  const admin = p.getSigner(deployer);
+  const a = JSON.parse(fs.readFileSync(art, 'utf8'));
+  const d = JSON.parse(fs.readFileSync(deployedFile, 'utf8'));
+  const staking = contractAddr(d, /^staking$|stake/i);
+  const postage = contractAddr(d, /^postageStamp$|postage/i);
+  const oracle = contractAddr(d, /oracle/i);
+  const c = await new ethers.ContractFactory(a.abi, a.bytecode, admin).deploy(staking, postage, oracle);
+  const receipt = await c.deployTransaction.wait();
+  const roleAbi = [
+    'function grantRole(bytes32 role, address account)',
+    'function hasRole(bytes32 role, address account) view returns (bool)',
+  ];
+  const grants = [
+    [oracle, ethers.utils.id('PRICE_UPDATER_ROLE')],
+    [staking, ethers.utils.id('REDISTRIBUTOR_ROLE')],
+    [postage, ethers.utils.id('REDISTRIBUTOR_ROLE')],
+  ];
+  for (const [target, role] of grants) {
+    const t = new ethers.Contract(target, roleAbi, admin);
+    await (await t.grantRole(role, c.address)).wait();
+    if (!(await t.hasRole(role, c.address))) throw new Error('role ' + role + ' on ' + target + ' not granted');
+  }
+  await (await c.setSampleMaxValue(ethers.constants.MaxUint256)).wait();
+  await p.send('anvil_stopImpersonatingAccount', [deployer]);
+  d.contracts.redistribution_v095 = { address: c.address, block: receipt.blockNumber };
+  fs.writeFileSync(deployedFile, JSON.stringify(d, null, 2) + '\n');
+  console.log('redistribution_v095 ' + c.address + ' block ' + receipt.blockNumber);
+}
+
 (async () => {
   switch (cmd) {
     case 'patch-config': return patchConfig(a1);
     case 'compare-bytecode': return compareBytecode(a1, a2);
     case 'fund': return fund(a1);
     case 'summarise': return summarise(a1);
+    case 'compare-bin': return compareBin(a1, a2, a3);
+    case 'deploy-second': return deploySecond(a1, a2, a3);
     default: throw new Error('unknown command ' + cmd);
   }
 })().catch((e) => {

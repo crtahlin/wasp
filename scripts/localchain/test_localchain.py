@@ -672,6 +672,12 @@ class ProxyTest(unittest.TestCase):
         self.assertIn("error", self.call("eth_call"))
         self.assertEqual(self.call("eth_blockNumber")["result"], hex(500))
 
+    def test_nologs_error_refuses_only_eth_getlogs(self):
+        self.set_mode({"mode": "nologs-error"})
+        self.assertIn("error", self.call("eth_getLogs"))
+        self.assertEqual(self.call("eth_call")["result"], "0x01")
+        self.assertEqual(self.call("eth_blockNumber")["result"], hex(500))
+
     def test_nocall_silent_never_answers(self):
         self.set_mode({"mode": "nocall-silent", "hold": 0.5})
         with self.assertRaises(Exception):

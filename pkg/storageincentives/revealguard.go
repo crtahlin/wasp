@@ -116,7 +116,7 @@ func (r *Revealer) guardOwedReveal(ctx context.Context, round uint64) {
 		return
 	}
 	for _, b := range toCancel {
-		if r.txService.IsLotteryTransaction(b.Hash) {
+		if r.txService.IsLotteryTransaction(b.Hash) && !r.staleCommit(b.Hash, block) {
 			r.logOwed(round, b, notCancellingLottery)
 			return
 		}
@@ -246,3 +246,27 @@ type owedKey struct {
 
 // the node's chain backend lets the node cancel
 var _ cancelBackend = transaction.Backend(nil)
+
+// commitSelector is the selector of commit(bytes32,uint64), the same in
+// both Redistribution ABIs.
+var commitSelector = [4]byte{0x58, 0x38, 0xd6, 0x73}
+
+// staleCommit reports whether a stored transaction is a commit whose
+// round's commit phase has ended at block (#1001). Such a commit can never
+// succeed, so the guard may cancel it like any other blocker; a lottery
+// transaction is otherwise never cancelled. It applies to a main commit
+// and to a join-early lane commit alike: a main commit still pending after
+// its phase owes no reveal (#845), and a lane commit pending into the
+// reveal phase would otherwise hold back the main reveal of its round,
+// which the guard cannot cancel past.
+func (r *Revealer) staleCommit(txHash common.Hash, block uint64) bool {
+	st, err := r.txService.StoredTransaction(txHash)
+	if err != nil || len(st.Data) < 4+64 || [4]byte(st.Data[:4]) != commitSelector {
+		return false
+	}
+	round := new(big.Int).SetBytes(st.Data[4+32 : 4+64])
+	if !round.IsUint64() {
+		return false
+	}
+	return block >= r.revealStart(round.Uint64())
+}
