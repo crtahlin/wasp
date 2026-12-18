@@ -115,8 +115,11 @@ type RevealGuard interface {
 // it, so a round is revealed once. It also gates commits, so that a stop
 // either refuses a commit or sees it in Pending.
 type Revealer struct {
-	state     *RedistributionState
-	contract  redistribution.Contract
+	state *RedistributionState
+	// contracts are the redistribution contract versions (#947): a commit
+	// of round r goes to ForRound(r), a reveal to the contract its commit
+	// went to (revealContract).
+	contracts redistribution.Contracts
 	txService transaction.Service
 	backend   RevealBackend
 	blockTime func() time.Duration
@@ -203,6 +206,12 @@ type Revealer struct {
 	owedLogged map[owedKey]struct{}
 
 	metrics revealerMetrics
+
+	// revealTarget, when not nil, gives the contract a round's reveal goes
+	// to: the join-early drain's routing (#1008). Set before
+	// the revealer runs. Without it the main play's owed-reveal rule
+	// applies (roundAddress).
+	revealTarget func(round uint64) redistribution.Contract
 }
 
 var _ RevealGuard = (*Revealer)(nil)
@@ -210,7 +219,7 @@ var _ RevealGuard = (*Revealer)(nil)
 // NewRevealer builds the node's Revealer on the shared state.
 func NewRevealer(
 	state *RedistributionState,
-	contract redistribution.Contract,
+	contracts redistribution.Contracts,
 	txService transaction.Service,
 	backend RevealBackend,
 	blockTime func() time.Duration,
@@ -220,7 +229,7 @@ func NewRevealer(
 	fixed := blocksPerRound
 	r := &Revealer{
 		state:             state,
-		contract:          contract,
+		contracts:         contracts,
 		txService:         txService,
 		backend:           backend,
 		blockTime:         blockTime,
@@ -251,6 +260,71 @@ func NewRevealer(
 	state.mtx.Unlock()
 
 	return r
+}
+
+// NewSibling builds a Revealer on another state and contract that shares
+// r's transaction service, backend, block times, round length, block order,
+// startup round length and cancel threshold: the join-early drain's (#1008).
+// The sibling never records the chain state (SetChain is not called), so
+// redistribution_chain keeps the main play's values. Call it after r is
+// set up and before either runs.
+func (r *Revealer) NewSibling(state *RedistributionState, contract redistribution.Contract, logger log.Logger) *Revealer {
+	s := NewRevealer(state, redistribution.Single(contract), r.txService, r.backend, r.blockTime, 0, logger)
+	s.roundLength = r.roundLength
+	s.stepBlockTime = r.stepBlockTime
+	s.startupLength = r.startupLength
+	s.cancelAtRemaining = r.cancelAtRemaining
+	s.order = r.order
+	return s
+}
+
+// SetRevealTarget sets the function that gives the contract a round's
+// reveal goes to (#1001). Call it before the revealer runs.
+func (r *Revealer) SetRevealTarget(f func(round uint64) redistribution.Contract) {
+	r.revealTarget = f
+}
+
+// roundAddress is the contract a round's commit went to, which its
+// reveal, winner check and claim go to: the owed-reveal rule of the #945
+// spec, section 2 (#947).
+//  1. The target of the round's newest stored commit transaction
+//     (CommitTx), listed or not: exact for every commit by v0.1.6-rc.1 or
+//     later, including one made by another build or before a restart into
+//     or out of the removed redistribution-use-new-contract (#1001).
+//  2. Without CommitTx and without CommitConfirmed, version 0: such a key
+//     was stored either by a build before v0.1.6-rc.1, which knows only
+//     version 0, or by a commit that stopped before its broadcast, whose
+//     reveal can at worst revert.
+//  3. When CommitTx is set but its stored transaction cannot be read, or
+//     CommitConfirmed is set, the contract the persisted chain record
+//     names, which recordChain writes before every commit; without a
+//     record, ForRound(round) when CommitConfirmed, else version 0.
+func (r *Revealer) roundAddress(round uint64) common.Address {
+	confirmed := r.state.CommitConfirmed(round)
+	if tx := r.state.CommitTx(round); tx != (common.Hash{}) {
+		if st, err := r.txService.StoredTransaction(tx); err == nil && st.To != nil {
+			return *st.To
+		}
+	} else if !confirmed {
+		return r.contracts.Version0()
+	}
+	if cs, ok, err := LoadChainState(r.state.stateStore); err == nil && ok && cs.RedistributionAddress != (common.Address{}) {
+		return cs.RedistributionAddress
+	}
+	if confirmed {
+		return r.contracts.AddressForRound(round)
+	}
+	return r.contracts.Version0()
+}
+
+// revealContract is the contract the round's reveal goes to: the
+// join-early drain's routing when set (#1008), otherwise the contract of
+// the round's commit (roundAddress).
+func (r *Revealer) revealContract(round uint64) redistribution.Contract {
+	if r.revealTarget != nil {
+		return r.revealTarget(round)
+	}
+	return r.contracts.ForAddress(r.roundAddress(round))
 }
 
 // State returns the shared redistribution state.
@@ -442,14 +516,19 @@ func (r *Revealer) claimEnd(round uint64) uint64 {
 	return (round + 1) * r.length(round)
 }
 
-// recordChain persists the chain state before a commit when it differs
-// from what is stored. The caller holds commitGate. Without a chain set
+// recordChain persists the chain state before a commit of round when it
+// differs from what is stored, with the address of the contract that
+// commit goes to (#947), so the record names the newest commit's
+// contract. The caller holds commitGate. Without a chain set
 // (SetChain) there is nothing to record; with one and no round length
 // (auto, not learned) the commit is refused. An entry that cannot be read
 // counts as none and is overwritten, as the node ignored it at start.
-func (r *Revealer) recordChain() error {
+func (r *Revealer) recordChain(round uint64) error {
 	if !r.chainSet {
 		return nil
+	}
+	if addr := r.contracts.AddressForRound(round); addr != (common.Address{}) {
+		r.chain.RedistributionAddress = addr
 	}
 	if r.chain.RoundLength == 0 {
 		return errRoundLengthUnknown
@@ -491,7 +570,7 @@ func (r *Revealer) beginCommit(round uint64, key, anchor []byte) error {
 	// The round length, chain and contract are persisted before the commit
 	// key: a commit is made only when the early reveal after a restart will
 	// know what it was made with (spec section 5.3).
-	if err := r.recordChain(); err != nil {
+	if err := r.recordChain(round); err != nil {
 		return fmt.Errorf("not committing: %w", err)
 	}
 	if err := r.state.setCommitKey(round, key, anchor); err != nil {
@@ -540,7 +619,8 @@ func (r *Revealer) checkStaleKey(ctx context.Context, round uint64, key []byte) 
 		}
 	}
 
-	err := r.contract.EstimateCommit(ctx, round)
+	// the contract the round's commit went to is asked (#947, #1001)
+	err := r.revealContract(round).EstimateCommit(ctx, round)
 	if err != nil {
 		if kind, _ := redistribution.EstimateRevert(err); kind == redistribution.RevertCommitted {
 			r.state.trustKey(round)
@@ -892,7 +972,7 @@ func (r *Revealer) revealStep(ctx context.Context, round uint64) (bool, error) {
 		}
 	}
 
-	txHash, err := r.contract.Reveal(revealCtx, sample.StorageRadius, sample.ReserveSampleHash.Bytes(), key, hook)
+	txHash, err := r.revealContract(round).Reveal(revealCtx, sample.StorageRadius, sample.ReserveSampleHash.Bytes(), key, hook)
 	if errors.Is(err, transaction.ErrEstimateReverted) {
 		return r.revealEstimateReverted(ctx, round, err)
 	}

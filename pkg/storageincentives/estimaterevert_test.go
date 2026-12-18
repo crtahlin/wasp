@@ -18,12 +18,14 @@ import (
 	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
+	chaincfg "github.com/ethersphere/bee/v2/pkg/config"
 	"github.com/ethersphere/bee/v2/pkg/log"
 	contractmock "github.com/ethersphere/bee/v2/pkg/postage/postagecontract/mock"
 	"github.com/ethersphere/bee/v2/pkg/storageincentives/redistribution"
 	"github.com/ethersphere/bee/v2/pkg/storer"
 	"github.com/ethersphere/bee/v2/pkg/swarm"
 	"github.com/ethersphere/bee/v2/pkg/transaction"
+	"github.com/ethersphere/bee/v2/pkg/util/abiutil"
 	"github.com/ethersphere/bee/v2/pkg/util/testutil"
 )
 
@@ -38,12 +40,23 @@ func (estimateRevertError) Error() string    { return "execution reverted" }
 func (estimateRevertError) ErrorCode() int   { return 3 }
 func (e estimateRevertError) ErrorData() any { return e.data }
 
-// contractRevert is the estimate's answer for the contract error name.
+// contractRevert is the estimate's answer for the contract error name. The
+// error must have the same selector in every Redistribution ABI of the
+// mainnet and Sepolia version lists, so a test that uses it holds for
+// every version (#949).
 func contractRevert(t *testing.T, name string) error {
 	t.Helper()
 	e, ok := lotteryABI.Errors[name]
 	if !ok {
 		t.Fatalf("no error %s in the ABI", name)
+	}
+	for _, list := range [][]chaincfg.ContractVersion{chaincfg.Mainnet.RedistributionVersions, chaincfg.Testnet.RedistributionVersions} {
+		for i, v := range list {
+			other, ok := abiutil.MustParseABI(v.ABI).Errors[name]
+			if !ok || other.ID != e.ID {
+				t.Fatalf("error %s differs in version %d of a list", name, i)
+			}
+		}
 	}
 	data := fmt.Sprintf("0x%x", e.ID[:4])
 	if len(e.Inputs) > 0 {
@@ -244,7 +257,7 @@ func claimHarness(t *testing.T, h *lotteryHarness) {
 	sample := storer.RandSample(t, anchor)
 	h.state.SetSampleData(0, SampleData{Anchor1: anchor, ReserveSampleItems: sample.Items, ReserveSampleHash: swarm.NewAddress(make([]byte, swarm.HashSize)), StorageRadius: 1}, 0)
 	h.state.SetHasRevealed(1)
-	h.agent.contract = claimingContract{Contract: h.agent.contract, anchor: anchor}
+	h.agent.contracts = redistribution.Single(claimingContract{Contract: h.agent.contracts.ForRound(1), anchor: anchor})
 	h.agent.batchExpirer = contractmock.New(contractmock.WithExpiresBatchesFunc(func(context.Context) error { return nil }))
 }
 
@@ -324,6 +337,9 @@ func TestEstimateRevertAskedAgain(t *testing.T) {
 		{"commit, CommitRoundNotStarted", commit.String(), ptCommitStart, ptRevealStart, func(t *testing.T) error { t.Helper(); return contractRevert(t, "CommitRoundNotStarted") }},
 		{"claim, NotClaimPhase", "claim", ptClaimStart, ptRoundEnd, func(t *testing.T) error { t.Helper(); return contractRevert(t, "NotClaimPhase") }},
 		{"commit, Pausable: paused", commit.String(), ptCommitStart, ptRevealStart, pausedRevert},
+		// only a claim ends on PriceAlreadyAdjusted(); a commit answered
+		// with its selector is asked again (#1001)
+		{"commit, PriceAlreadyAdjusted", commit.String(), ptCommitStart, ptRevealStart, func(*testing.T) error { return errPriceAlreadyAdjusted }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -341,7 +357,7 @@ func TestEstimateRevertAskedAgain(t *testing.T) {
 				if tc.method == commit.String() {
 					err = h.agent.handleCommit(roundCtx(t), 1)
 				} else {
-					_, err = h.agent.claim(roundCtx(t), 1, redistribution.ChunkInclusionProofs{})
+					_, err = h.agent.claim(roundCtx(t), h.agent.contracts.ForRound(1), 1, redistribution.ChunkInclusionProofs{})
 				}
 				if err != nil {
 					t.Fatalf("%s: %v", tc.method, err)

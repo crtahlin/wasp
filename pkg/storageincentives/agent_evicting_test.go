@@ -181,7 +181,7 @@ func runEvictingAgentCounters(t *testing.T, tc evictingCase) ([]contractCall, ag
 		}
 		agent, err := storageincentives.New(
 			swarm.RandAddress(t),
-			backend, contract, postageContract, stakingContract, reserve,
+			backend, redistribution.Single(contract), postageContract, stakingContract, reserve,
 			func() bool { return tc.fullySynced },
 			func() time.Duration { return 100 * time.Millisecond },
 			storageincentives.StatedRoundTracker(blocksPerRound, nil),

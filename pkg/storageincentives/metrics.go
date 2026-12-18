@@ -60,6 +60,11 @@ type metrics struct {
 	// of the chain that a commit check found, once per round and kind
 	// (#933).
 	StaleRoundData *prometheus.CounterVec
+	// ClaimPriceAdjusted counts claims not sent because the shared
+	// PriceOracle answered PriceAlreadyAdjusted(), by contract: "current"
+	// for the main play (#1001); the join-early lane's "early" went with
+	// the lane (#1008).
+	ClaimPriceAdjusted *prometheus.CounterVec
 
 	// Counts persisted in the state store across restarts (#725): a stop
 	// knows its outcome only after /metrics is gone.
@@ -108,6 +113,12 @@ func newMetrics() metrics {
 			Name:      "stale_round_data_total",
 			Help:      "Rounds in which the commit check found stored round data that does not match the contract's round anchor, once per round and kind: sample (a sample taken against another anchor, not committed), sample_unverified (a sample from before a restart or step back whose anchor could not be read, not committed), commit_key (a commit key made against another anchor with no commit on chain, removed), commit_key_kept (such a key kept because its commit may be on chain) (wasp #933).",
 		}, []string{"kind"}),
+		ClaimPriceAdjusted: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: m.Namespace,
+			Subsystem: subsystem,
+			Name:      "claim_price_adjusted_total",
+			Help:      "Claims not sent because the shared PriceOracle answered PriceAlreadyAdjusted(): a claim on another contract took the round's price adjustment, by contract (current; wasp #1001).",
+		}, []string{"contract"}),
 		SkippedWhileEvicting: prometheus.NewCounter(prometheus.CounterOpts{
 			Namespace: m.Namespace,
 			Subsystem: subsystem,

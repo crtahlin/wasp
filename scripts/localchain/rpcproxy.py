@@ -18,6 +18,9 @@ CONTROL is a JSON file read again whenever it changes:
   {"mode": "nocall-silent", "hold": S}
                                       eth_call gets no answer for S seconds
                                       (default 60), then the connection closes
+  {"mode": "nologs-error"}            eth_getLogs answers with an error;
+                                      every other method is forwarded (wasp
+                                      #1001)
 
 Every eth_sendRawTransaction passed on, in any mode, is written to LOG as
 one line: "<unix time> sent" with the transaction hash the upstream
@@ -262,6 +265,9 @@ class Proxy:
         if mode == "nocall-error" and m == "eth_call":
             self.log.write(f"{time.time():.3f} refused eth_call\n")
             return error(req.get("id"), "localchain proxy: eth_call refused", -32603)
+        if mode == "nologs-error" and m == "eth_getLogs":
+            self.log.write(f"{time.time():.3f} refused eth_getLogs\n")
+            return error(req.get("id"), "localchain proxy: eth_getLogs refused", -32603)
         if mode == "nocall-silent" and m == "eth_call":
             self.log.write(f"{time.time():.3f} held eth_call\n")
             time.sleep(float(ctl.get("hold", 60)))

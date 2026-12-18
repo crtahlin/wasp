@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"math/big"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -30,6 +31,7 @@ import (
 	"github.com/ethersphere/bee/v2/pkg/transaction"
 	transactionmock "github.com/ethersphere/bee/v2/pkg/transaction/mock"
 	"github.com/ethersphere/bee/v2/pkg/util/testutil"
+	"github.com/prometheus/client_golang/prometheus"
 )
 
 func TestAgent(t *testing.T) {
@@ -532,7 +534,7 @@ func createServiceWithTracker(
 	return storageincentives.New(
 		addr,
 		backend,
-		contract,
+		redistribution.Single(contract),
 		postageContract,
 		stakingContract,
 		reserve,
@@ -553,7 +555,7 @@ func newRevealer(store storage.StateStorer, contract redistribution.Contract, tx
 	if err != nil {
 		return nil, err
 	}
-	return storageincentives.NewRevealer(state, contract, txService, backend, blockTime, blocksPerRound, log.Noop), nil
+	return storageincentives.NewRevealer(state, redistribution.Single(contract), txService, backend, blockTime, blocksPerRound, log.Noop), nil
 }
 
 // revealBackend gives an agent test's chain backend the nonce read the
@@ -808,6 +810,64 @@ func TestAgentReserveProofModeRouting(t *testing.T) {
 
 		if classicRes.Hash.Equal(windowedRes.Hash) {
 			t.Fatal("classic and windowed produced the same sample hash; the agent did not route by reserve-proof-mode")
+		}
+	})
+}
+
+// TestSettingOffNoLane: with the join-early setting off and no lane round
+// in the state, the node builds no lane (pkg/node TestSettingOffNoLane),
+// and the agent built without one plays full rounds as main does: the
+// commit, reveal and claim order of TestAgent, every contract call on the
+// one contract, and no join-early metric (#1001, spec section 11).
+// Mutation caught: registering the lane's handlers or metrics without a
+// lane.
+func TestSettingOffNoLane(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		wait := make(chan struct{}, 1)
+		backend := &mockchainBackend{limit: 144, limitCallback: func() {
+			select {
+			case wait <- struct{}{}:
+			default:
+			}
+		}, incrementBy: 1, block: 12, balance: big.NewInt(4_000_000_000)}
+		contract := &mockContract{t: t, expectedRadius: 9, isWinner: true, salt: []byte{1}}
+		service, err := createService(t, swarm.RandAddress(t), backend, contract, 12, 8, 1, storer.ReserveProofModeClassic)
+		if err != nil {
+			t.Fatal(err)
+		}
+		testutil.CleanupCloser(t, service)
+		<-wait
+		synctest.Wait()
+
+		calls := contract.getCalls()
+		if contract.countCalls(commitCall) == 0 || contract.countCalls(revealCall) == 0 {
+			t.Fatalf("no full round played: %v", calls)
+		}
+		prev := calls[0]
+		for _, c := range calls[1:] {
+			switch c {
+			case revealCall:
+				if prev != commitCall {
+					t.Fatalf("reveal after %s, want after commit: %v", prev, calls)
+				}
+			case isWinnerCall:
+				if prev != revealCall {
+					t.Fatalf("winner check after %s, want after reveal: %v", prev, calls)
+				}
+			}
+			prev = c
+		}
+		for _, m := range service.Metrics() {
+			desc := make(chan *prometheus.Desc, 16)
+			m.Describe(desc)
+			close(desc)
+			for d := range desc {
+				if strings.Contains(d.String(), "early_contract") {
+					t.Fatalf("join-early metric registered without a lane: %s", d)
+				}
+			}
 		}
 	})
 }

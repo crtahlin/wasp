@@ -51,8 +51,10 @@ func TestIsLotteryTransaction(t *testing.T) {
 
 	h := newHarness(t, harnessConfig{healthy: 1})
 	contract := common.HexToAddress("0xc0ffee")
+	// the second listed redistribution contract (#947)
+	contract2 := common.HexToAddress("0xc0ffef")
 	other := common.HexToAddress("0x1234")
-	h.svc.SetLotteryContract(contract)
+	h.svc.SetLotteryContracts(contract, contract2)
 
 	send := func(to common.Address, description string, selfReplacing bool) common.Hash {
 		t.Helper()
@@ -70,6 +72,7 @@ func TestIsLotteryTransaction(t *testing.T) {
 		lottery bool
 	}{
 		{"to the contract, unmarked, as an older build stores it", send(contract, "withdraw", false), true},
+		{"to the second listed contract, unmarked", send(contract2, "withdraw", false), true},
 		{"marked self-replacing", send(other, "something", true), true},
 		{"described as a commit", send(other, "commit transaction", false), true},
 		{"described as a claim", send(other, "claim win transaction", false), true},

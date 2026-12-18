@@ -43,7 +43,12 @@ const (
 	ptClaimBlocks    = ptRoundEnd - ptClaimStart
 )
 
-var lotteryABI = abiutil.MustParseABI(chaincfg.Testnet.RedistributionABI)
+// lotteryABI is version 0 of the Sepolia list, the v0.9.3-rc5 ABI. The
+// lottery tests here hold for every listed version: the functions wasp
+// calls are the same in all of them (TestLotteryCallsSameInEveryVersion
+// in the redistribution package), and the errors these tests revert with
+// are in all of them, which contractRevert checks per name (#949).
+var lotteryABI = abiutil.MustParseABI(chaincfg.Testnet.RedistributionVersions[0].ABI)
 
 // roundCtx bounds a test's commit, reveal or claim to the rest of the
 // round, so a send that never returns fails the test with a message
@@ -324,11 +329,11 @@ func newLotteryHarnessGas(t *testing.T, block, gasLimit uint64) *lotteryHarness 
 	if err != nil {
 		t.Fatal(err)
 	}
-	revealer := NewRevealer(state, contract, svc, c.chain, func() time.Duration { return testBlockTime }, ptBlocksPerRound, log.Noop)
+	revealer := NewRevealer(state, redistribution.Single(contract), svc, c.chain, func() time.Duration { return testBlockTime }, ptBlocksPerRound, log.Noop)
 	return &lotteryHarness{
 		chain: c,
 		state: state,
-		agent: &Agent{logger: log.Noop, metrics: newMetrics(), backend: c.backend(), contract: contract, revealer: revealer, state: state, overlay: swarm.RandAddress(t), rounds: StatedRoundTracker(ptBlocksPerRound, nil)},
+		agent: &Agent{logger: log.Noop, metrics: newMetrics(), backend: c.backend(), contracts: redistribution.Single(contract), revealer: revealer, state: state, overlay: swarm.RandAddress(t), rounds: StatedRoundTracker(ptBlocksPerRound, nil)},
 	}
 }
 
@@ -407,7 +412,7 @@ func TestClaimReplacedWithinPhase(t *testing.T) {
 			}
 		}
 
-		txHash, err := h.agent.claim(roundCtx(t), 1, redistribution.ChunkInclusionProofs{})
+		txHash, err := h.agent.claim(roundCtx(t), h.agent.contracts.ForRound(1), 1, redistribution.ChunkInclusionProofs{})
 		returnedAt := h.chain.chain.block()
 		if err != nil {
 			t.Fatalf("claim: %v", err)

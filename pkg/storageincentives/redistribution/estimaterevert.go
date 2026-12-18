@@ -34,6 +34,10 @@ const (
 	RevertClaimed
 	// RevertRevealed: AlreadyRevealed(), the node's reveal is on chain.
 	RevertRevealed
+	// RevertPriceAdjusted: the PriceOracle's PriceAlreadyAdjusted(), a
+	// claim on another contract sharing the oracle adjusted the price this
+	// round; a claim here reverts for the rest of the round (#1001).
+	RevertPriceAdjusted
 )
 
 func (k RevertKind) String() string {
@@ -48,15 +52,22 @@ func (k RevertKind) String() string {
 		return "claimed"
 	case RevertRevealed:
 		return "revealed"
+	case RevertPriceAdjusted:
+		return "price-adjusted"
 	}
 	return "unknown"
 }
 
-// revertTable classifies every error of the Redistribution contract
-// (Redistribution.sol in ethersphere/bee-localchain:0.9.4, the ABI module
-// v0.9.4) by its signature. It follows the contract source and is checked
-// again with every new contract version; the test fails when the bound ABI
-// has an error this table does not list.
+// revertTable classifies every error of the Redistribution contract by its
+// signature. It holds the union of the errors of every Redistribution ABI
+// in the compiled-in version lists (pkg/config): v0.9.4 and v0.9.3-rc5,
+// and v0.9.5 and v0.9.5-rc1, which have the same errors less OutOfDepth()
+// (#949). A selector is computed from the signature, not from an ABI, so
+// one table serves the contract of every version, and a reveal owed to
+// the old contract after the switch is classified as before it. It
+// follows Redistribution.sol of each version. TestEstimateRevert fails
+// when an ABI in the lists has an error this table does not list, and
+// TestRevertTableNoStaleEntries when an entry is in none of them.
 var revertTable = map[string]RevertKind{
 	// can pass later in the phase (#838, #855)
 	"CommitRoundNotStarted()": RevertRetry,
@@ -65,7 +76,7 @@ var revertTable = map[string]RevertKind{
 	// missed reveal freezes the stake
 	"NotRevealPhase()":          RevertRetry,
 	"NoCommitsReceived()":       RevertRetry,
-	"OutOfDepth()":              RevertRetry,
+	"OutOfDepth()":              RevertRetry, // v0.9.4 and v0.9.3-rc5 only
 	"OutOfDepthReveal(bytes32)": RevertRetry,
 	"NoMatchingCommit()":        RevertRetry,
 	// not raised by commit, reveal or claim
@@ -100,6 +111,16 @@ var revertTable = map[string]RevertKind{
 	"AlreadyRevealed()":  RevertRevealed,
 }
 
+// oracleRevertTable classifies the errors of the PriceOracle that reach a
+// claim's gas estimate unchanged: claim() calls adjustPrice() in
+// winnerSelection(), and PriceAlreadyAdjusted() (0x08a5cb4c) reverts the
+// whole claim once a claim on any contract sharing the oracle adjusted the
+// price in the round (PriceOracle.sol v0.9.5 102-151; wasp #1001). It is
+// kept apart from revertTable, whose test covers the Redistribution ABI.
+var oracleRevertTable = map[string]RevertKind{
+	"PriceAlreadyAdjusted()": RevertPriceAdjusted,
+}
+
 type revertEntry struct {
 	kind RevertKind
 	name string
@@ -107,11 +128,13 @@ type revertEntry struct {
 
 // revertSelectors is revertTable by 4-byte selector.
 var revertSelectors = func() map[[4]byte]revertEntry {
-	m := make(map[[4]byte]revertEntry, len(revertTable))
-	for sig, kind := range revertTable {
-		var id [4]byte
-		copy(id[:], crypto.Keccak256([]byte(sig))[:4])
-		m[id] = revertEntry{kind: kind, name: sig}
+	m := make(map[[4]byte]revertEntry, len(revertTable)+len(oracleRevertTable))
+	for _, table := range []map[string]RevertKind{revertTable, oracleRevertTable} {
+		for sig, kind := range table {
+			var id [4]byte
+			copy(id[:], crypto.Keccak256([]byte(sig))[:4])
+			m[id] = revertEntry{kind: kind, name: sig}
+		}
 	}
 	return m
 }()

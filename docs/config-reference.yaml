@@ -262,6 +262,24 @@
 ## sampling budget, (L - L/2 + L/4 - 2) blocks times the block time (560 s at
 ## 152 blocks of 5 s). Raising it warns closer to a missed round; lowering it
 ## warns on nodes that still finish in time. Nothing the node sends changes.
+## contracts.redistribution and contracts.staking take either address or a
+## versions list (#948), each entry with address, abi and from-round, all
+## required; the list starts at round 0 with strictly increasing rounds. The
+## node plays the entry of each round. A single address, from the file or
+## from redistribution-address or staking-address, replaces version 0 only;
+## the gnosis and sepolia presets carry the compiled-in lists, so they
+## switch at rounds 329983 and 81023 with no change. The abi names are
+## v0.9.4 and v0.9.5; contracts.abi sets the ABI of a one-entry list only
+## and is refused next to a versions list. On chains 100 and 11155111 a
+## list must have the compiled-in length, and a staking list has one entry
+## (#914). A later from-round keeps the node on the old contract after the
+## network switched: its commits earn nothing and an owed reveal can be
+## missed. An earlier one moves it to the new contract before the network:
+## its commits count in no game, and a claim it sends there first can make
+## the real winner's claim on the old contract revert, because both use one
+## storage PriceOracle. A redistribution address equal to a later version's
+## is logged as a warning at start, for the same reason. Details:
+## docs/experiments/redistribution-contract-switch/chain-profile-versions.md.
 # chain-profile: ""
 
 ## enable chequebook
@@ -338,6 +356,18 @@
 ## node playing when auto learns a length they do not fit. A refusal is
 ## raised after any owed reveal has been sent.
 # storage-incentives-phase-check-blocks: 5
+
+## removed with the join-early lane and the two-contract play of
+## v0.1.6-rc.2 (#1001, #1008): no effect. The node plays the contract of each
+## round by itself (#947). Accepted for one release, each with one warning at
+## start, so that a bee.yaml naming them still starts; remove them, the next
+## release refuses them.
+# redistribution-join-early-contract: false
+# redistribution-join-early-watch-blocks: 0
+# redistribution-join-early-precedence-rounds: 4
+# redistribution-join-early-contract-address: ""
+# redistribution-join-early-until-round: 0
+# redistribution-use-new-contract: false
 
 ## wait, on a stop, for a pending storage-lottery reveal (default true).
 ##

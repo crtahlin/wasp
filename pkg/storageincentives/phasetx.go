@@ -32,7 +32,31 @@ var (
 	// errClaimedByOther: a claim was not sent because the contract
 	// answered AlreadyClaimed() (#851).
 	errClaimedByOther = errors.New("round already claimed")
+	// errPriceAdjusted: a claim was not sent because the shared
+	// PriceOracle answered PriceAlreadyAdjusted(): a claim on another
+	// contract took the round's price adjustment (#1001).
+	errPriceAdjusted = errors.New("round's price already adjusted")
 )
+
+// phaseTxOption configures a phaseTx.
+type phaseTxOption func(*phaseTx)
+
+// withOraclePause makes a claim ask c whether the oracle is paused before
+// it ends on PriceAlreadyAdjusted(), when c can tell (#1001).
+func withOraclePause(c redistribution.Contract) phaseTxOption {
+	return func(p *phaseTx) {
+		if r, ok := c.(redistribution.OraclePauseReader); ok {
+			p.oraclePaused = r.OraclePaused
+		}
+	}
+}
+
+// priceAdjustedLine is logged once when a claim is not sent because of
+// errPriceAdjusted.
+const priceAdjustedLine = "round's price already adjusted by a claim on another contract; not claiming here"
+
+// The contract label of ClaimPriceAdjusted.
+const claimContractCurrent = "current"
 
 // stepBackend is the part of the chain backend the phase steps read.
 type stepBackend interface {
@@ -173,6 +197,16 @@ type phaseTx struct {
 
 	revertLog revertLog // the estimate reverts logged in the phase
 
+	// priceAdjustedAt is the block of the first PriceAlreadyAdjusted()
+	// answer to a claim's estimate; the claim ends on a second answer at
+	// another block, which covers a short reorganisation (#1001).
+	priceAdjustedAt   uint64
+	priceAdjustedSeen bool
+	// oraclePaused, if not nil, is asked before a claim ends on
+	// PriceAlreadyAdjusted(): while the oracle is paused, or the read
+	// fails, the revert is not final and the claim is asked again (#1001).
+	oraclePaused func(ctx context.Context) (bool, error)
+
 	block          uint64        // the block of the current step
 	txs            []common.Hash // sent, oldest first
 	sentBlock      uint64        // the block the newest was sent at
@@ -243,7 +277,7 @@ func (p *phaseTx) step(ctx context.Context, block uint64) (bool, error) {
 			p.finish(txHash, err)
 			return true, nil
 		case len(p.txs) == 0 && errors.Is(err, transaction.ErrEstimateReverted):
-			return p.estimateReverted(err)
+			return p.estimateReverted(ctx, err)
 		case len(p.txs) == 0:
 			// nothing was broadcast, for example because the reads
 			// before the signing outlasted the step: send again at the
@@ -338,7 +372,7 @@ func (p *phaseTx) replace(ctx context.Context, newest common.Hash) error {
 // transaction.ErrNotBroadcast; AlreadyCommitted() ends a commit as
 // committed; AlreadyClaimed() ends a claim with errClaimedByOther; any
 // other revert is asked again at the next block.
-func (p *phaseTx) estimateReverted(err error) (bool, error) {
+func (p *phaseTx) estimateReverted(ctx context.Context, err error) (bool, error) {
 	kind, revert := redistribution.EstimateRevert(err)
 	switch {
 	case kind == redistribution.RevertRoundLong:
@@ -365,6 +399,20 @@ func (p *phaseTx) estimateReverted(err error) (bool, error) {
 		return true, nil
 	case kind == redistribution.RevertClaimed && p.name == claim.String():
 		p.finish(common.Hash{}, fmt.Errorf("%w: %w", errClaimedByOther, err))
+		return true, nil
+	case kind == redistribution.RevertPriceAdjusted && p.name == claim.String():
+		if p.oraclePaused != nil {
+			if paused, perr := p.oraclePaused(ctx); perr != nil || paused {
+				p.logger.Debug("claim estimate answers PriceAlreadyAdjusted() while the oracle's pause cannot be ruled out; asking again", "round", p.round, "paused", paused, "error", perr)
+				return false, nil
+			}
+		}
+		if !p.priceAdjustedSeen || p.priceAdjustedAt == p.block {
+			p.priceAdjustedSeen, p.priceAdjustedAt = true, p.block
+			p.logger.Debug("claim estimate answers PriceAlreadyAdjusted(); asking again at the next block", "round", p.round, "block", p.block)
+			return false, nil
+		}
+		p.finish(common.Hash{}, fmt.Errorf("%w: %w", errPriceAdjusted, err))
 		return true, nil
 	}
 	p.revertLog.log(p.logger, p.name, p.round, err)
@@ -462,6 +510,7 @@ func (r *Revealer) sendInPhase(ctx context.Context, name string, round, end uint
 	send func(ctx context.Context, hook transaction.BeforeBroadcastFunc) (common.Hash, error),
 	beforeBroadcast func(txHash common.Hash) error,
 	onConfirmed func() error,
+	opts ...phaseTxOption,
 ) (common.Hash, error) {
 	tx := &phaseTx{
 		name:            name,
@@ -472,6 +521,9 @@ func (r *Revealer) sendInPhase(ctx context.Context, name string, round, end uint
 		send:            send,
 		beforeBroadcast: beforeBroadcast,
 		onConfirmed:     onConfirmed,
+	}
+	for _, o := range opts {
+		o(tx)
 	}
 	endSeen := phaseSteps{
 		backend:   r.backend,

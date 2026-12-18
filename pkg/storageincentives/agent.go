@@ -85,12 +85,14 @@ type Health interface {
 }
 
 type Agent struct {
-	logger                 log.Logger
-	metrics                metrics
-	backend                ChainBackend
-	blockTime              func() time.Duration
-	rounds                 *RoundTracker
-	contract               redistribution.Contract
+	logger    log.Logger
+	metrics   metrics
+	backend   ChainBackend
+	blockTime func() time.Duration
+	rounds    *RoundTracker
+	// contracts are the redistribution contract versions (#947): each
+	// call goes to the contract of the round it belongs to.
+	contracts              redistribution.Contracts
 	batchExpirer           postagecontract.PostageBatchExpirer
 	redistributionStatuser staking.RedistributionStatuser
 	store                  storer.Reserve
@@ -125,6 +127,19 @@ type Agent struct {
 	// sampleBudgetShare is storage-incentives.sample-budget-warning as
 	// float64 bits; 0 is off (#907).
 	sampleBudgetShare atomic.Uint64
+
+	// drain is the Revealer of a reveal owed in the join-early lane's
+	// state left by v0.1.6-rc.2 (#1008); nil when there is none.
+	drain *Revealer
+}
+
+// AgentOption configures an Agent.
+type AgentOption func(*Agent)
+
+// WithDrainRevealer makes RevealPending report the reveal of the
+// join-early drain too (#1008).
+func WithDrainRevealer(rv *Revealer) AgentOption {
+	return func(a *Agent) { a.drain = rv }
 }
 
 // OverlayGate reports whether the overlay staked for the node's address is
@@ -195,7 +210,7 @@ func (a *Agent) warnSampleBudget(round uint64, dur time.Duration) {
 // touch it, because the early reveal may already be reading it.
 func New(overlay swarm.Address,
 	backend ChainBackend,
-	contract redistribution.Contract,
+	contracts redistribution.Contracts,
 	batchExpirer postagecontract.PostageBatchExpirer,
 	redistributionStatuser staking.RedistributionStatuser,
 	store storer.Reserve,
@@ -207,6 +222,7 @@ func New(overlay swarm.Address,
 	health Health,
 	logger log.Logger,
 	reserveProofMode string,
+	opts ...AgentOption,
 ) (*Agent, error) {
 	a := &Agent{
 		overlay:                overlay,
@@ -214,7 +230,7 @@ func New(overlay swarm.Address,
 		backend:                backend,
 		blockTime:              blockTime,
 		logger:                 logger.WithName(loggerName).Register(),
-		contract:               contract,
+		contracts:              contracts,
 		batchExpirer:           batchExpirer,
 		store:                  store,
 		reserveProofMode:       reserveProofMode,
@@ -226,6 +242,9 @@ func New(overlay swarm.Address,
 		chainStateGetter:       chainStateGetter,
 		revealer:               revealer,
 		state:                  revealer.State(),
+	}
+	for _, o := range opts {
+		o(a)
 	}
 	a.setStopCounts()
 	a.metrics.Enabled.Set(1)
@@ -294,7 +313,11 @@ func (a *Agent) start(blockTime func() time.Duration) {
 
 	phaseEvents.On(sample, func(ctx context.Context) {
 		round, _ := a.state.currentRoundAndPhase()
-		isPhasePlayed, err := a.handleSample(ctx, round)
+		var (
+			isPhasePlayed bool
+			err           error
+		)
+		isPhasePlayed, err = a.handleSample(ctx, round)
 		logErr(sample, round, err)
 
 		// Sample handled could potentially take long time, therefore it could overlap with commit
@@ -460,7 +483,9 @@ func (a *Agent) handleCommit(ctx context.Context, round uint64) error {
 		if !a.mayCommit(ctx, round) {
 			return nil
 		}
-		anchor, res := a.readRoundAnchor(ctx, round)
+		// read on the contract the key's commit went to, which for a key
+		// from another build may differ from the round's (#947)
+		anchor, res := a.readRoundAnchorOn(ctx, a.revealer.revealContract(round), round)
 		if res != anchorRead {
 			return nil
 		}
@@ -603,7 +628,12 @@ func (a *Agent) mayCommit(ctx context.Context, round uint64) bool {
 // reports whether the key was removed, so that the round may be committed
 // with the sample; otherwise the round is skipped as before.
 func (a *Agent) settleStaleKey(ctx context.Context, round uint64, key, keyAnchor, contractAnchor []byte) bool {
-	outcome, err := a.revealer.checkStaleKey(ctx, round, key)
+	return a.settleStaleKeyOn(ctx, a.revealer, round, key, keyAnchor, contractAnchor)
+}
+
+// settleStaleKeyOn is settleStaleKey through Revealer rv and its contract.
+func (a *Agent) settleStaleKeyOn(ctx context.Context, rv *Revealer, round uint64, key, keyAnchor, contractAnchor []byte) bool {
+	outcome, err := rv.checkStaleKey(ctx, round, key)
 	switch outcome {
 	case staleKeyPending:
 		a.staleRoundData("commit_key_kept", round, func() {
@@ -653,6 +683,11 @@ const (
 // with ctx at the reveal phase as anchorCancelled, and no commit is sent,
 // as main's commit could not be sent through those endpoints either.
 func (a *Agent) readRoundAnchor(ctx context.Context, round uint64) ([]byte, anchorResult) {
+	return a.readRoundAnchorOn(ctx, a.contracts.ForRound(round), round)
+}
+
+// readRoundAnchorOn is readRoundAnchor on contract c.
+func (a *Agent) readRoundAnchorOn(ctx context.Context, c redistribution.Contract, round uint64) ([]byte, anchorResult) {
 	l := a.rounds.Length()
 	if l == 0 {
 		return nil, anchorUnanswered
@@ -660,11 +695,11 @@ func (a *Agent) readRoundAnchor(ctx context.Context, round uint64) ([]byte, anch
 	block := round * l
 	deadline := block + l/8
 	for attempt := 1; ; attempt++ {
-		anchor, err := a.contract.RoundAnchorAt(ctx, block)
+		anchor, err := c.RoundAnchorAt(ctx, block)
 		if err == nil {
 			return anchor, anchorRead
 		}
-		anchor, errElsewhere := a.contract.RoundAnchorAtElsewhere(ctx, block)
+		anchor, errElsewhere := c.RoundAnchorAtElsewhere(ctx, block)
 		if errElsewhere == nil {
 			return anchor, anchorRead
 		}
@@ -778,8 +813,13 @@ func (a *Agent) transactionService() transaction.Service {
 // warning: an endpoint lagging that long, not an early node, is the likely
 // cause, and the commit can still be mined in the right round.
 func (a *Agent) waitForCommitRound(ctx context.Context, round uint64) (contractRound uint64, send bool, err error) {
+	return a.waitForCommitRoundOn(ctx, a.contracts.ForRound(round), round)
+}
+
+// waitForCommitRoundOn is waitForCommitRound on contract c.
+func (a *Agent) waitForCommitRoundOn(ctx context.Context, c redistribution.Contract, round uint64) (contractRound uint64, send bool, err error) {
 	for attempt := 1; ; attempt++ {
-		contractRound, err = a.contract.CurrentRound(ctx)
+		contractRound, err = c.CurrentRound(ctx)
 		if err != nil || contractRound+1 != round {
 			if err == nil && contractRound == round && attempt > 1 {
 				a.metrics.CommitRoundCaughtUp.Inc()
@@ -851,6 +891,12 @@ func (a *Agent) handleClaim(ctx context.Context, round uint64) error {
 		return nil
 	}
 
+	// the winner check, the claim salt and the claim go to the contract
+	// the round's commit went to, as its reveal does: ForRound(round) for
+	// a commit of this build, the stored commit's target for one made
+	// before a restart (#947, #1001)
+	c := a.contracts.ForAddress(a.revealer.roundAddress(round))
+
 	// not played after a round check disagreed (#903); the reveal was
 	// already sent, which is what protects the stake
 	if !a.rounds.MayPlay(round) {
@@ -868,7 +914,7 @@ func (a *Agent) handleClaim(ctx context.Context, round uint64) error {
 
 	a.metrics.ClaimPhase.Inc()
 
-	isWinner, err := a.isWinner(ctx)
+	isWinner, err := a.isWinnerOn(ctx, c)
 	if err != nil {
 		a.metrics.ErrWinner.Inc()
 		return err
@@ -907,7 +953,7 @@ func (a *Agent) handleClaim(ctx context.Context, round uint64) error {
 		return fmt.Errorf("sample not found")
 	}
 
-	anchor2, err := a.contract.ReserveSalt(ctx)
+	anchor2, err := c.ReserveSalt(ctx)
 	if err != nil {
 		a.logger.Info("failed getting anchor after second reveal", "err", err)
 	}
@@ -925,13 +971,19 @@ func (a *Agent) handleClaim(ctx context.Context, round uint64) error {
 		return nil
 	}
 
-	txHash, err := a.claim(ctx, round, proofs)
+	txHash, err := a.claim(ctx, c, round, proofs)
 	switch {
 	case errors.Is(err, errClaimedByOther):
 		// claim() pays winner.owner whoever sends it (#851); after a
 		// restart in the claim phase the node's own mined claim answers
 		// the same
 		a.logger.Info("round already claimed; the reward goes to the winner whoever sent the claim", "round", round)
+		return nil
+	case errors.Is(err, errPriceAdjusted):
+		// a claim on another contract sharing the PriceOracle took the
+		// round; a claim here reverts for the rest of it (#1001)
+		a.metrics.ClaimPriceAdjusted.WithLabelValues(claimContractCurrent).Inc()
+		a.logger.Info(priceAdjustedLine, "round", round)
 		return nil
 	case errors.Is(err, errRoundLongRevert), errors.Is(err, errNotMinedInPhase), errors.Is(err, errNotSentInPhase):
 		// logged once by the claim loop (#851, #847)
@@ -959,15 +1011,15 @@ func (a *Agent) handleClaim(ctx context.Context, round uint64) error {
 // claim sends the round's claim and replaces it with raised fees within the
 // claim phase, like the reveal, until one of its transactions is mined
 // (#796).
-func (a *Agent) claim(ctx context.Context, round uint64, proofs redistribution.ChunkInclusionProofs) (common.Hash, error) {
+func (a *Agent) claim(ctx context.Context, c redistribution.Contract, round uint64, proofs redistribution.ChunkInclusionProofs) (common.Hash, error) {
 	r := a.revealer
 	return r.sendInPhase(ctx, "claim", round, r.claimEnd(round),
 		func(ctx context.Context, hook transaction.BeforeBroadcastFunc) (common.Hash, error) {
-			return a.contract.Claim(ctx, proofs, hook)
-		}, nil, nil)
+			return c.Claim(ctx, proofs, hook)
+		}, nil, nil, withOraclePause(c))
 }
 
-// isWinner asks the contract whether the node won the round. An error that
+// isWinnerOn asks contract c whether the node won the round. An error that
 // may pass a block later (redistribution.WinnerCheckRetryable), such as the
 // NotClaimPhase() revert of a call that lands on the last reveal block, is
 // asked again after one block time, up to winnerCheckAttempts calls, instead
@@ -975,9 +1027,9 @@ func (a *Agent) claim(ctx context.Context, round uint64, proofs redistribution.C
 // returned at once. Any other error is returned at once. When every attempt
 // fails, or the phase ends first, the last error is returned with one
 // warning; the caller counts it once.
-func (a *Agent) isWinner(ctx context.Context) (bool, error) {
+func (a *Agent) isWinnerOn(ctx context.Context, c redistribution.Contract) (bool, error) {
 	for attempt := 1; ; attempt++ {
-		won, err := a.contract.IsWinner(ctx)
+		won, err := c.IsWinner(ctx)
 		if err == nil {
 			if attempt > 1 {
 				a.metrics.WinnerCheckRecovered.Inc()
@@ -1013,9 +1065,18 @@ func (a *Agent) isWinner(ctx context.Context) (bool, error) {
 // or the phase ends first, the round is skipped with one warning and counted
 // as a play check error. A false answer is the contract's answer and is never
 // asked again; any other error is returned as before.
-func (a *Agent) isPlaying(ctx context.Context, depth uint8) (bool, error) {
+//
+// round is the round whose claim phase the check runs in: it prepares the
+// commit of round+1, so it asks that round's contract, ForRound(round+1),
+// as Bee v2.8.4 does (#947).
+func (a *Agent) isPlaying(ctx context.Context, round uint64, depth uint8) (bool, error) {
+	return a.isPlayingOn(ctx, a.contracts.ForRound(round+1), depth)
+}
+
+// isPlayingOn is isPlaying on contract c.
+func (a *Agent) isPlayingOn(ctx context.Context, c redistribution.Contract, depth uint8) (bool, error) {
 	for attempt := 1; ; attempt++ {
-		playing, err := a.contract.IsPlaying(ctx, depth)
+		playing, err := c.IsPlaying(ctx, depth)
 		if err == nil {
 			if attempt > 1 {
 				a.metrics.PlayCheckRecovered.Inc()
@@ -1096,7 +1157,7 @@ func (a *Agent) handleSample(ctx context.Context, round uint64) (bool, error) {
 		return false, nil
 	}
 
-	isPlaying, err := a.isPlaying(ctx, committedDepth)
+	isPlaying, err := a.isPlaying(ctx, round, committedDepth)
 	if err != nil {
 		a.metrics.ErrCheckIsPlaying.Inc()
 		return false, err
@@ -1139,7 +1200,7 @@ func (a *Agent) handleSample(ctx context.Context, round uint64) (bool, error) {
 	}
 
 	now := time.Now()
-	sample, err := a.makeSample(ctx, committedDepth)
+	sample, err := a.makeSample(ctx, round, committedDepth)
 	if errors.Is(err, errBlockOrder) {
 		// logged and counted once by minBatchBalance
 		return false, nil
@@ -1228,8 +1289,13 @@ func (a *Agent) reserveSampleAndHash(ctx context.Context, anchor []byte, depth u
 	return res, err
 }
 
-func (a *Agent) makeSample(ctx context.Context, committedDepth uint8) (SampleData, error) {
-	salt, err := a.contract.ReserveSalt(ctx)
+func (a *Agent) makeSample(ctx context.Context, round uint64, committedDepth uint8) (SampleData, error) {
+	return a.makeSampleOn(ctx, a.contracts.ForRound(round+1), committedDepth)
+}
+
+// makeSampleOn is makeSample with the anchor of contract c.
+func (a *Agent) makeSampleOn(ctx context.Context, c redistribution.Contract, committedDepth uint8) (SampleData, error) {
+	salt, err := c.ReserveSalt(ctx)
 	if err != nil {
 		return SampleData{}, err
 	}
@@ -1332,7 +1398,7 @@ func (a *Agent) commit(ctx context.Context, sample SampleData, round uint64) err
 	r := a.revealer
 	txHash, err := r.sendInPhase(ctx, "commit", round, r.revealStart(round),
 		func(ctx context.Context, hook transaction.BeforeBroadcastFunc) (common.Hash, error) {
-			return a.contract.Commit(ctx, obfuscatedHash, round, hook)
+			return a.contracts.ForRound(round).Commit(ctx, obfuscatedHash, round, hook)
 		},
 		func(txHash common.Hash) error {
 			return a.state.SetCommitTx(round, txHash)
@@ -1396,6 +1462,11 @@ func (a *Agent) Status() (*Status, error) {
 // miss it.
 func (a *Agent) RevealPending() (pending bool, safeToRestartAfterBlock uint64) {
 	_, deadline, ok := a.revealer.Pending()
+	if a.drain != nil {
+		if _, d, drainOK := a.drain.Pending(); drainOK && (!ok || d > deadline) {
+			deadline, ok = d, true
+		}
+	}
 	if !ok {
 		return false, 0
 	}

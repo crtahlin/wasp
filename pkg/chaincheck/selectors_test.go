@@ -126,6 +126,7 @@ func TestCalledFunctionsCoverTheCode(t *testing.T) {
 		"redistABI":               {chaincheck.ContractRedistribution},
 		"stakingContractABI":      {chaincheck.ContractStaking},
 		"priceOracleABI":          {chaincheck.ContractStoragePriceOracle},
+		"oraclePausedABI":         {chaincheck.ContractStoragePriceOracle},
 		// roundAt reads currentRound() on Redistribution or the PriceOracle
 		"a": {chaincheck.ContractRedistribution, chaincheck.ContractStoragePriceOracle},
 	}
@@ -135,7 +136,7 @@ func TestCalledFunctionsCoverTheCode(t *testing.T) {
 	// names are covered
 	nonLiteral := map[string]string{
 		"postage/postagecontract/contract.go: c.postageStampContractABI.Pack(propertyName)": "getProperty: its callers pass literal names, which this test reads from the getProperty calls",
-		"storageincentives/redistribution/roundreads.go: r.redistABI.Pack(phase.method())":  "the three phase functions, currentPhaseCommit, currentPhaseReveal and currentPhaseClaim, are listed for Redistribution",
+		"storageincentives/redistribution/roundreads.go: redistABI.Pack(phase.method())":    "the three phase functions, currentPhaseCommit, currentPhaseReveal and currentPhaseClaim, are listed for Redistribution",
 	}
 	nonLiteralSeen := map[string]bool{}
 

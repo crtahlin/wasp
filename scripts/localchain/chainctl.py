@@ -33,6 +33,11 @@ both through anvil impersonation, so no private key is read or written.
   chainctl.py save URL FILE              dump the state for a later step back
   chainctl.py blocktime URL SECONDS      mine a block every SECONDS from now
                                          on (evm_setIntervalMining)
+  chainctl.py profile DEPLOYED ROUND BLOCK_TIME L OUT
+                                         write a chain profile file whose
+                                         redistribution versions list
+                                         switches to the second contract at
+                                         ROUND (wasp #948); URL is not used
 """
 import gzip
 import json
@@ -430,12 +435,78 @@ def blocktime(url, seconds):
     print(f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} block time {seconds} s from head {before} at {time.time():.3f}")
 
 
+CHAIN_ID = 12345  # anvil --chain-id in localchain.sh
+
+
+def profile_yaml(deployed, switch_round, block_time, length):
+    """A chain profile file (wasp #948) for the local test chain: no base,
+    every contract of deployed.json, and the redistribution contract as a
+    versions list, the first contract (ABI v0.9.4) from round 0 and the
+    second (redistribution_v095, ABI v0.9.5) from switch_round. It states
+    the round length, and for a reveal phase of 20 blocks or less a reveal
+    guard cancel-at-remaining-blocks that fits it: 10, or L/4 - 1 when
+    that is smaller, but at least 5."""
+    c = deployed["contracts"]
+    if "redistribution_v095" not in c:
+        raise ValueError("deployed.json has no redistribution_v095: deploy with LC_SECOND_REDISTRIBUTION=v0.9.5")
+    if switch_round < 1:
+        raise ValueError("the switch round must be at least 1")
+    lines = [
+        "# Written by scripts/localchain (wasp #948): the redistribution",
+        f"# contract switches to the second one at round {switch_round}.",
+        "name: localchain",
+        f"chain-id: {CHAIN_ID}",
+        "block-time:",
+        f"  fallback: {block_time:g}s",
+        "randomness: beacon",
+        "contracts:",
+        "  postage-stamp:",
+        f"    address: \"{c['postageStamp']['address']}\"",
+        f"    deploy-block: {int(c['postageStamp']['block'])}",
+        "  redistribution:",
+        "    versions:",
+        f"      - address: \"{c['redistribution']['address']}\"",
+        "        abi: v0.9.4",
+        "        from-round: 0",
+        f"      - address: \"{c['redistribution_v095']['address']}\"",
+        "        abi: v0.9.5",
+        f"        from-round: {switch_round}",
+        "  staking:",
+        f"    address: \"{c['staking']['address']}\"",
+        "tokens:",
+        "  swarm:",
+        f"    address: \"{c['bzzToken']['address']}\"",
+        "storage-incentives:",
+        f"  blocks-per-round: {length}",
+    ]
+    if length // 4 <= 20:
+        # it must be above 4 and below L/4 (pkg/storageincentives
+        # ValidateRoundCounts); 10 for 76-block rounds
+        cancel = max(5, min(10, length // 4 - 1))
+        lines += ["  reveal-guard:", f"    cancel-at-remaining-blocks: {cancel}"]
+    lines += ["postage:", "  snapshot: off"]
+    return "\n".join(lines) + "\n"
+
+
 def main(argv):
     if len(argv) < 3:
         print(__doc__)
         return 2
     cmd, url = argv[1], argv[2]
     a = argv[3:]
+    if cmd == "profile":
+        # chainctl.py profile DEPLOYED ROUND BLOCK_TIME L OUT: no URL
+        a = argv[2:]
+        try:
+            text = profile_yaml(json.load(open(a[0])), int(a[1]), float(a[2]), int(a[3]))
+        except ValueError as e:
+            print(f"profile: {e}", file=sys.stderr)
+            return 2
+        tmp = a[4] + ".tmp"
+        with open(tmp, "w") as f:
+            f.write(text)
+        os.replace(tmp, a[4])
+        return 0
     if cmd == "head":
         n = head(url)
         if not a:

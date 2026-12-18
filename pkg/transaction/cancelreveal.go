@@ -19,12 +19,13 @@ import (
 // lottery transaction.
 var lotteryDescriptions = []string{"commit transaction", "reveal transaction", "claim win transaction"}
 
-// SetLotteryContract implements Service.
-func (t *transactionService) SetLotteryContract(address common.Address) {
-	t.lotteryContract.Store(&address)
+// SetLotteryContracts implements Service.
+func (t *transactionService) SetLotteryContracts(addresses ...common.Address) {
+	addrs := append([]common.Address(nil), addresses...)
+	t.lotteryContracts.Store(&addrs)
 }
 
-// IsLotteryTransaction implements Service. A transaction to the
+// IsLotteryTransaction implements Service. A transaction to any listed
 // redistribution contract is a lottery transaction whatever its marks say,
 // because a transaction stored by an earlier build carries no
 // SelfReplacing flag; a transaction marked SelfReplacing, or described as a
@@ -35,8 +36,12 @@ func (t *transactionService) IsLotteryTransaction(txHash common.Hash) bool {
 	if err != nil {
 		return true
 	}
-	if addr := t.lotteryContract.Load(); addr != nil && stored.To != nil && *stored.To == *addr {
-		return true
+	if addrs := t.lotteryContracts.Load(); addrs != nil && stored.To != nil {
+		for _, addr := range *addrs {
+			if *stored.To == addr {
+				return true
+			}
+		}
 	}
 	if stored.SelfReplacing {
 		return true

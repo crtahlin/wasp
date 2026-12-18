@@ -715,7 +715,7 @@ func createRedistributionAgentService(
 	stakingContract := mock2.New(mock2.WithIsFrozen(func(context.Context, uint64) (bool, error) {
 		return true, nil
 	}))
-	contract := &mockContract{}
+	contract := redistribution.Single(&mockContract{})
 
 	state, err := storageincentives.NewRedistributionState(log.Noop, common.Address{}, storer, erc20Service, tranService)
 	if err != nil {

@@ -78,9 +78,28 @@ type StartOptions struct {
 	// against an endpoint that falls behind again in between.
 	MaxHeadAge time.Duration
 	// Now is the clock for MaxHeadAge; nil is time.Now.
-	Now      func() time.Time
-	Logger   log.Logger
-	Failures *Failures
+	Now func() time.Time
+	// Head, when not nil, is the latest header the caller already read;
+	// the checks then do not read it again (#947).
+	Head *types.Header
+	// OtherRedistribution are the listed Redistribution versions other
+	// than Addresses.Redistribution, the one of the head's round (#947).
+	// Each is checked like it, code, selectors and links, but a
+	// disagreement only logs an error, counts a failure and adds a
+	// warning; it never refuses the start.
+	OtherRedistribution []ContractRef
+	Logger              log.Logger
+	Failures            *Failures
+}
+
+// ContractRef is one more Redistribution version to check warn-only.
+type ContractRef struct {
+	Address common.Address
+	ABI     abi.ABI
+	// BytecodeHash, when not nil, is the pinned code hash that applies to
+	// this version: contracts.bytecode-hashes.redistribution pins
+	// version 0 only.
+	BytecodeHash *[32]byte
 }
 
 // Result is what the start checks found.
@@ -92,6 +111,9 @@ type Result struct {
 	// MeasuredBlockTime is the mean block time check 12 measured, 0 when
 	// it did not measure.
 	MeasuredBlockTime time.Duration
+	// Warnings are the disagreements of the warn-only checks of the other
+	// Redistribution versions (#947).
+	Warnings []string
 }
 
 // RefusalError is a start refusal of one check.
@@ -114,6 +136,10 @@ type run struct {
 	o        StartOptions
 	state    map[string]outcome
 	refusals []error
+	// warnOnly turns a refusal into a warning: an error line, a counted
+	// failure and an entry in warnings, never a refusal (#947).
+	warnOnly bool
+	warnings []string
 }
 
 func (r *run) set(check string, o outcome) {
@@ -125,9 +151,15 @@ func (r *run) set(check string, o outcome) {
 func (r *run) pass(check string) { r.set(check, passed) }
 
 func (r *run) refusef(check, format string, args ...any) {
-	r.set(check, disagreed)
 	r.o.Failures.Fail(check)
-	r.refusals = append(r.refusals, &RefusalError{Check: check, Msg: fmt.Sprintf(format, args...)})
+	msg := fmt.Sprintf(format, args...)
+	if r.warnOnly {
+		r.o.Logger.Error(nil, "chain check of a listed redistribution contract version other than the current one disagrees; the node starts", "check", check, "reason", msg)
+		r.warnings = append(r.warnings, "chain check "+check+": "+msg)
+		return
+	}
+	r.set(check, disagreed)
+	r.refusals = append(r.refusals, &RefusalError{Check: check, Msg: msg})
 }
 
 // unreadf records a failed read: today's behaviour is kept, so the node
@@ -150,7 +182,10 @@ func Start(ctx context.Context, o StartOptions) (Result, error) {
 		o.Now = time.Now
 	}
 	r.o = o
-	head, err := o.Backend.HeaderByNumber(ctx, nil)
+	head, err := o.Head, error(nil)
+	if head == nil {
+		head, err = o.Backend.HeaderByNumber(ctx, nil)
+	}
 	if err == nil && head != nil && o.MaxHeadAge > 0 && o.Now().Sub(time.Unix(int64(head.Time), 0)) > o.MaxHeadAge {
 		return r.syncing(head), nil
 	}
@@ -171,7 +206,14 @@ func Start(ctx context.Context, o StartOptions) (Result, error) {
 		r.set(ContractLinks, notRead)
 	}
 
-	res := Result{MeasuredBlockTime: measured}
+	var warnings []string
+	if o.Lottery {
+		for _, other := range o.OtherRedistribution {
+			warnings = append(warnings, r.otherRedistribution(ctx, other)...)
+		}
+	}
+
+	res := Result{MeasuredBlockTime: measured, Warnings: warnings}
 	for _, n := range Names() {
 		switch r.state[n] {
 		case passed:
@@ -391,5 +433,67 @@ func (r *run) links(ctx context.Context) {
 	}
 	if got, ok := read("PriceOracle.postageStamp()", oracle, abis.PriceOracle, "postageStamp"); ok {
 		expect("PriceOracle.postageStamp()", got, a.PostageStamp, settingOf(ContractPostageStamp))
+	}
+}
+
+// otherRedistribution checks one more listed Redistribution version in
+// warn-only mode (#947): its code and selectors, its pinned hash when one
+// applies to it, and its links to the PostageStamp and Staking contracts
+// and the price oracle. It returns the warnings.
+func (r *run) otherRedistribution(ctx context.Context, ref ContractRef) []string {
+	o := r.o
+	o.Addresses.Redistribution = ref.Address
+	o.ABIs.Redistribution = ref.ABI
+	hashes := make(map[string][32]byte, len(o.BytecodeHashes))
+	for k, v := range o.BytecodeHashes {
+		if k != ContractRedistribution {
+			hashes[k] = v
+		}
+	}
+	if ref.BytecodeHash != nil {
+		hashes[ContractRedistribution] = *ref.BytecodeHash
+	}
+	o.BytecodeHashes = hashes
+	w := &run{o: o, state: make(map[string]outcome), warnOnly: true}
+	if w.contract(ctx, ContractRedistribution, ref.Address, ref.ABI) {
+		w.redistributionLinks(ctx)
+	}
+	return w.warnings
+}
+
+// redistributionLinks is the part of check 3 that reads the
+// Redistribution contract: PostageContract(), Stakes() and
+// OracleContract() against the configured contracts.
+func (r *run) redistributionLinks(ctx context.Context) {
+	a, abis := r.o.Addresses, r.o.ABIs
+	read := func(what string, to common.Address, ab abi.ABI, method string) (common.Address, bool) {
+		got, err := r.readAddress(ctx, to, ab, method)
+		if err != nil {
+			r.unreadf(ContractLinks, "%s at %s: %v", what, to, err)
+			return common.Address{}, false
+		}
+		return got, true
+	}
+	expect := func(what string, got, want common.Address, setting string) {
+		if got != want {
+			r.refusef(ContractLinks, "%s of %s answered %s, but %s is %s", what, a.Redistribution, got, setting, want)
+		}
+	}
+	if got, ok := read("Redistribution.PostageContract()", a.Redistribution, abis.Redistribution, "PostageContract"); ok {
+		expect("Redistribution.PostageContract()", got, a.PostageStamp, settingOf(ContractPostageStamp))
+	}
+	if got, ok := read("Redistribution.Stakes()", a.Redistribution, abis.Redistribution, "Stakes"); ok {
+		expect("Redistribution.Stakes()", got, a.Staking, settingOf(ContractStaking))
+	}
+	rOracle, rOK := read("Redistribution.OracleContract()", a.Redistribution, abis.Redistribution, "OracleContract")
+	if !rOK {
+		return
+	}
+	if a.StoragePriceOracle != nil {
+		expect("Redistribution.OracleContract()", rOracle, *a.StoragePriceOracle, "contracts.storage-price-oracle")
+		return
+	}
+	if sOracle, ok := read("Staking.OracleContract()", a.Staking, abis.Staking, "OracleContract"); ok {
+		expect("Redistribution.OracleContract()", rOracle, sOracle, "Staking.OracleContract()")
 	}
 }

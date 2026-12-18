@@ -12,10 +12,14 @@
 package chainprofile
 
 import (
+	"fmt"
+	"strings"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethersphere/bee/v2/pkg/config"
+	"github.com/ethersphere/bee/v2/pkg/log"
+	abimain "github.com/ethersphere/go-storage-incentives-abi/abi_main"
 )
 
 // Source says how the profile was selected.
@@ -37,8 +41,54 @@ const (
 	StatusProposed = "proposed"
 )
 
-// ABIV094 is the only built-in ABI set.
-const ABIV094 = "v0.9.4"
+// The ABI names contracts.abi and a versions entry's abi accept (#948).
+// Each names one Redistribution ABI on every chain: v0.9.4 is the ABI of
+// mainnet v0.9.4 and of Sepolia v0.9.3-rc5, v0.9.5 the ABI of mainnet
+// v0.9.5 and of Sepolia v0.9.5-rc1, which are byte-identical pairs. For
+// the staking contract both names give the one staking ABI, which is the
+// same in both module versions and on both networks.
+const (
+	ABIV094 = "v0.9.4"
+	ABIV095 = "v0.9.5"
+)
+
+// ABINames lists the accepted ABI names.
+func ABINames() []string { return []string{ABIV094, ABIV095} }
+
+// RedistributionABI is the Redistribution ABI an ABI name stands for.
+func RedistributionABI(name string) (string, bool) {
+	switch name {
+	case ABIV094:
+		return abimain.RedistributionABIv0_9_4, true
+	case ABIV095:
+		return abimain.RedistributionABIv0_9_5, true
+	default:
+		return "", false
+	}
+}
+
+// StakingABI is the staking ABI an ABI name stands for.
+func StakingABI(name string) (string, bool) {
+	switch name {
+	case ABIV094:
+		return abimain.StakingABIv0_9_4, true
+	case ABIV095:
+		return abimain.StakingABIv0_9_5, true
+	default:
+		return "", false
+	}
+}
+
+// redistributionABIName is the name of a Redistribution ABI, or a
+// description when no name stands for it.
+func redistributionABIName(abi string) string {
+	for _, n := range ABINames() {
+		if a, _ := RedistributionABI(n); a == abi {
+			return n
+		}
+	}
+	return "an ABI that has no name in this build"
+}
 
 // DefaultBlocksPerRound is the round length of the v0.9.4 contracts.
 const DefaultBlocksPerRound = 152
@@ -89,6 +139,9 @@ type BlockTime struct {
 
 // Contracts lists the chain's contracts. A zero address means not set.
 type Contracts struct {
+	// ABI is the contracts.abi name. It sets the ABI of a one-entry
+	// redistribution or staking list only, and is empty when a profile
+	// file carries its own versions list, whose entries name their ABIs.
 	ABI                      string
 	PostageStamp             common.Address
 	PostageStampDeployBlock  uint64
@@ -99,6 +152,13 @@ type Contracts struct {
 	SwapPriceOracle          common.Address
 	ChequebookBytecodeHashes [][32]byte
 	BytecodeHashes           map[string][32]byte
+	// RedistributionVersions and StakingVersions are the contract version
+	// lists (#947), from a preset or from a profile file's versions form
+	// (#948). Empty means the lists config.GetByChainID gives for the
+	// endpoint's chain. Redistribution and Staking, when set, replace the
+	// address of version 0 only, as in Bee.
+	RedistributionVersions []config.ContractVersion
+	StakingVersions        []config.ContractVersion
 }
 
 // StorageIncentives holds the round settings (#903). BlocksPerRound is a
@@ -181,8 +241,16 @@ func (p Profile) ChainConfig(chainID int64) (config.ChainConfig, bool) {
 	if c.PostageStamp != (common.Address{}) {
 		cfg.PostageStampStartBlock = c.PostageStampDeployBlock
 	}
-	setAddr(&cfg.RedistributionAddress, c.Redistribution)
-	setAddr(&cfg.StakingAddress, c.Staking)
+	cfg.RedistributionVersions = resolveVersions(cfg.RedistributionVersions, known, c.RedistributionVersions, c.Redistribution)
+	cfg.StakingVersions = resolveVersions(cfg.StakingVersions, known, c.StakingVersions, c.Staking)
+	// the top-level ABI name sets the ABI of a one-entry list only; a
+	// list with later versions keeps each entry's own ABI (#948)
+	if a, ok := RedistributionABI(c.ABI); ok && len(cfg.RedistributionVersions) == 1 {
+		cfg.RedistributionVersions[0].ABI = a
+	}
+	if a, ok := StakingABI(c.ABI); ok && len(cfg.StakingVersions) == 1 {
+		cfg.StakingVersions[0].ABI = a
+	}
 	setAddr(&cfg.CurrentFactoryAddress, c.SwapFactory)
 	setAddr(&cfg.SwapPriceOracleAddress, c.SwapPriceOracle)
 	setAddr(&cfg.TokenContractAddress, p.Tokens.SwarmAddress)
@@ -238,3 +306,96 @@ func NetworkBlockTime(networkID uint64) time.Duration {
 const DefaultFlagBlockTime = 5 * time.Second
 
 const stagingNetworkID = 5
+
+// resolveVersions is the version list the node plays with (#947, the
+// #945 spec, section 9): the compiled-in list of the endpoint's chain,
+// unless the profile carries a list with a non-zero address. On a chain
+// config.GetByChainID knows, a profile list of the compiled-in length has
+// each zero address filled from the compiled-in entry at the same index.
+// Then a single address, from a flag or a profile file, replaces the
+// address of version 0 only; later versions stay. The result is a copy.
+func resolveVersions(compiled []config.ContractVersion, known bool, profile []config.ContractVersion, single common.Address) []config.ContractVersion {
+	out := append([]config.ContractVersion(nil), compiled...)
+	if hasAddress(profile) {
+		out = append([]config.ContractVersion(nil), profile...)
+		if known && len(profile) == len(compiled) {
+			for i := range out {
+				if out[i].Address == (common.Address{}) {
+					out[i].Address = compiled[i].Address
+				}
+			}
+		}
+	}
+	if single != (common.Address{}) {
+		if len(out) == 0 {
+			out = append(out, config.ContractVersion{})
+		}
+		out[0].Address = single
+	}
+	return out
+}
+
+func hasAddress(vs []config.ContractVersion) bool {
+	for _, v := range vs {
+		if v.Address != (common.Address{}) {
+			return true
+		}
+	}
+	return false
+}
+
+// VersionNotice is a line the node logs once at start about the contract
+// version lists.
+type VersionNotice struct {
+	// Warning is set for a notice the node logs as a warning.
+	Warning       bool
+	Msg           string
+	KeysAndValues []any
+}
+
+// Log logs the notice at its level.
+func (n VersionNotice) Log(logger log.Logger) {
+	if n.Warning {
+		logger.Warning(n.Msg, n.KeysAndValues...)
+		return
+	}
+	logger.Info(n.Msg, n.KeysAndValues...)
+}
+
+// VersionNotices lists what the node logs once at start about how the
+// profile's single redistribution address, from the flag or a profile
+// file, applies to the version list: it replaces version 0 only, and
+// later versions stay (#947). When that address is a later version's,
+// the node would play that contract from round 0, before the network
+// switches to it (risk R1 of the #945 spec), so a warning is added
+// (#948). It is separate from ChainConfig, which runs several times per
+// start.
+func (p Profile) VersionNotices(chainID int64) []VersionNotice {
+	compiled, known := config.GetByChainID(chainID)
+	base := resolveVersions(compiled.RedistributionVersions, known, p.Contracts.RedistributionVersions, common.Address{})
+	single := p.Contracts.Redistribution
+	if single == (common.Address{}) || len(base) < 2 || base[0].Address == single {
+		return nil
+	}
+	later := make([]string, 0, len(base)-1)
+	for _, v := range base[1:] {
+		later = append(later, fmt.Sprintf("%s from round %d", v.Address, v.FromRound))
+	}
+	notices := []VersionNotice{{
+		Msg:           "redistribution-address replaces version 0 of the redistribution contract list; later versions stay",
+		KeysAndValues: []any{"old", base[0].Address, "new", single, "later", strings.Join(later, ", ")},
+	}}
+	for i, v := range base[1:] {
+		if v.Address != single {
+			continue
+		}
+		notices = append(notices, VersionNotice{
+			Warning: true,
+			Msg:     "redistribution-address is the address of a later version of the redistribution contract list; with it this node plays that contract before the network switches to it",
+			KeysAndValues: []any{
+				"address", single, "version", i + 1, "from_round", v.FromRound,
+			},
+		})
+	}
+	return notices
+}

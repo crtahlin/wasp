@@ -16,6 +16,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethersphere/bee/v2/pkg/statestore/mock"
+	"github.com/ethersphere/bee/v2/pkg/storageincentives/redistribution"
 	"github.com/ethersphere/bee/v2/pkg/transaction"
 	transactionmock "github.com/ethersphere/bee/v2/pkg/transaction/mock"
 )
@@ -145,7 +146,7 @@ func TestOwedRevealAcrossStepBack(t *testing.T) {
 				// the agent: no reveal from the stepped-back head's round,
 				// no claim, no commit of the next round
 				winner := &winnerCounter{fakeContract: f.contract}
-				f.agent.contract = winner
+				f.agent.contracts = redistribution.Single(winner)
 				if err := f.agent.handleReveal(ctx, 3); err != nil {
 					t.Fatal(err)
 				}

@@ -18,6 +18,7 @@ import (
 	"github.com/ethersphere/bee/v2/pkg/log"
 	"github.com/ethersphere/bee/v2/pkg/statestore/mock"
 	"github.com/ethersphere/bee/v2/pkg/storage"
+	"github.com/ethersphere/bee/v2/pkg/storageincentives/redistribution"
 	mockstorer "github.com/ethersphere/bee/v2/pkg/storer/mock"
 	"github.com/ethersphere/bee/v2/pkg/swarm"
 	"github.com/ethersphere/bee/v2/pkg/transaction"
@@ -171,8 +172,8 @@ func newStaleFixture(t *testing.T, block uint64) *staleFixture {
 func (s *staleFixture) restart(t *testing.T) {
 	t.Helper()
 	s.revealFixture.restart(t)
-	s.agent.contract = s.c
-	s.revealer.contract = s.c
+	s.agent.contracts = redistribution.Single(s.c)
+	s.revealer.contracts = redistribution.Single(s.c)
 	s.agent.logger = log.NewLogger(t.Name(), log.WithSink(s.logs), log.WithVerbosity(log.VerbosityAll)).Build()
 	s.agent.blockTime = func() time.Duration { return testBlockTime }
 	s.agent.store = mockstorer.NewReserve(mockstorer.WithEvictingFor(s.evictingFor))
@@ -365,7 +366,7 @@ func TestAnchorEqualCommits(t *testing.T) {
 					s.restart(t)
 				}
 				rec := &obfusRecorder{anchorContract: s.c}
-				s.agent.contract = rec
+				s.agent.contracts = redistribution.Single(rec)
 				s.c.anchor = fixed(srStart, anchorY)
 				if err := s.commit(t, srRound); err != nil {
 					t.Fatal(err)

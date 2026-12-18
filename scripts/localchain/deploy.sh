@@ -19,6 +19,22 @@
 # anvil runs with --accounts 0, so those test accounts have no balance. The
 # deploy funds each of them with anvil_setBalance first.
 #
+# With LC_SECOND_REDISTRIBUTION=v0.9.5 it also builds and deploys a second
+# Redistribution contract, the early-live contract of wasp #1001. Only one
+# file differs from the image's v0.9.4 sources: src/Redistribution.sol of
+# storage-incentives v0.9.5 (commit 86242daa; the src/echidna folder, which
+# only v0.9.5 has, and its hardhat changes are not used). That file is
+# fetched on the host and checked against a pinned sha256, then compiled in a
+# copy of /app with the image's v0.9.4 configuration and node_modules and the
+# same ROUND_LENGTH edit, checked against the ABI module v0.9.5 bytecode at
+# L = 152, deployed with the first deploy's staking, postage stamp and price
+# oracle, and granted their roles. Its address goes to deployed.json as
+# redistribution_v095.
+#
+# RPC_PORT dry compiles both builds and checks their bytecode without a
+# chain: the step to run before a local-chain run. The container keeps
+# network access for the compiler download.
+#
 # Outputs in OUT_DIR: image.txt, build.txt (source commit, bytecode check),
 # diff.patch, compile.log, deploy.log, deployed.json (addresses and deploy
 # blocks) and deployer.txt (the deployer address). No private key leaves the
@@ -32,6 +48,12 @@ IMG=${LOCALCHAIN_IMAGE:-ethersphere/bee-localchain:0.9.4}
 NETWORK_ID=${NETWORK_ID:-4242}
 CACHE=${LOCALCHAIN_CACHE:-$HOME/.cache/wasp-localchain}/hardhat
 HERE=$(cd "$(dirname "$0")" && pwd)
+SECOND=${LC_SECOND_REDISTRIBUTION:-}
+# storage-incentives v0.9.5 (wasp #1001): the archive GitHub serves for
+# the commit, and its sha256 measured on 2026-12-18
+SI_V095_COMMIT=86242daaab637376c5c7e543815f1f0e74ac94e5
+# sha256 of src/Redistribution.sol at that commit, measured on 2026-12-18
+SI_V095_SHA256=421ec47147c1a4097a927bd43b9eca237f5a483c412b6a4e28f3717ed57d41f2
 
 case $L in '' | *[!0-9]*)
 	echo "round length must be a number" >&2
@@ -45,6 +67,36 @@ fi
 mkdir -p "$OUT" "$CACHE"
 OUT=$(cd "$OUT" && pwd)
 
+SECOND_MOUNT=()
+case $SECOND in
+'') ;;
+v0.9.5)
+	SRC=$(dirname "$CACHE")/Redistribution-$SI_V095_COMMIT.sol
+	if [ ! -f "$SRC" ]; then
+		curl -sSfL -o "$SRC.part" "https://raw.githubusercontent.com/ethersphere/storage-incentives/$SI_V095_COMMIT/src/Redistribution.sol"
+		mv "$SRC.part" "$SRC"
+	fi
+	got=$(shasum -a 256 "$SRC" 2>/dev/null || sha256sum "$SRC")
+	if [ "${got%% *}" != "$SI_V095_SHA256" ]; then
+		echo "storage-incentives v0.9.5 Redistribution.sol sha256 ${got%% *}, want $SI_V095_SHA256" >&2
+		exit 2
+	fi
+	echo "second_source_commit $SI_V095_COMMIT" >"$OUT/second.txt"
+	echo "second_source_sha256 $SI_V095_SHA256" >>"$OUT/second.txt"
+	SECOND_MOUNT=(-v "$SRC:/si-v095/Redistribution.sol:ro")
+	;;
+*)
+	echo "LC_SECOND_REDISTRIBUTION $SECOND: only v0.9.5 is known" >&2
+	exit 2
+	;;
+esac
+
+if [ "$PORT" = dry ]; then
+	# no chain; the network stays for hardhat's compiler download, which
+	# a cold compiler cache needs
+	NET=bridge
+	URL=dry
+else
 # Reach the host's anvil, which listens on 127.0.0.1 only. Docker Desktop
 # forwards host.docker.internal to the host's loopback; on Linux the
 # container shares the host network instead.
@@ -54,6 +106,7 @@ if [ "$(uname -s)" = Linux ]; then
 else
 	NET=bridge
 	URL="http://host.docker.internal:$PORT"
+fi
 fi
 
 docker image inspect --format '{{index .RepoDigests 0}} {{.Id}}' "$IMG" >"$OUT/image.txt"
@@ -67,8 +120,17 @@ docker run --rm --name "$NAME" --network "$NET" \
 	-v "$OUT:/out" \
 	-v "$HERE/deploy-inner.sh:/lc/deploy-inner.sh:ro" \
 	-v "$HERE/deploy-helpers.js:/lc/deploy-helpers.js:ro" \
-	--entrypoint sh "$IMG" /lc/deploy-inner.sh "$L" "$URL" "$NETWORK_ID"
+	"${SECOND_MOUNT[@]}" \
+	--entrypoint sh "$IMG" /lc/deploy-inner.sh "$L" "$URL" "$NETWORK_ID" "$SECOND"
 
+if [ "$URL" = dry ]; then
+	echo "dry build of round length $L"
+	cat "$OUT/build.txt"
+	exit 0
+fi
 grep -q '"redistribution"' "$OUT/deployed.json"
+if [ -n "$SECOND" ]; then
+	grep -q '"redistribution_v095"' "$OUT/deployed.json"
+fi
 echo "deployed round length $L"
 cat "$OUT/build.txt"

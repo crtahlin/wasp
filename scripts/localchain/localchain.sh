@@ -11,6 +11,7 @@
 #   status           processes, head, node state
 #   fault KIND ...   reorg DEPTH | snapshot | revert ID | save NAME |
 #                    stepback NAME | lag NODE N | nocall NODE [silent] |
+#                    nologs NODE |
 #                    pass NODE | blocktime SECONDS
 #   wait-round R     return once the contract round is at least R
 #   wait-block B     return once the head is at least B
@@ -22,6 +23,10 @@
 #                    written to faults.log
 #   lottery NODE off|on
 #                    PATCH /redistributionstate on that node
+#   switch-round R   rewrite every node's configuration so that the
+#                    redistribution contract switches to the second one at
+#                    round R, through a chain profile file (wasp #948);
+#                    each node reads it at its next start
 #   report           scan the chain and write rounds.tsv and summary.md
 #   down             stop everything this run started
 #   selftest         chain-only checks: block rate, contract round length,
@@ -44,6 +49,13 @@
 #   LC_UPLOAD_KB     data uploaded so the nodes have a reserve (default 10240)
 #   LC_RESERVE       reserve-capacity in chunks (default 4096, the minimum)
 #   LC_MIN_FREE_MB   refuse to start below this much free memory (default 4096)
+#   LC_SECOND_REDISTRIBUTION
+#                    v0.9.5 also deploys a second Redistribution contract at
+#                    storage-incentives v0.9.5 (wasp #1001), see deploy.sh
+#   LC_SWITCH_ROUND  with LC_SECOND_REDISTRIBUTION=v0.9.5: the nodes get a
+#                    chain profile file whose redistribution versions list
+#                    switches to the second contract at this round (wasp
+#                    #948); unset: no profile file, one contract
 #
 # Nothing is written into the repository. Keys are created by `bee init` in
 # each node's data directory under the run directory and never printed.
@@ -222,6 +234,10 @@ m["source_commit"] = b.get("source_commit")
 m["bytecode_matches_image"] = {k: v for k, v in b.items() if k.startswith("same_bytecode")}
 m["image"] = open(r + "/contracts/image.txt").read().strip()
 m["contract_diff"] = "contracts/diff.patch"
+try:
+    m["second_contract"] = dict(l.split(" ", 1) for l in open(r + "/contracts/second.txt").read().splitlines())
+except FileNotFoundError:
+    pass
 json.dump(m, open(r + "/run.json", "w"), indent=2)
 EOF
 	bg "$R/chain/roundcheck.pid" "$R/chain/roundcheck.log" "$PY" "$HERE/chainctl.py" roundcheck "$URL" "$R" "$L" "$R/STOP"
@@ -246,6 +262,18 @@ write_config() { # run node-index bootnode
 	fi
 	local c=$R/contracts/deployed.json
 	addr() { "$PY" -c 'import json,sys; print(json.load(open(sys.argv[1]))["contracts"][sys.argv[2]][sys.argv[3]])' "$c" "$1" "$2"; }
+	# With a switch round, the redistribution contract comes from a chain
+	# profile file with a versions list (wasp #948) instead of the
+	# redistribution-address setting, which would replace its version 0.
+	local redisline
+	if [ -n "${LC_SWITCH_ROUND:-}" ]; then
+		"$PY" "$HERE/chainctl.py" profile "$c" "$LC_SWITCH_ROUND" "$BT" "$L" "$nd/chain-profile.yaml" ||
+			die "could not write the chain profile of n$i"
+		redisline="chain-profile: $nd/chain-profile.yaml"
+	else
+		rm -f "$nd/chain-profile.yaml"
+		redisline="redistribution-address: \"$(addr redistribution address)\""
+	fi
 	cat >"$nd/bee.yaml" <<EOF
 api-addr: 127.0.0.1:$(api_port "$i")
 p2p-addr: 127.0.0.1:$(p2p_port "$i")
@@ -262,7 +290,7 @@ $btline
 bzz-token-address: "$(addr bzzToken address)"
 postage-stamp-address: "$(addr postageStamp address)"
 postage-stamp-start-block: $(addr postageStamp block)
-redistribution-address: "$(addr redistribution address)"
+$redisline
 staking-address: "$(addr staking address)"
 skip-postage-snapshot: true
 warmup-time: 20s
@@ -530,6 +558,7 @@ cmd_fault() {
 			set_proxy "$R" "${1:?node}" '{"mode": "nocall-error"}'
 		fi
 		;;
+	nologs) set_proxy "$R" "${1:?node}" '{"mode": "nologs-error"}' ;;
 	pass) set_proxy "$R" "${1:?node}" '{"mode": "pass"}' ;;
 	blocktime) "$PY" "$HERE/chainctl.py" blocktime "$URL" "${1:?seconds}" | tee -a "$R/faults.log" ;;
 	*) die "unknown fault $kind" ;;
@@ -600,6 +629,26 @@ cmd_node() {
 		;;
 	*) die "node stop|start NODE" ;;
 	esac
+}
+
+# switch-round R: every node's bee.yaml and chain profile file are
+# written again with the switch at round R; a node reads them at its next
+# start (`node stop` and `node start`).
+cmd_switch_round() {
+	local R round i
+	R=$(run_dir)
+	round=${1:-}
+	case $round in '' | *[!0-9]*) die "switch-round: give a round number" ;; esac
+	BT=$(json_get "$R/run.json" block_time)
+	L=$(json_get "$R/run.json" round_length)
+	for i in $(span 1 "$N"); do
+		[ -f "$R/nodes/n$i/bee.yaml" ] || die "no node n$i in $R"
+	done
+	for i in $(span 1 "$N"); do
+		LC_SWITCH_ROUND=$round write_config "$R" "$i" "" >/dev/null
+	done
+	"$PY" -c 'import json,sys; m=json.load(open(sys.argv[1])); m["switch_round"]=int(sys.argv[2]); json.dump(m, open(sys.argv[1], "w"), indent=2)' "$R/run.json" "$round"
+	echo "$(date -u +%FT%TZ) switch round $round written for $N nodes; each reads it at its next start" | tee -a "$R/faults.log"
 }
 
 cmd_anchor() {
@@ -706,11 +755,12 @@ node)
 	;;
 anchor) cmd_anchor "${2:-}" ;;
 lottery) cmd_lottery "${2:-}" "${3:-}" ;;
+switch-round) cmd_switch_round "${2:-}" ;;
 report) cmd_report ;;
 down) cmd_down ;;
 selftest) cmd_selftest ;;
 *)
-	sed -n '2,48p' "$0"
+	sed -n '2,56p' "$0"
 	exit 2
 	;;
 esac

@@ -63,6 +63,8 @@ environment variables:
 | `LC_BIN` | the wasp binary | required for nodes |
 | `LC_BIN_N<i>` | the binary of node `i`, for example `LC_BIN_N2` for `n2`, so that two builds can be compared in one run on the same chain | `LC_BIN` |
 | `LC_NODE_BLOCK_TIME` | `unset` leaves `block-time` out of every `bee.yaml`, so the nodes use the block time they measure from the chain's headers (an explicit `block-time` wins over the measured one) | the chain's block time in whole seconds |
+| `LC_SECOND_REDISTRIBUTION` | `v0.9.5` also builds storage-incentives v0.9.5 (commit `86242daa`, archive checked against a pinned sha256), checks its Redistribution bytecode against ABI module v0.9.5 at L = 152, deploys it with the first deploy's staking, postage stamp and price oracle, grants it `PRICE_UPDATER_ROLE` and `REDISTRIBUTOR_ROLE`, and adds it to `deployed.json` as `redistribution_v095` (#1001) | unset: one contract |
+| `LC_SWITCH_ROUND` | with `LC_SECOND_REDISTRIBUTION=v0.9.5`: each node gets a chain profile file, `nodes/n<i>/chain-profile.yaml`, whose redistribution `versions` list has the first contract (ABI `v0.9.4`) from round 0 and the second (ABI `v0.9.5`) from this round (#948); `bee.yaml` then has `chain-profile` instead of `redistribution-address`. The file also states `L` and, for `L` / 4 of 20 or less, a `cancel-at-remaining-blocks` that fits (10 at `L` = 76) | unset: no profile file |
 | `LC_RUN` | run directory | `~/.cache/wasp-localchain/runs/<UTC time>` |
 | `LC_PORT` | anvil port; node `i` uses `LC_PORT+10i+88` (API), `+89` (p2p), `+90` (its proxy) | 19545 |
 | `LC_RESERVE`, `LC_UPLOAD_KB` | reserve capacity of each node, data uploaded to fill it | 4096 chunks, 10240 KB |
@@ -77,6 +79,7 @@ environment variables:
 | `node stop NODE` | stops one node (SIGTERM, up to 60 s, as `down` does); `faults.log` gets a line |
 | `node start NODE [--resync] [--reset-nonce-floor]` | starts one node again with the same configuration; `--resync` and `--reset-nonce-floor` (the node's `transaction-reset-nonce-floor`) apply to this start only. It waits for the API, raises `node/storageincentives` to debug again and connects the node to the others with `POST /connect`. The binary is `LC_BIN_N<i>` or `LC_BIN` when set, otherwise the one the run started the node with (`run.json`) |
 | `anchor [BLOCK]` | prints Redistribution's `currentRoundAnchor()` at `BLOCK` (default the head) and adds the line to `faults.log` |
+| `switch-round R` | writes every node's `bee.yaml` and chain profile file again with the switch at round `R` (as `LC_SWITCH_ROUND` does) and records it in `run.json` and `faults.log`; each node reads it at its next start, so stop and start the nodes after it. Needs `redistribution_v095` in `deployed.json` |
 | `lottery NODE off\|on` | `PATCH /redistributionstate` on that node: switched off, it stays connected (so the other node stays healthy) but enters no new round |
 | `fault ...` | see "Faults" |
 | `report` | scans the chain and writes `rounds.tsv` and `summary.md` |
@@ -252,6 +255,28 @@ In the run directory:
   the node's own rounds, which differ from the contract's when `L` is not
   152, so it is not used.)
 
+## A contract switch run
+
+A switch run checks that a node moves from the first Redistribution contract
+to the second at a chosen round, through its chain profile (#948, and #950
+Part 2). The switch round is set per run, with no change to the node binary:
+
+```bash
+export LC_BIN=/path/to/wasp LC_SECOND_REDISTRIBUTION=v0.9.5 LC_SWITCH_ROUND=100000
+scripts/localchain/localchain.sh start
+# once both nodes commit, pick S a few rounds ahead and restart the nodes in
+# a claim phase before round S-1
+scripts/localchain/localchain.sh switch-round S
+scripts/localchain/localchain.sh node stop n1 && scripts/localchain/localchain.sh node start n1
+scripts/localchain/localchain.sh node stop n2 && scripts/localchain/localchain.sh node start n2
+```
+
+The commit, reveal and claim of round `S-1` must go to the first contract and
+the commit of round `S` to the second. `report` and `txscan` read the first
+contract only, so the transactions to `redistribution_v095` are read from the
+blocks directly. A node with the profile logs `using chain profile` with the
+profile name `localchain` and source `file`.
+
 ## Faults
 
 | Command | Effect | How to see it worked |
@@ -262,6 +287,7 @@ In the run directory:
 | `fault lag NODE N` | that node's proxy acts as an endpoint `N` blocks behind: head, "latest", headers, receipts and logs above it are not there | `eth_blockNumber` through the proxy |
 | `fault nocall NODE` | that node's proxy answers every `eth_call` with an error; everything else passes | |
 | `fault nocall NODE silent` | `eth_call` gets no answer for 60 s | |
+| `fault nologs NODE` | that node's proxy answers every `eth_getLogs` with an error; everything else passes (an endpoint fault; added for the join-early lane of #1001, which #1008 removed) | |
 | `fault pass NODE` | back to normal | |
 | `fault blocktime N` | `evm_setIntervalMining`: from now on anvil mines a block every `N` seconds, a whole number; the chain keeps running | the line in `faults.log` names the head at the command; the header timestamps in `headers.tsv` step by `N` from the next block or the one after |
 
@@ -291,7 +317,10 @@ the chain at each boundary), the chain scan and the first boundary against a
 fake RPC endpoint, when the background loops stop, the consecutive-round
 count, every proxy mode against a fake upstream, the record of sent
 transactions, the stale round data columns, and `node`, `wait-block`,
-`anchor` and `lottery` against stand-ins for a node and the chain. Each test was checked by breaking the
+`anchor`, `lottery` and `switch-round` against stand-ins for a node and the
+chain, and the chain profile file of a switch run, which must equal
+`pkg/chainprofile/testdata/localchain-switch.yaml`, the file a Go test loads.
+Each test was checked by breaking the
 code it covers and confirming that it fails.
 
 `selftest` runs anvil at the chosen block time for `L` = 76, 152 and 380
@@ -311,11 +340,13 @@ the condition a block-time measurement on a sub-second chain has to handle.
 
 ## Known limits
 
-- `nodes` does not write a chain profile file (#902) yet; it configures the
-  contracts through the address settings. When it writes one, for 76-block
-  rounds it must set
-  `storage-incentives.reveal-guard.cancel-at-remaining-blocks: 10`, because
-  the default 20 does not fit a 19-block reveal phase. A build with #903
+- Without `LC_SWITCH_ROUND`, `nodes` does not write a chain profile file
+  (#902); it configures the contracts through the address settings. The
+  profile file of a switch run states the round length and, for 76-block
+  rounds, `storage-incentives.reveal-guard.cancel-at-remaining-blocks: 10`,
+  because the default 20 does not fit a 19-block reveal phase; the value
+  must be above 4 and below `L` / 4, so for `L` / 4 of 5 or less no value
+  fits, and the node refuses to start. A build with #903
   refuses to start with 20 there. Against 76- or 380-block contracts the
   stated 152 (the default) is not playable either: a node started on the
   young chain passes the start check, because block / 152 and block / 76

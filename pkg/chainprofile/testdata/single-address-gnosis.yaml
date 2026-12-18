@@ -1,0 +1,8 @@
+# The single-address form on the gnosis preset, as a file that the
+# chain profile accepted before #948: the address replaces version 0
+# only, and the switch at round 329983 stays.
+base: gnosis
+contracts:
+  abi: v0.9.4
+  redistribution:
+    address: "0x5069cdfB3D9E56d23B1cAeE83CE6109A7E4fd62d"

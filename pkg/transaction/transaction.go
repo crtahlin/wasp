@@ -309,10 +309,10 @@ type Service interface {
 	// BlockedBefore lists the blocked pending entries with a nonce below
 	// nonce, in ascending nonce order.
 	BlockedBefore(nonce uint64) []BlockedTransaction
-	// SetLotteryContract sets the redistribution contract's address: a
-	// transaction to it is a lottery transaction, which is never cancelled
-	// automatically (#819).
-	SetLotteryContract(address common.Address)
+	// SetLotteryContracts sets the redistribution contracts' addresses,
+	// every listed version (#947): a transaction to any of them is a
+	// lottery transaction, which is never cancelled automatically (#819).
+	SetLotteryContracts(addresses ...common.Address)
 	// IsLotteryTransaction reports whether the stored transaction is a
 	// commit, reveal or claim of the storage incentives.
 	IsLotteryTransaction(txHash common.Hash) bool
@@ -355,13 +355,13 @@ type transactionService struct {
 	monitor          Monitor
 	fallbackGasLimit uint64
 
-	blockTime       func() time.Duration
-	now             func() time.Time
-	lotteryContract atomic.Pointer[common.Address]
-	metrics         metrics
-	watchdog        watchdogState
-	watchdogKick    chan struct{}
-	noWatchdog      bool
+	blockTime        func() time.Duration
+	now              func() time.Time
+	lotteryContracts atomic.Pointer[[]common.Address]
+	metrics          metrics
+	watchdog         watchdogState
+	watchdogKick     chan struct{}
+	noWatchdog       bool
 	// history is the fee history read, at most once per block (#796).
 	history *feeHistoryCache
 

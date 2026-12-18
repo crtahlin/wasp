@@ -47,7 +47,7 @@ func TestCancelLateLottery(t *testing.T) {
 
 	h := newHarness(t, harnessConfig{healthy: 1})
 	contract := common.HexToAddress("0xc0ffee")
-	h.svc.SetLotteryContract(contract)
+	h.svc.SetLotteryContracts(contract)
 
 	commit := h.lateCommit(contract)
 	stored := h.stored(commit)
@@ -130,7 +130,7 @@ func TestLateCancellationRaisedByWatchdog(t *testing.T) {
 
 	h, _ := newRefusing(t, errors.New("connection refused"))
 	contract := common.HexToAddress("0xc0ffee")
-	h.svc.SetLotteryContract(contract)
+	h.svc.SetLotteryContracts(contract)
 	commit := h.lateCommit(contract)
 
 	cancellation, _ := h.svc.CancelLateLottery(context.Background(), commit, 7, "commit")

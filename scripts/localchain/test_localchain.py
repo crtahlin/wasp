@@ -672,6 +672,12 @@ class ProxyTest(unittest.TestCase):
         self.assertIn("error", self.call("eth_call"))
         self.assertEqual(self.call("eth_blockNumber")["result"], hex(500))
 
+    def test_nologs_error_refuses_only_eth_getlogs(self):
+        self.set_mode({"mode": "nologs-error"})
+        self.assertIn("error", self.call("eth_getLogs"))
+        self.assertEqual(self.call("eth_call")["result"], "0x01")
+        self.assertEqual(self.call("eth_blockNumber")["result"], hex(500))
+
     def test_nocall_silent_never_answers(self):
         self.set_mode({"mode": "nocall-silent", "hold": 0.5})
         with self.assertRaises(Exception):
@@ -966,6 +972,96 @@ class NodeCommandTest(unittest.TestCase):
         self.assertEqual(calls[0]["params"], [{"to": REDIS, "data": chainctl.SEL_CURRENT_ROUND_ANCHOR}, hex(1520)])
         with open(os.path.join(self.run_dir, "faults.log")) as f:
             self.assertIn("anchor at block 1520: 0x01", f.read())
+
+
+# deployed.json of a run with the second Redistribution contract; the
+# addresses match pkg/chainprofile/testdata/localchain-switch.yaml
+SWITCH_DEPLOYED = {"contracts": {
+    "postageStamp": {"address": "0x1000000000000000000000000000000000000001", "block": 7},
+    "redistribution": {"address": "0x1000000000000000000000000000000000000002", "block": 9},
+    "staking": {"address": "0x1000000000000000000000000000000000000003", "block": 8},
+    "bzzToken": {"address": "0x1000000000000000000000000000000000000004", "block": 5},
+    "redistribution_v095": {"address": "0x1000000000000000000000000000000000000005", "block": 12},
+}}
+GO_TESTDATA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "pkg", "chainprofile", "testdata", "localchain-switch.yaml")
+
+
+def without_second(deployed):
+    return {"contracts": {k: v for k, v in deployed["contracts"].items() if k != "redistribution_v095"}}
+
+
+class ProfileTest(unittest.TestCase):
+    """The chain profile file the harness writes for a contract switch
+    (wasp #948). pkg/chainprofile loads the same text from its testdata in
+    TestTestdataProfilesLoad, so the harness writes what the node loads."""
+
+    def test_matches_the_file_the_go_test_loads(self):
+        with open(GO_TESTDATA) as f:
+            self.assertEqual(chainctl.profile_yaml(SWITCH_DEPLOYED, 26, 1.0, 76), f.read())
+
+    def test_versions_and_round_length(self):
+        text = chainctl.profile_yaml(SWITCH_DEPLOYED, 40, 0.25, 152)
+        self.assertIn('      - address: "0x1000000000000000000000000000000000000002"\n        abi: v0.9.4\n        from-round: 0\n', text)
+        self.assertIn('      - address: "0x1000000000000000000000000000000000000005"\n        abi: v0.9.5\n        from-round: 40\n', text)
+        self.assertIn("  fallback: 0.25s\n", text)
+        self.assertIn("  blocks-per-round: 152\n", text)
+        # a 38-block reveal phase keeps the default reveal guard
+        self.assertNotIn("cancel-at-remaining-blocks", text)
+        # it must be below L/4: 10 at L = 76, 9 at L = 40 (L/4 = 10)
+        self.assertIn("cancel-at-remaining-blocks: 10\n", chainctl.profile_yaml(SWITCH_DEPLOYED, 40, 1, 76))
+        self.assertIn("cancel-at-remaining-blocks: 9\n", chainctl.profile_yaml(SWITCH_DEPLOYED, 40, 1, 40))
+
+    def test_refused_without_the_second_contract_or_round(self):
+        with self.assertRaises(ValueError):
+            chainctl.profile_yaml(without_second(SWITCH_DEPLOYED), 26, 1.0, 152)
+        with self.assertRaises(ValueError):
+            chainctl.profile_yaml(SWITCH_DEPLOYED, 0, 1.0, 152)
+
+
+class SwitchRoundCommandTest(unittest.TestCase):
+    """localchain.sh switch-round R rewrites each node's bee.yaml to load
+    a chain profile with the switch at R, in place of the
+    redistribution-address setting (wasp #948)."""
+
+    def setUp(self):
+        self.run_dir = make_run()
+        with open(os.path.join(self.run_dir, "contracts", "deployed.json"), "w") as f:
+            json.dump(SWITCH_DEPLOYED, f)
+        with open(os.path.join(self.run_dir, "run.json"), "w") as f:
+            json.dump({"round_length": 76, "block_time": 1}, f)
+        self.nd = os.path.join(self.run_dir, "nodes", "n1")
+        with open(os.path.join(self.nd, "bee.yaml"), "w") as f:
+            f.write("api-addr: x\n")
+        self.vars = {"LC_RUN": self.run_dir, "LC_PORT": str(free_port()), "LC_NODES": "1", "PYTHONDONTWRITEBYTECODE": "1"}
+
+    def read(self, name):
+        with open(os.path.join(self.nd, name)) as f:
+            return f.read()
+
+    def test_switch_round_writes_the_profile(self):
+        r = sh(self.vars, "switch-round", "26")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        bee = self.read("bee.yaml")
+        self.assertIn("chain-profile: " + os.path.join(self.nd, "chain-profile.yaml") + "\n", bee)
+        self.assertNotIn("redistribution-address", bee)
+        self.assertIn('staking-address: "0x1000000000000000000000000000000000000003"', bee)
+        self.assertEqual(self.read("chain-profile.yaml"), chainctl.profile_yaml(SWITCH_DEPLOYED, 26, 1.0, 76))
+        with open(os.path.join(self.run_dir, "run.json")) as f:
+            self.assertEqual(json.load(f)["switch_round"], 26)
+        with open(os.path.join(self.run_dir, "faults.log")) as f:
+            self.assertIn("switch round 26 written", f.read())
+        # a later switch round replaces the earlier one
+        self.assertEqual(sh(self.vars, "switch-round", "31").returncode, 0)
+        self.assertIn("from-round: 31\n", self.read("chain-profile.yaml"))
+
+    def test_refusals(self):
+        self.assertNotEqual(sh(self.vars, "switch-round", "x").returncode, 0)
+        self.assertNotEqual(sh(self.vars, "switch-round").returncode, 0)
+        with open(os.path.join(self.run_dir, "contracts", "deployed.json"), "w") as f:
+            json.dump(without_second(SWITCH_DEPLOYED), f)
+        r = sh(self.vars, "switch-round", "26")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("redistribution_v095", r.stderr)
 
 
 if __name__ == "__main__":

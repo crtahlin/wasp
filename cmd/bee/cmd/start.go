@@ -430,6 +430,7 @@ func buildBeeNode(ctx context.Context, c *command, cmd *cobra.Command, logger lo
 		WhitelistedWithdrawalAddress:    c.config.GetStringSlice(optionNameWhitelistedWithdrawalAddress),
 	}
 	applyChainProfile(nodeOptions, chainProfile)
+	warnRemovedJoinEarlyKeys(logger, c.config.IsSet)
 
 	b, err := node.NewBee(ctx, c.config.GetString(optionNameP2PAddr), signerConfig.publicKey, signerConfig.signer, networkID, logger, signerConfig.libp2pPrivateKey, signerConfig.pssPrivateKey, signerConfig.session, nodeOptions)
 
@@ -561,5 +562,28 @@ func bootNodesByNetworkID(networkID uint64) []string {
 		return []string{"/dnsaddr/testnet.ethswarm.org"}
 	default:
 		return nil
+	}
+}
+
+// removedJoinEarlyKeys are the settings of the join-early lane and of
+// redistribution-use-new-contract (#1001), removed by #1008. They stay
+// accepted for one release as no-ops, so that a bee.yaml that names them
+// still starts; the release after that drops them.
+var removedJoinEarlyKeys = []string{
+	optionNameJoinEarlyContract,
+	optionNameJoinEarlyWatchBlocks,
+	optionNameJoinEarlyPrecedenceRounds,
+	optionNameJoinEarlyContractAddress,
+	optionNameJoinEarlyUntilRound,
+	optionNameUseNewContract,
+}
+
+// warnRemovedJoinEarlyKeys logs one warning for each removed key that is
+// set.
+func warnRemovedJoinEarlyKeys(logger log.Logger, isSet func(string) bool) {
+	for _, k := range removedJoinEarlyKeys {
+		if isSet(k) {
+			logger.Warning(k+" has no effect: the join-early lane and the two-contract play were removed (#1008); the node plays the contract of each round by itself. Remove the setting; the next release refuses it", "setting", k)
+		}
 	}
 }
