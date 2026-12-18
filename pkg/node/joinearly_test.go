@@ -33,7 +33,7 @@ func joinEarlySetup(t *testing.T, owed bool) (*storageincentives.Revealer, stora
 		t.Fatal(err)
 	}
 	if owed {
-		lane, err := storageincentives.NewJoinEarlyState(state, joinearly.MainnetAddress)
+		lane, err := storageincentives.NewJoinEarlyState(state, joinearly.MainnetAddress, 100)
 		if err != nil {
 			t.Fatal(err)
 		}

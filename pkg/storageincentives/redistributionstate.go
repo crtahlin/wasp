@@ -55,8 +55,10 @@ type RedistributionState struct {
 	// are read from: the main state, for the join-early lane's state.
 	clock *RedistributionState
 	// commitContract, when not nil, is stored with every commit key as
-	// RoundData.Contract: the lane's contract (#1001).
+	// RoundData.Contract, and commitChain as RoundData.ChainID: the lane's
+	// contract and chain (#1001).
 	commitContract *common.Address
+	commitChain    *int64
 }
 
 // Status provide internal status of the nodes in the redistribution game
@@ -117,6 +119,9 @@ type RoundData struct {
 	// to, written in the same synced write as the commit key. Never set in
 	// redistribution_state, which stays byte-identical (#1001).
 	Contract *common.Address `json:"Contract,omitempty"`
+	// ChainID is the chain of that commit, written in the same synced
+	// write; an owed lane reveal is sent only on it (#1001).
+	ChainID *int64 `json:"ChainID,omitempty"`
 }
 
 type SampleData struct {
@@ -255,7 +260,7 @@ func (r *RedistributionState) deleteRound(round uint64) error {
 // NewJoinEarlyState is the join-early lane's state (#1001): its rounds
 // under their own key, its current block, round and phase read from main,
 // and contract stored with every commit key.
-func NewJoinEarlyState(main *RedistributionState, contract common.Address) (*RedistributionState, error) {
+func NewJoinEarlyState(main *RedistributionState, contract common.Address, chainID int64) (*RedistributionState, error) {
 	var cp *common.Address
 	if contract != (common.Address{}) {
 		c := contract
@@ -272,6 +277,7 @@ func NewJoinEarlyState(main *RedistributionState, contract common.Address) (*Red
 		key:            joinEarlyStatusKey,
 		clock:          main,
 		commitContract: cp,
+		commitChain:    &chainID,
 	}
 	status, err := s.Status()
 	if err != nil {
@@ -288,28 +294,66 @@ func NewJoinEarlyState(main *RedistributionState, contract common.Address) (*Red
 	return s, nil
 }
 
-// HasJoinEarlyRounds reports whether the join-early lane's key holds a
-// round with a commit key, revealed or not: the lane is then built to send
-// an owed reveal and claim a won round whatever the settings (#1001).
-func HasJoinEarlyRounds(store storage.StateStorer) (bool, error) {
+// JoinEarlyRound is a lane round that still needs the lane at a start: a
+// reveal still owed, or a revealed round whose claim phase is still open.
+type JoinEarlyRound struct {
+	Round    uint64
+	Revealed bool
+	// ChainID is the chain the commit was made on; nil when not stored.
+	ChainID *int64
+}
+
+// JoinEarlyLiveRounds returns the lane rounds that still need the lane at
+// block, with rounds of length l (#1001): a round with a commit key and no
+// reveal whose reveal phase has not ended (the deadline OwedAtStart and
+// stillOwed use), and a revealed round whose claim phase has not ended.
+// With block 0 (not known) or l 0 every round with a commit key counts.
+func JoinEarlyLiveRounds(store storage.StateStorer, block, l uint64) ([]JoinEarlyRound, error) {
 	status := NewStatus()
 	if err := store.Get(joinEarlyStatusKey, status); err != nil {
 		if errors.Is(err, storage.ErrNotFound) {
-			return false, nil
+			return nil, nil
 		}
-		return false, err
+		return nil, err
 	}
-	for _, rd := range status.RoundData {
-		if rd.CommitKey != nil {
-			return true, nil
+	var out []JoinEarlyRound
+	for round, rd := range status.RoundData {
+		if rd.CommitKey == nil {
+			continue
 		}
+		if block != 0 && l != 0 {
+			_, claimStart := phaseOffsets(l)
+			end := round*l + claimStart
+			if rd.HasRevealed {
+				end = (round + 1) * l
+			}
+			if block >= end {
+				continue
+			}
+		}
+		out = append(out, JoinEarlyRound{Round: round, Revealed: rd.HasRevealed, ChainID: rd.ChainID})
 	}
-	return false, nil
+	slices.SortFunc(out, func(a, b JoinEarlyRound) int {
+		switch {
+		case a.Round < b.Round:
+			return -1
+		case a.Round > b.Round:
+			return 1
+		}
+		return 0
+	})
+	return out, nil
+}
+
+// HasJoinEarlyRounds reports whether the join-early lane's key holds a
+// round with a commit key, revealed or not (#1001).
+func HasJoinEarlyRounds(store storage.StateStorer) (bool, error) {
+	rounds, err := JoinEarlyLiveRounds(store, 0, 0)
+	return len(rounds) > 0, err
 }
 
 // HasJoinEarlyOwed reports whether the join-early lane's key holds a round
-// with a commit key and no reveal, so that its reveal is sent whatever the
-// setting (#1001).
+// with a commit key and no reveal, whatever its deadline (#1001).
 func HasJoinEarlyOwed(store storage.StateStorer) (bool, error) {
 	status := NewStatus()
 	if err := store.Get(joinEarlyStatusKey, status); err != nil {
@@ -324,6 +368,11 @@ func HasJoinEarlyOwed(store storage.StateStorer) (bool, error) {
 		}
 	}
 	return false, nil
+}
+
+// LastBlock returns the last block read and when it was read.
+func (r *RedistributionState) LastBlock() (uint64, time.Time) {
+	return r.lastBlock()
 }
 
 // Status returns the node status
@@ -536,6 +585,10 @@ func (r *RedistributionState) setCommitKey(round uint64, commitKey, anchor []byt
 		if r.commitContract != nil {
 			c := *r.commitContract
 			rd.Contract = &c
+		}
+		if r.commitChain != nil {
+			id := *r.commitChain
+			rd.ChainID = &id
 		}
 	}); err != nil {
 		return err

@@ -175,7 +175,7 @@ func TestLaneOnlyOnMainnetOrOverride(t *testing.T) {
 	if err := big.Validate(); err == nil {
 		t.Fatal("precedence 65 accepted")
 	}
-	if w, capped := (joinearly.Options{WatchBlocks: 40}).WatchBlocksFor(152); w != 35 || !capped {
+	if w, capped := (joinearly.Options{WatchBlocks: 40}).WatchBlocksFor(152); w != 33 || !capped {
 		t.Fatalf("watch cap at 152: %d %v", w, capped)
 	}
 	if w, capped := (joinearly.Options{WatchBlocks: 20}).WatchBlocksFor(152); w != 20 || capped {

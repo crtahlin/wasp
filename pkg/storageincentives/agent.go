@@ -1521,6 +1521,12 @@ func (a *Agent) SampleWithProofs(
 }
 
 func (a *Agent) HasEnoughFundsToPlay(ctx context.Context) (*big.Int, bool, error) {
+	return a.hasEnoughFundsFor(ctx, 1)
+}
+
+// hasEnoughFundsFor is HasEnoughFundsToPlay for plays plays in a round:
+// the join-early lane asks for 2 when the main play committed too (#1001).
+func (a *Agent) hasEnoughFundsFor(ctx context.Context, plays int64) (*big.Int, bool, error) {
 	balance, err := a.backend.BalanceAt(ctx, a.state.ethAddress, nil)
 	if err != nil {
 		return nil, false, err
@@ -1539,7 +1545,7 @@ func (a *Agent) HasEnoughFundsToPlay(ctx context.Context) (*big.Int, bool, error
 	}
 
 	avgTxFee := new(big.Int).Mul(big.NewInt(avgTxGas), price)
-	minBalance := new(big.Int).Mul(avgTxFee, big.NewInt(minTxCountToCover))
+	minBalance := new(big.Int).Mul(avgTxFee, big.NewInt(minTxCountToCover*plays))
 
 	return minBalance, balance.Cmp(minBalance) >= 1, nil
 }

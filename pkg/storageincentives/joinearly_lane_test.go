@@ -73,14 +73,16 @@ func (c *callLog) count(s string) int {
 
 // laneFakeContract is a redistribution contract that records its calls.
 type laneFakeContract struct {
-	name    string
-	log     *callLog
-	chain   *fakeChain
-	mu      sync.Mutex
-	playing bool
-	playErr error
-	salt    []byte
-	winner  bool
+	name     string
+	log      *callLog
+	chain    *fakeChain
+	mu       sync.Mutex
+	playing  bool
+	playErr  error
+	playHang bool
+	winHang  chan struct{}
+	salt     []byte
+	winner   bool
 	// round answers CurrentRound; nil fails it.
 	round     func() uint64
 	commitAt  []uint64 // blocks the commits were sent at
@@ -96,13 +98,24 @@ func (c *laneFakeContract) ReserveSalt(context.Context) ([]byte, error) {
 	return c.salt, nil
 }
 
-func (c *laneFakeContract) IsPlaying(context.Context, uint8) (bool, error) {
+func (c *laneFakeContract) IsPlaying(ctx context.Context, _ uint8) (bool, error) {
 	c.log.add("play:" + c.name)
+	c.mu.Lock()
+	hang := c.playHang
+	c.playHang = false // only the first call hangs
+	c.mu.Unlock()
+	if hang {
+		<-ctx.Done()
+		return false, ctx.Err()
+	}
 	return c.playing, c.playErr
 }
 
 func (c *laneFakeContract) IsWinner(context.Context) (bool, error) {
 	c.log.add("winner:" + c.name)
+	if c.winHang != nil {
+		<-c.winHang
+	}
 	return c.winner, nil
 }
 
@@ -191,9 +204,15 @@ func (f *fakeLogs) FilterLogs(_ context.Context, q ethereum.FilterQuery) ([]type
 }
 
 // agentChain is fakeChain with what the agent's funds check reads.
-type agentChain struct{ *fakeChain }
+type agentChain struct {
+	*fakeChain
+	balance *big.Int
+}
 
-func (agentChain) BalanceAt(context.Context, common.Address, *big.Int) (*big.Int, error) {
+func (c agentChain) BalanceAt(context.Context, common.Address, *big.Int) (*big.Int, error) {
+	if c.balance != nil {
+		return c.balance, nil
+	}
 	return big.NewInt(1_000_000_000_000), nil
 }
 
@@ -232,6 +251,8 @@ type laneOpts struct {
 	precedence uint64
 	play       bool
 	reserve    []resmock.Option
+	watch      uint64      // the watch-blocks setting; 0 is ljWatch
+	balance    *big.Int    // the node's balance; nil is plenty
 	noLane     bool        // the lane has no compiled-in address (Sepolia, refused)
 	chain      *ChainState // set on the main Revealer before the lane is built
 }
@@ -272,7 +293,11 @@ func newLaneHarness(t *testing.T, block uint64, o laneOpts) *laneHarness {
 	}
 	overlay := swarm.RandAddress(t)
 	h.own = common.BytesToHash(overlay.Bytes())
-	settings := joinearly.Options{Enabled: true, WatchBlocks: ljWatch, PrecedenceRounds: o.precedence}
+	watch := o.watch
+	if watch == 0 {
+		watch = ljWatch
+	}
+	settings := joinearly.Options{Enabled: true, WatchBlocks: watch, PrecedenceRounds: o.precedence}
 	lane := joinearly.Lane{Address: ljLaneAddr, UntilRound: 1000}
 	var contract redistribution.Contract = h.laneC
 	if o.noLane {
@@ -289,7 +314,7 @@ func newLaneHarness(t *testing.T, block uint64, o laneOpts) *laneHarness {
 	h.lane = je
 	reserve := resmock.NewReserve(append([]resmock.Option{resmock.WithRadius(1), resmock.WithSample(storer.RandSample(t, nil))}, o.reserve...)...)
 	h.agent = &Agent{
-		logger: log.Noop, metrics: newMetrics(), backend: agentChain{h.chain},
+		logger: log.Noop, metrics: newMetrics(), backend: agentChain{fakeChain: h.chain, balance: o.balance},
 		blockTime: func() time.Duration { return testBlockTime }, contract: h.main,
 		revealer: rv, state: state, overlay: overlay, rounds: StatedRoundTracker(ljL, nil),
 		store: reserve, chainStateGetter: &postage.NoOpBatchStore{}, lane: je, quit: make(chan struct{}),
@@ -375,11 +400,19 @@ func TestJoinWatchBlock(t *testing.T) {
 	}{
 		{"at the watch block", ljWatch, true},
 		{"after the watch block", ljWatch + 1, false},
+		// the largest valid watch block, L/4 - 5 (7 at 48): a setting
+		// above it is capped there, and the lane's commit still comes by
+		// the last commit block, L/4 - 2
+		{"at the largest valid watch block", 7, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
-				h := newLaneHarness(t, ljRound*ljL, laneOpts{play: true})
+				o := laneOpts{play: true}
+				if tc.at == 7 {
+					o.watch = 30
+				}
+				h := newLaneHarness(t, ljRound*ljL, o)
 				h.storeSample(ljRound, true)
 				logBlock := ljRound*ljL + tc.at
 				h.logs.add(ljRound, common.Hash{7}, logBlock)
@@ -399,6 +432,9 @@ func TestJoinWatchBlock(t *testing.T) {
 				}
 				if commits[0] < logBlock+joinEarlyDepth {
 					t.Fatalf("committed at block %d, before the other commit at %d was %d blocks deep", commits[0], logBlock, joinEarlyDepth)
+				}
+				if last := uint64(ljRound*ljL + ljL/4 - 2); commits[0] > last {
+					t.Fatalf("committed at block %d, after the last commit block %d", commits[0], last)
 				}
 				if got := gaugeValue(t, h.lane.metrics.Joins); got != 1 {
 					t.Fatalf("joins %v, want 1", got)
@@ -534,25 +570,49 @@ func TestSampleOrderPrecedence(t *testing.T) {
 			if prec {
 				h.lane.recordEvidence([]joinearly.CommitEvent{{Round: ljRound - 1, Overlay: common.Hash{4}}}, ljRound-1, ljRound-1)
 			}
-			h.state.SetCurrentBlock(h.chain.block())
-			if _, err := h.agent.sampleWithLane(context.Background(), ljRound-1); err != nil {
-				t.Fatal(err)
-			}
-			got := sampleOrder(h.log.list())
-			want := []string{"salt:main", "salt:lane"}
-			if prec {
-				want = []string{"salt:lane", "salt:main"}
-			}
-			if len(got) != 2 || got[0] != want[0] || got[1] != want[1] {
-				t.Fatalf("precedence %v: samples %v, want %v", prec, got, want)
-			}
-			if _, ok := h.lane.state.SampleData(ljRound - 1); !ok {
-				t.Fatal("no lane sample stored")
-			}
-			if _, ok := h.state.SampleData(ljRound - 1); !ok {
-				t.Fatal("no main sample stored")
-			}
+			testSampleOrder(t, h, prec)
 		})
+	}
+	// with precedence, a lane play check that does not answer in two
+	// block times falls back to the main play first
+	synctest.Test(t, func(t *testing.T) {
+		h := newLaneHarness(t, (ljRound-1)*ljL+ljL/2, laneOpts{precedence: 4, play: true})
+		h.lane.recordEvidence([]joinearly.CommitEvent{{Round: ljRound - 1, Overlay: common.Hash{4}}}, ljRound-1, ljRound-1)
+		h.laneC.playHang = true
+		h.state.SetCurrentBlock(h.chain.block())
+		start := h.chain.block()
+		if _, err := h.agent.sampleWithLane(context.Background(), ljRound-1); err != nil {
+			t.Fatal(err)
+		}
+		got := sampleOrder(h.log.list())
+		if len(got) == 0 || got[0] != "salt:main" {
+			t.Fatalf("samples %v, want the main play's first", got)
+		}
+		if waited := h.chain.block() - start; waited > ljL {
+			t.Fatalf("main sample waited %d blocks", waited)
+		}
+	})
+}
+
+func testSampleOrder(t *testing.T, h *laneHarness, prec bool) {
+	t.Helper()
+	h.state.SetCurrentBlock(h.chain.block())
+	if _, err := h.agent.sampleWithLane(context.Background(), ljRound-1); err != nil {
+		t.Fatal(err)
+	}
+	got := sampleOrder(h.log.list())
+	want := []string{"salt:main", "salt:lane"}
+	if prec {
+		want = []string{"salt:lane", "salt:main"}
+	}
+	if len(got) != 2 || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("precedence %v: samples %v, want %v", prec, got, want)
+	}
+	if _, ok := h.lane.state.SampleData(ljRound - 1); !ok {
+		t.Fatal("no lane sample stored")
+	}
+	if _, ok := h.state.SampleData(ljRound - 1); !ok {
+		t.Fatal("no main sample stored")
 	}
 }
 
@@ -650,7 +710,7 @@ func TestLaneRunsEveryCheck(t *testing.T) {
 				if tc.name == "chain too young" {
 					round = 0
 				}
-				taken, _ := h.agent.laneSample(context.Background(), round, false)
+				taken, _ := h.agent.laneSample(context.Background(), round, false, false)
 				if taken {
 					t.Fatalf("lane sample taken although %s", tc.name)
 				}
@@ -758,7 +818,7 @@ func TestLaneOwedRevealTarget(t *testing.T) {
 
 	// no lane address (owed-only build): the stored contract decides
 	g := newLaneHarness(t, 0, laneOpts{noLane: true})
-	st, err := NewJoinEarlyState(g.state, other)
+	st, err := NewJoinEarlyState(g.state, other, 100)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -788,7 +848,7 @@ func TestLaneRevealAfterRestart(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		// the reveal phase of round 10
 		h := newLaneHarness(t, ljRound*ljL+ljL/4, laneOpts{noLane: true})
-		st, err := NewJoinEarlyState(h.state, common.HexToAddress("0x1234"))
+		st, err := NewJoinEarlyState(h.state, common.HexToAddress("0x1234"), 100)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -960,7 +1020,10 @@ func TestClaimOrderBothWon(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			h := setup(t)
 			done := make(chan bool)
-			go func() { done <- h.agent.beforeMainClaim(context.Background(), ljRound) }()
+			go func() {
+				<-h.lane.claimFor(ljRound).decided
+				done <- h.agent.beforeMainClaim(context.Background(), ljRound)
+			}()
 			h.agent.laneClaim(context.Background(), ljRound)
 			if !<-done {
 				t.Fatal("main claim sent after a mined lane claim")
@@ -977,17 +1040,39 @@ func TestClaimOrderBothWon(t *testing.T) {
 			h := setup(t)
 			h.laneC.claimErr = errPriceAdjusted
 			done := make(chan bool)
-			go func() { done <- h.agent.beforeMainClaim(context.Background(), ljRound) }()
+			go func() {
+				<-h.lane.claimFor(ljRound).decided
+				done <- h.agent.beforeMainClaim(context.Background(), ljRound)
+			}()
 			h.agent.laneClaim(context.Background(), ljRound)
 			if <-done {
 				t.Fatal("main claim held after the lane claim failed")
 			}
 		})
 	})
-	t.Run("lane claim never decides", func(t *testing.T) {
+	t.Run("lane winner check not answered", func(t *testing.T) {
 		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
 			h := setup(t)
+			h.laneC.winHang = make(chan struct{})
+			go h.agent.laneClaim(context.Background(), ljRound)
+			start := h.chain.block()
+			if h.agent.beforeMainClaim(context.Background(), ljRound) {
+				t.Fatal("main claim held before the lane's winner check answered")
+			}
+			if b := h.chain.block(); b != start {
+				t.Fatalf("main claim waited %d blocks for the lane's winner check", b-start)
+			}
+			close(h.laneC.winHang)
+		})
+	})
+	t.Run("lane claim never ends", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			h := setup(t)
+			c := h.lane.claimFor(ljRound)
+			c.won = true
+			c.decide()
 			ctx, cancel := context.WithTimeout(context.Background(), ljL*testBlockTime)
 			defer cancel()
 			if h.agent.beforeMainClaim(ctx, ljRound) {
@@ -1032,5 +1117,34 @@ func TestLaneStopsAtSwitch(t *testing.T) {
 	l := &JoinEarly{play: true, lane: mainnet}
 	if !l.active(329982) || l.active(329983) {
 		t.Fatal("mainnet lane must play 329982 and not 329983")
+	}
+}
+
+// TestLaneFundsForBothPlays: right before a lane commit, the balance must
+// cover two plays when the main play committed in the round, one
+// otherwise (spec section 6). Mutation caught: checking one play always.
+func TestLaneFundsForBothPlays(t *testing.T) {
+	t.Parallel()
+	// the minimum for one play at a fee of 1, plus one
+	oneplay := big.NewInt(avgTxGas*minTxCountToCover + 1)
+	for _, mainCommitted := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			h := newLaneHarness(t, ljRound*ljL, laneOpts{play: true, balance: oneplay})
+			if mainCommitted {
+				if err := h.state.SetCommitKey(ljRound, []byte{1}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			h.storeSample(ljRound, true)
+			h.logs.add(ljRound, common.Hash{7}, ljRound*ljL+1)
+			h.agent.laneCommit(commitPhaseCtx(t, h, ljRound), ljRound)
+			want := 1
+			if mainCommitted {
+				want = 0
+			}
+			if n := h.log.count("commit:lane"); n != want {
+				t.Fatalf("main committed %v: %d lane commits, want %d", mainCommitted, n, want)
+			}
+		})
 	}
 }

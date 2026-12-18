@@ -77,6 +77,8 @@ type JoinEarlyOptions struct {
 	// ForAddress gives a contract for another address, with the lane's
 	// ABI: a stored commit target that is not Lane.Address.
 	ForAddress func(common.Address) redistribution.Contract
+	// ChainID is the endpoint's chain, stored with every lane commit.
+	ChainID int64
 	// Main is the main play's Revealer, set up and not yet running.
 	Main    *Revealer
 	Logs    LogFilterer
@@ -111,15 +113,23 @@ type JoinEarly struct {
 }
 
 // laneClaim is the outcome of a round's lane claim, for the main claim's
-// order (spec section 7).
+// order (spec section 7): decided closes once the lane's winner check has
+// answered (or there is nothing to check), done once the claim has ended.
 type laneClaim struct {
-	done  chan struct{}
-	once  sync.Once
-	won   bool
-	mined bool
+	decided     chan struct{}
+	done        chan struct{}
+	onceDecided sync.Once
+	once        sync.Once
+	won         bool
+	mined       bool
 }
 
-func (c *laneClaim) finish() { c.once.Do(func() { close(c.done) }) }
+func (c *laneClaim) decide() { c.onceDecided.Do(func() { close(c.decided) }) }
+
+func (c *laneClaim) finish() {
+	c.decide()
+	c.once.Do(func() { close(c.done) })
+}
 
 // NewJoinEarly builds the lane on its own state key and a sibling of the
 // main Revealer. Its early reveal is not started.
@@ -127,7 +137,7 @@ func NewJoinEarly(o JoinEarlyOptions) (*JoinEarly, error) {
 	if o.Main == nil {
 		return nil, errors.New("join-early lane: no main revealer")
 	}
-	state, err := NewJoinEarlyState(o.Main.State(), o.Lane.Address)
+	state, err := NewJoinEarlyState(o.Main.State(), o.Lane.Address, o.ChainID)
 	if err != nil {
 		return nil, fmt.Errorf("join-early state: %w", err)
 	}
@@ -151,6 +161,9 @@ func NewJoinEarly(o JoinEarlyOptions) (*JoinEarly, error) {
 	}
 	l.revealer = o.Main.NewSibling(state, o.Contract, l.logger)
 	l.revealer.SetRevealTarget(l.contractFor)
+	// leftover rounds no longer owed go now, so they do not build the lane
+	// again at the next start (spec section 5)
+	state.purgeStaleRoundData(l.revealer.stillOwed)
 	return l, nil
 }
 
@@ -260,7 +273,7 @@ func (l *JoinEarly) claimFor(round uint64) *laneClaim {
 	defer l.mu.Unlock()
 	c, ok := l.claims[round]
 	if !ok {
-		c = &laneClaim{done: make(chan struct{})}
+		c = &laneClaim{decided: make(chan struct{}), done: make(chan struct{})}
 		l.claims[round] = c
 		for r := range l.claims {
 			if r+purgeStaleDataThreshold < round {

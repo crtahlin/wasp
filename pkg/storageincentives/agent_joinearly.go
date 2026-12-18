@@ -62,7 +62,19 @@ func (a *Agent) sampleWithLane(ctx context.Context, round uint64) (bool, error) 
 
 	prec := l.precedence(r)
 	if prec {
-		taken, dur := a.laneSample(ctx, round, prec)
+		// the main sample waits for the lane's play check only for
+		// lanePlayCheckBlocks block times; without an answer the order
+		// falls back to the main play first (spec section 4)
+		switch selected, answered := a.lanePlayCheckBounded(ctx); {
+		case !answered:
+			prec = false
+		case !selected:
+			l.skip(skipNotSelected)
+			return a.handleSample(ctx, round)
+		}
+	}
+	if prec {
+		taken, dur := a.laneSample(ctx, round, prec, true)
 		if !taken {
 			dur = 0
 		}
@@ -83,8 +95,26 @@ func (a *Agent) sampleWithLane(ctx context.Context, round uint64) (bool, error) 
 		a.countLaneDidNotFit(ctx)
 		return played, err
 	}
-	a.laneSample(ctx, round, prec)
+	a.laneSample(ctx, round, prec, false)
 	return played, err
+}
+
+// lanePlayCheckBlocks bounds the lane's play check that the main sample
+// waits for under precedence.
+const lanePlayCheckBlocks = 2
+
+// lanePlayCheckBounded asks the new contract once whether the node is
+// selected, within lanePlayCheckBlocks block times. answered is false
+// when it did not answer in time or failed.
+func (a *Agent) lanePlayCheckBounded(ctx context.Context) (selected, answered bool) {
+	radius, _ := a.store.RadiusState()
+	cctx, cancel := context.WithTimeout(ctx, lanePlayCheckBlocks*a.blockTime())
+	defer cancel()
+	playing, err := a.lane.contract.IsPlaying(cctx, radius+a.store.CapacityDoubling())
+	if err != nil {
+		return false, false
+	}
+	return playing, true
 }
 
 // secondSampleFits reports whether a second sample for commit round r can
@@ -144,9 +174,10 @@ func (a *Agent) countLaneDidNotFit(ctx context.Context) {
 }
 
 // laneSample takes the lane's sample for commit round round+1 with the
-// same checks as handleSample (spec section 6). It reports whether a
-// sample was stored and how long it took.
-func (a *Agent) laneSample(ctx context.Context, round uint64, prec bool) (bool, time.Duration) {
+// same checks as handleSample (spec section 6). selected: the play check
+// already answered that the node is selected. It reports whether a sample
+// was stored and how long it took.
+func (a *Agent) laneSample(ctx context.Context, round uint64, prec, selected bool) (bool, time.Duration) {
 	l := a.lane
 	readRadius, readIncreases := a.store.RadiusState()
 	depth := readRadius + a.store.CapacityDoubling()
@@ -175,13 +206,15 @@ func (a *Agent) laneSample(ctx context.Context, round uint64, prec bool) (bool, 
 	if !a.overlayMayPlay(ctx) {
 		return failed("staked overlay is not the node's")
 	}
-	playing, err := a.isPlayingOn(ctx, l.contract, depth)
-	if err != nil {
-		return failed("play check failed")
-	}
-	if !playing {
-		l.skip(skipNotSelected)
-		return false, 0
+	if !selected {
+		playing, err := a.isPlayingOn(ctx, l.contract, depth)
+		if err != nil {
+			return failed("play check failed")
+		}
+		if !playing {
+			l.skip(skipNotSelected)
+			return false, 0
+		}
 	}
 	if prec {
 		l.metrics.Precedence.WithLabelValues("given").Inc()
@@ -344,6 +377,14 @@ func (a *Agent) laneCommitSend(ctx context.Context, sample SampleData, r, otherB
 	if a.skipBehindBlockedNonce(commit, r) {
 		return
 	}
+	plays := int64(1)
+	if _, mainCommitted := a.state.CommitKey(r); mainCommitted {
+		plays = 2
+	}
+	if _, ok, err := a.hasEnoughFundsFor(ctx, plays); err != nil || !ok {
+		failed("insufficient funds for both plays")
+		return
+	}
 	if !l.isMarked(r - 1) {
 		ok, read := a.laneAnchorMatches(ctx, sample)
 		if !read {
@@ -498,6 +539,7 @@ func (a *Agent) laneClaim(ctx context.Context, round uint64) {
 		return
 	}
 	c.won = true
+	c.decide()
 	if a.skipBehindBlockedNonce(claim, round) {
 		return
 	}
@@ -557,6 +599,16 @@ func (a *Agent) beforeMainClaim(ctx context.Context, round uint64) bool {
 		return false
 	}
 	c := l.claimFor(round)
+	// the lane's winner answer is read without blocking: before it has
+	// answered, the main claim goes ahead as today (spec section 7)
+	select {
+	case <-c.decided:
+	default:
+		return false
+	}
+	if !c.won {
+		return false
+	}
 	length := a.rounds.Length()
 	limit := round*length + length/2 + length/4
 	for {

@@ -75,7 +75,7 @@ func TestJoinEarlyStateSeparateKey(t *testing.T) {
 	t.Parallel()
 	main := createRedistribution(t, nil, nil)
 	laneAddr := common.HexToAddress("0xf33A7b949C077b5c88534180B84876E07F8A4d06")
-	lane, err := NewJoinEarlyState(main, laneAddr)
+	lane, err := NewJoinEarlyState(main, laneAddr, 100)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,6 +84,9 @@ func TestJoinEarlyStateSeparateKey(t *testing.T) {
 	}
 	if c := lane.roundContract(30); c == nil || *c != laneAddr {
 		t.Fatalf("lane round contract %v, want %v", c, laneAddr)
+	}
+	if live, err := JoinEarlyLiveRounds(main.stateStore, 0, 152); err != nil || len(live) != 1 || live[0].ChainID == nil || *live[0].ChainID != 100 {
+		t.Fatalf("live rounds %+v %v; want round 30 on chain 100", live, err)
 	}
 	if _, ok := main.CommitKey(30); ok {
 		t.Fatal("the lane's commit key is in the main state")
@@ -96,12 +99,21 @@ func TestJoinEarlyStateSeparateKey(t *testing.T) {
 	if err != nil || !owed {
 		t.Fatalf("HasJoinEarlyOwed = %v, %v; want true", owed, err)
 	}
-	reopened, err := NewJoinEarlyState(main, laneAddr)
+	reopened, err := NewJoinEarlyState(main, laneAddr, 100)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := reopened.CommitKey(30); !ok {
 		t.Fatal("lane commit key not persisted under the lane key")
+	}
+
+	// round 30's reveal phase ends at block 30*152+76: owed before it,
+	// not after (the deadline OwedAtStart uses)
+	if live, _ := JoinEarlyLiveRounds(main.stateStore, 30*152+75, 152); len(live) != 1 {
+		t.Fatalf("round 30 not owed at its last reveal block: %+v", live)
+	}
+	if live, _ := JoinEarlyLiveRounds(main.stateStore, 30*152+76, 152); len(live) != 0 {
+		t.Fatalf("round 30 still owed after its reveal phase: %+v", live)
 	}
 
 	main.SetCurrentEvent(reveal, 33)

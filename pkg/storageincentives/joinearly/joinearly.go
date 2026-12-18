@@ -113,14 +113,15 @@ func (o Options) ForChain(chainID int64) (lane Lane, ok bool, err error) {
 	return Lane{}, false, nil
 }
 
-// WatchBlocksFor caps the watch block for a round length at L/4 - 3 (35 at
-// 152): a commit seen at that block can still be answered by a commit mined
-// in the next block, the last the contract accepts before PhaseLastBlock()
-// at L/4 - 1. capped reports a cap.
+// WatchBlocksFor caps the watch block for a round length at L/4 - 5 (33 at
+// 152): a commit seen at the watch block W counts 2 blocks deep, at W + 2,
+// and the lane's own commit, mined at W + 3 at the earliest, must still be
+// mined by L/4 - 2, the last block before PhaseLastBlock(). capped reports
+// a cap.
 func (o Options) WatchBlocksFor(roundLength uint64) (watch uint64, capped bool) {
 	limit := uint64(1)
-	if roundLength/4 > 4 {
-		limit = roundLength/4 - 3
+	if roundLength/4 > 6 {
+		limit = roundLength/4 - 5
 	}
 	if o.WatchBlocks > limit {
 		return limit, true
