@@ -71,11 +71,20 @@ func drainInputs(h *switchHarness, chain int64) JoinEarlyDrainInputs {
 // round contract; deleting the key before the reveal.
 func TestJoinEarlyDrainRevealsOwed(t *testing.T) {
 	t.Parallel()
-	for _, withTx := range []bool{true, false} {
+	for _, tc := range []struct {
+		target common.Address
+		withTx bool
+		want   string
+	}{
+		{swNew, true, "new"},
+		{swNew, false, "new"},
+		// a test chain's override address, unlisted, named by the key only
+		{swThird, false, "third"},
+	} {
 		synctest.Test(t, func(t *testing.T) {
 			h := newSwitchHarness(t, (swS-1)*ljL+ljL/4)
 			h.state.SetCurrentBlock(h.chain.block())
-			storeLaneRound(t, h, swS-1, swNew, 100, false, withTx)
+			storeLaneRound(t, h, swS-1, tc.target, 100, false, tc.withTx)
 			rv, refusal, err := StartJoinEarlyDrain(drainInputs(h, 100))
 			if err != nil || refusal != nil || rv == nil {
 				t.Fatalf("drain: rv %v refusal %v err %v", rv != nil, refusal, err)
@@ -85,7 +94,7 @@ func TestJoinEarlyDrainRevealsOwed(t *testing.T) {
 			if err := rv.Close(); err != nil {
 				t.Fatal(err)
 			}
-			h.only(t, "reveal", "new")
+			h.only(t, "reveal", tc.want)
 			if laneKeyExists(t, h) {
 				t.Fatal("the join-early state was kept after the owed reveal")
 			}
