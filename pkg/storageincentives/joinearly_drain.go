@@ -15,6 +15,7 @@ import (
 	"github.com/ethersphere/bee/v2/pkg/log"
 	"github.com/ethersphere/bee/v2/pkg/storage"
 	"github.com/ethersphere/bee/v2/pkg/storageincentives/redistribution"
+	"github.com/ethersphere/bee/v2/pkg/transaction"
 )
 
 // The join-early lane of v0.1.6-rc.2 (#1001) kept its rounds under
@@ -72,18 +73,39 @@ func StartJoinEarlyDrain(in JoinEarlyDrainInputs) (rv *Revealer, refusal, err er
 	if err != nil {
 		return nil, nil, fmt.Errorf("join-early state: %w", err)
 	}
+	// every owed round needs a known target; a lane commit always went to
+	// the new contract, version 1 of the list, which is the fallback when
+	// neither the stored transaction nor the key names it
+	targets := make(map[uint64]common.Address, len(owed))
+	for _, r := range owed {
+		addr := laneTarget(in.Main.txService, state, r.Round)
+		if addr == (common.Address{}) {
+			addr = laneFallback(in.Contracts)
+		}
+		if addr == (common.Address{}) {
+			in.Logger.Error(nil, "join-early state: a lane reveal is owed but its contract is not known; the state is kept and the reveal is not sent", "round", r.Round)
+			return nil, nil, nil
+		}
+		targets[r.Round] = addr
+	}
 	rv = in.Main.NewSibling(state, nil, in.Logger)
 	rv.SetRevealTarget(func(round uint64) redistribution.Contract {
-		return in.Contracts.ForAddress(laneTarget(rv, state, round))
+		if addr, ok := targets[round]; ok {
+			return in.Contracts.ForAddress(addr)
+		}
+		return in.Contracts.ForAddress(laneFallback(in.Contracts))
 	})
 	in.Logger.Info("join-early state: sending a reveal owed from v0.1.6-rc.2, then deleting the state", "round", owed[0].Round)
 	ctx, cancel := context.WithCancel(context.Background())
 	rv.earlyCancel = cancel
 	rv.wg.Go(func() {
 		rv.earlyReveal(ctx)
-		// a stop during the reveal keeps the key, so the next start
-		// sends it again
-		if ctx.Err() != nil {
+		// the early reveal returns on a stop, and also when it only
+		// estimates that nothing is owed; the key goes only once every
+		// owed round is revealed or a real head shows its claim phase has
+		// started, so a stop before the reveal keeps it for the next start
+		if !laneSettled(ctx, rv, state, owed) {
+			in.Logger.Warning("join-early state: kept; a lane reveal may still be owed and is tried again at the next start", "round", owed[0].Round)
 			return
 		}
 		if err := deleteJoinEarlyState(store, in.Logger); err != nil {
@@ -93,16 +115,49 @@ func StartJoinEarlyDrain(in JoinEarlyDrainInputs) (rv *Revealer, refusal, err er
 	return rv, nil, nil
 }
 
+// laneSettled reports whether every owed lane round is revealed, or past
+// its reveal phase by a real head.
+func laneSettled(ctx context.Context, rv *Revealer, state *RedistributionState, owed []JoinEarlyRound) bool {
+	var (
+		head    uint64
+		headOK  bool
+		headSet bool
+	)
+	for _, r := range owed {
+		if state.HasRevealed(r.Round) {
+			continue
+		}
+		if !headSet {
+			head, headOK = rv.realHead(ctx)
+			headSet = true
+		}
+		if !headOK || head < rv.claimStart(r.Round) {
+			return false
+		}
+	}
+	return true
+}
+
 // laneTarget is the contract a lane round's commit went to: the target of
-// its stored commit transaction, else the contract stored with its key.
-func laneTarget(rv *Revealer, state *RedistributionState, round uint64) common.Address {
-	if tx := state.CommitTx(round); tx != (common.Hash{}) {
-		if st, err := rv.txService.StoredTransaction(tx); err == nil && st.To != nil {
+// its stored commit transaction, else the contract stored with its key;
+// zero when neither is known.
+func laneTarget(tx transaction.Service, state *RedistributionState, round uint64) common.Address {
+	if h := state.CommitTx(round); h != (common.Hash{}) {
+		if st, err := tx.StoredTransaction(h); err == nil && st.To != nil {
 			return *st.To
 		}
 	}
 	if c := state.roundContract(round); c != nil {
 		return *c
+	}
+	return common.Address{}
+}
+
+// laneFallback is version 1 of the list, the new contract every lane
+// commit went to; zero when the list has none.
+func laneFallback(cs redistribution.Contracts) common.Address {
+	if a := cs.Addresses(); len(a) > 1 {
+		return a[1]
 	}
 	return common.Address{}
 }

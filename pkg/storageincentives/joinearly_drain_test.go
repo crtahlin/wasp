@@ -5,15 +5,19 @@
 package storageincentives
 
 import (
+	"context"
 	"errors"
+	"math/big"
 	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethersphere/bee/v2/pkg/log"
 	"github.com/ethersphere/bee/v2/pkg/storage"
+	"github.com/ethersphere/bee/v2/pkg/storageincentives/redistribution"
 	"github.com/ethersphere/bee/v2/pkg/swarm"
 	"github.com/ethersphere/bee/v2/pkg/transaction"
 )
@@ -25,8 +29,11 @@ import (
 func storeLaneRound(t *testing.T, h *switchHarness, round uint64, target common.Address, chain int64, revealed, tx bool) {
 	t.Helper()
 	status := NewStatus()
-	rd := RoundData{CommitKey: []byte{1}, HasRevealed: revealed, Contract: &target, ChainID: &chain}
-	if tx {
+	rd := RoundData{CommitKey: []byte{1}, HasRevealed: revealed, ChainID: &chain}
+	if target != (common.Address{}) {
+		rd.Contract = &target
+	}
+	if tx && target != (common.Address{}) {
 		hash := common.Hash{0x77, byte(round)}
 		to := target
 		h.stored[hash] = &transaction.StoredTransaction{To: &to}
@@ -135,4 +142,155 @@ func TestJoinEarlyDrainOtherChain(t *testing.T) {
 	if !laneKeyExists(t, h) {
 		t.Fatal("the key of a reveal owed on another chain was deleted")
 	}
+}
+
+// laneRevealer is a drain Revealer on the stored lane state that is not
+// started, revealing through the new contract.
+func laneRevealer(t *testing.T, h *switchHarness) *Revealer {
+	t.Helper()
+	state, err := NewJoinEarlyState(h.state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rv := h.agent.revealer.NewSibling(state, nil, log.Noop)
+	rv.SetRevealTarget(func(uint64) redistribution.Contract { return h.other })
+	t.Cleanup(func() { _ = rv.Close() })
+	return rv
+}
+
+// TestJoinEarlyDrainStopKeepsKey: a stop (Close) before the owed lane
+// reveal is mined keeps redistribution_join_early_state, so the next start
+// sends the reveal again (#1008).
+func TestJoinEarlyDrainStopKeepsKey(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		h := newSwitchHarness(t, (swS-1)*ljL+2)
+		h.state.SetCurrentBlock(h.chain.block())
+		storeLaneRound(t, h, swS-1, swNew, 100, false, true)
+		rv, _, err := StartJoinEarlyDrain(drainInputs(h, 100))
+		if err != nil || rv == nil {
+			t.Fatalf("drain: %v", err)
+		}
+		synctest.Wait()
+		if err := rv.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if !laneKeyExists(t, h) {
+			t.Fatal("the key was deleted after a stop before the reveal")
+		}
+		if n := h.log.count("reveal:new"); n != 0 {
+			t.Fatalf("revealed before the reveal phase: %v", h.log.list())
+		}
+	})
+}
+
+// headFails is the fake chain with every header read failing.
+type headFails struct{ *fakeChain }
+
+func (headFails) HeaderByNumber(context.Context, *big.Int) (*types.Header, error) {
+	return nil, errors.New("no header")
+}
+
+// TestJoinEarlyDrainKeepsKeyUnconfirmed: when the early reveal gives up
+// on an estimate alone, with no real head to confirm that the round's
+// reveal phase is over and no reveal, the key is kept for the next start
+// (#1008). Mutation caught: deleting the key once the early reveal
+// returns.
+func TestJoinEarlyDrainKeepsKeyUnconfirmed(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		h := newSwitchHarness(t, swS*ljL)
+		storeLaneRound(t, h, swS-1, swNew, 100, false, true)
+		// the last block seen is past the claim start: the estimate says
+		// nothing is owed, and no header can be read to confirm it
+		h.state.SetCurrentBlock(swS * ljL)
+		h.agent.revealer.backend = headFails{h.chain}
+		in := drainInputs(h, 100)
+		in.Block = (swS-1)*ljL + ljL/4 // the lane's own estimate: owed
+		rv, _, err := StartJoinEarlyDrain(in)
+		if err != nil || rv == nil {
+			t.Fatalf("drain: %v", err)
+		}
+		time.Sleep(10 * testBlockTime)
+		synctest.Wait()
+		_ = rv.Close()
+		if !laneKeyExists(t, h) {
+			t.Fatal("the key was deleted without a reveal or a confirmed head")
+		}
+	})
+}
+
+// TestJoinEarlyDrainTargetFallback: a lane round whose contract neither
+// the stored commit transaction nor the key names is revealed to version
+// 1, the new contract every lane commit went to; with no version 1 known
+// the key is kept and nothing is sent (#1008). Mutation caught: revealing
+// to the zero address.
+func TestJoinEarlyDrainTargetFallback(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		h := newSwitchHarness(t, (swS-1)*ljL+ljL/4)
+		h.state.SetCurrentBlock(h.chain.block())
+		storeLaneRound(t, h, swS-1, common.Address{}, 100, false, false)
+		rv, _, err := StartJoinEarlyDrain(drainInputs(h, 100))
+		if err != nil || rv == nil {
+			t.Fatalf("drain: %v", err)
+		}
+		time.Sleep(time.Duration(ljL/4) * testBlockTime)
+		synctest.Wait()
+		_ = rv.Close()
+		h.only(t, "reveal", "new")
+	})
+	synctest.Test(t, func(t *testing.T) {
+		h := newSwitchHarness(t, (swS-1)*ljL+ljL/4)
+		h.state.SetCurrentBlock(h.chain.block())
+		storeLaneRound(t, h, swS-1, common.Address{}, 100, false, false)
+		in := drainInputs(h, 100)
+		in.Contracts = redistribution.SingleAt(swOld, h.main)
+		rv, _, err := StartJoinEarlyDrain(in)
+		if err != nil || rv != nil {
+			t.Fatalf("drain without a known contract: rv %v, err %v", rv != nil, err)
+		}
+		if !laneKeyExists(t, h) || len(h.log.list()) != 0 {
+			t.Fatalf("key kept %v, calls %v", laneKeyExists(t, h), h.log.list())
+		}
+	})
+}
+
+// TestRevealPendingReportsDrain: with nothing pending on the main play,
+// the API's RevealPending reports the drain's owed reveal and its deadline
+// (#1008). Mutation caught: RevealPending ignores the drain.
+func TestRevealPendingReportsDrain(t *testing.T) {
+	t.Parallel()
+	h := newSwitchHarness(t, (swS-1)*ljL+ljL/4)
+	h.state.SetCurrentBlock(h.chain.block())
+	storeLaneRound(t, h, swS-1, swNew, 100, false, true)
+	if pending, _ := h.agent.RevealPending(); pending {
+		t.Fatal("the main play has nothing pending")
+	}
+	h.agent.drain = laneRevealer(t, h)
+	pending, safe := h.agent.RevealPending()
+	if !pending || safe != (swS-1)*ljL+ljL/2-1 {
+		t.Fatalf("pending %v, safe to restart after %d", pending, safe)
+	}
+}
+
+// TestRevealerPairCoversLane: the stop guard over the main and the drain
+// Revealer reports the drain's pending reveal and, on a stop, sends it
+// (#1008). Mutations caught: Pending ignores the lane; Wait skips it.
+func TestRevealerPairCoversLane(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		h := newSwitchHarness(t, (swS-1)*ljL+ljL/4)
+		h.state.SetCurrentBlock(h.chain.block())
+		storeLaneRound(t, h, swS-1, swNew, 100, false, true)
+		pair := RevealerPair{Main: h.agent.revealer, Lane: laneRevealer(t, h)}
+		round, deadline, ok := pair.Pending()
+		if !ok || round != swS-1 || deadline != (swS-1)*ljL+ljL/2 {
+			t.Fatalf("pending %v round %d deadline %d", ok, round, deadline)
+		}
+		if err := pair.Wait(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		h.only(t, "reveal", "new")
+	})
 }
