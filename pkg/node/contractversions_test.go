@@ -7,9 +7,16 @@ package node
 import (
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethersphere/bee/v2/pkg/config"
+	"github.com/ethersphere/bee/v2/pkg/log"
+	erc20mock "github.com/ethersphere/bee/v2/pkg/settlement/swap/erc20/mock"
+	"github.com/ethersphere/bee/v2/pkg/statestore/mock"
+	"github.com/ethersphere/bee/v2/pkg/storageincentives"
+	"github.com/ethersphere/bee/v2/pkg/transaction/backendmock"
+	transactionmock "github.com/ethersphere/bee/v2/pkg/transaction/mock"
 )
 
 // TestValidateContractVersionsAtStart: the compiled-in lists pass; a
@@ -46,5 +53,39 @@ func TestStakingVersionZero(t *testing.T) {
 	}
 	if v := stakingVersion0(config.Mainnet.StakingVersions); v.Address != common.HexToAddress("0xda2a16EE889E7F04980A8d597b48c8D51B9518F4") {
 		t.Fatalf("mainnet staking %s", v.Address)
+	}
+}
+
+// TestConfirmChainAfterRestartKeepsRecord: after a restart whose stored
+// record names the new contract with an earlier confirmation block, the
+// record seed is the persisted address, so a confirming check before any
+// commit of the run writes the later block and keeps the address (#947,
+// the #945 spec, section 2). Mutation caught: seeding version 0 or a
+// zero address when a record exists (nothing is written).
+func TestConfirmChainAfterRestartKeepsRecord(t *testing.T) {
+	t.Parallel()
+	store := mock.NewStateStore()
+	newAddr := config.Mainnet.RedistributionVersions[1].Address
+	if err := store.Put("redistribution_chain", storageincentives.ChainState{RoundLength: 152, ConfirmedAtBlock: 100, ChainID: 100, RedistributionAddress: newAddr}); err != nil {
+		t.Fatal(err)
+	}
+	persisted, have, err := loadPersistedChain(log.Noop, store)
+	if err != nil || !have {
+		t.Fatalf("record not loaded: %v", err)
+	}
+	state, err := storageincentives.NewRedistributionState(log.Noop, common.Address{}, store, erc20mock.New(), transactionmock.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rv := storageincentives.NewRevealer(state, nil, transactionmock.New(), backendmock.New(), func() time.Duration { return time.Second }, 152, log.Noop)
+	defer rv.Close()
+	rv.SetChain(storageincentives.ChainState{RoundLength: 152, ChainID: 100, RedistributionAddress: recordSeed(config.Mainnet.RedistributionVersions, common.Address{}, persisted, have)})
+	rv.ConfirmChain(500)
+	got, ok, err := storageincentives.LoadChainState(store)
+	if err != nil || !ok {
+		t.Fatalf("record gone: %v", err)
+	}
+	if got.ConfirmedAtBlock != 500 || got.RedistributionAddress != newAddr {
+		t.Fatalf("record %+v, want block 500 and the new contract", got)
 	}
 }
