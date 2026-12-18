@@ -5,8 +5,12 @@
 package node
 
 import (
+	"context"
 	"testing"
 	"time"
+
+	"github.com/ethereum/go-ethereum"
+	"github.com/ethereum/go-ethereum/core/types"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethersphere/bee/v2/pkg/log"
@@ -129,5 +133,38 @@ func TestJoinEarlyRefusalAfterLaneReveal(t *testing.T) {
 				t.Fatalf("stop guard %T, want the pair over both revealers", b.revealGuard)
 			}
 		})
+	}
+}
+
+// countingLogs counts eth_getLogs calls.
+type countingLogs struct{ n int }
+
+func (c *countingLogs) FilterLogs(context.Context, ethereum.FilterQuery) ([]types.Log, error) {
+	c.n++
+	return nil, nil
+}
+
+// TestSettingOffNoLane: with the setting off and no lane round in the
+// state, no lane is built, the stop guard stays the main Revealer, no log
+// is read and nothing is refused, so the node runs main's code paths
+// (#1001, spec section 11). Mutation caught: building the lane whatever
+// the setting.
+func TestSettingOffNoLane(t *testing.T) {
+	t.Parallel()
+	for _, chainID := range []int64{100, 11155111, 4242} {
+		main, store := joinEarlySetup(t, false, 0)
+		b := &Bee{revealGuard: main}
+		logs := &countingLogs{}
+		lane, refusal, err := b.startJoinEarly(joinEarlyInputs{
+			opts: JoinEarlyOptions{PrecedenceRounds: 4}, chainID: chainID, mainAddr: oldMainnetAddr, main: main,
+			txService: transactionmock.New(), logs: logs, store: store,
+			overlay: swarm.RandAddress(t), logger: log.Noop, roundLength: 152, blockTime: func() time.Duration { return time.Second },
+		})
+		if lane != nil || refusal != nil || err != nil {
+			t.Fatalf("chain %d: lane %v, refusal %v, err %v; want none", chainID, lane != nil, refusal, err)
+		}
+		if b.revealGuard != revealGuard(main) || logs.n != 0 {
+			t.Fatalf("chain %d: guard changed or %d log reads", chainID, logs.n)
+		}
 	}
 }
