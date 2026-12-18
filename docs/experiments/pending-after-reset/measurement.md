@@ -78,11 +78,26 @@ On both builds, in every valid run, `n1` sent no commit and no reveal in the new
 - **The test commit carries the declarations.** So that the tests could be compiled and run against `main`'s behaviour before the change, the first commit adds the names the tests use (`DroppedAtReset`, `ErrDroppedAtReset`, `CancelReasonReset`, the state-store key name) with no code that reads or sets them.
 - **Same-hash re-sign** (runs 4 and 5 of the change, and the invalid run 6), described under "Result". The spec's design does not cover a new transaction that is identical to a marked one; storing it overwrites the marked record, which then carries no mark, and that is correct for a transaction of the new history.
 - **Run order** did not alternate after run 3 (see "Run order" and "Runs not counted").
-- **The bench-1 testnet check of unchanged behaviour** (spec, "Unchanged behaviour") was not run in this change; see "Still open".
+
+## Unchanged behaviour on the bench-1 testnet node
+
+**Measured 2026-12-18, Sepolia, no chain profile, started without `transaction-reset-nonce-floor`.** Each build made three chequebook deposits through the API, one after another, each waited for until mined, with `node/transaction` at `all`.
+
+| Build | Send | Endpoint pending nonce | Floor | Kept pending | Chosen nonce | Mined |
+|---|---|---|---|---|---|---|
+| `origin/main` (`6d9c8c36d`) | 1 | 690 | 653 | 0 | 690 | yes |
+| `origin/main` | 2 | 691 | 691 | 0 | 691 | yes |
+| `origin/main` | 3 | 692 | 692 | 0 | 692 | yes |
+| this branch (`4c609ddde`) | 1 | 693 | 693 | 0 | 693 | yes |
+| this branch | 2 | 694 | 694 | 0 | 694 | yes |
+| this branch | 3 | 695 | 695 | 0 | 695 | yes |
+
+- On both builds the chosen nonce equalled the endpoint's pending nonce on every send, and the warning of section 3 (a kept entry above a gap) did not appear.
+- The public endpoints answered some sends with transport failures and another endpoint took them, the same on both builds.
+- **Cost of the run:** the node was selected for round 81345 while the builds were being swapped in round 81344's claim phase. The `origin/main` build, started a few seconds before, logged `skipping round because node is not fully synced`, so the node made no sample and sends no commit in round 81345. No commit means nothing can be frozen; one round's chance of reward was lost because of the restarts, not because of either build.
 
 ## Still open
 
-- **The unchanged-behaviour check on the bench-1 testnet node** (three non-lottery sends per build, `next nonce` equal to `pending_nonce`, no section 3 warning).
 - **Section 1a on a chain** (a new transaction at a transfer's nonce when the endpoint does not hold the transfer). Anvil has one pool, and in every run it held the transfer. Covered only by test 17.
 - **A lagging endpoint at the reset, the removed owed reveal, pools the transfer does not reach** (spec, "Not covered on this setup"): not run.
 - **Decision on the same-hash re-sign** (runs 4 and 5): counted as passes. The negative-result rule is there so that no operation of the replaced history runs again. In these runs the node won round 4 of the new history and signed a new claim for it at the first free nonce; because signing is deterministic and the data and fee were the same, its bytes equalled a marked record of the replaced history. The operation that ran is the one the new history asked for, and it was mined. The rule is read as "no marked transaction is sent again by a resend, rebroadcast, replace or cancel", which held in every run. A node change to avoid the coincidence was not made: it would have to sign a different but equivalent transaction for no gain.
