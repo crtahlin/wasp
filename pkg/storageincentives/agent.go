@@ -789,6 +789,9 @@ func (a *Agent) skipBehindBlockedNonce(phase PhaseType, round uint64) bool {
 		a.metrics.SkippedBlockedNonce.WithLabelValues(phase.String()).Inc()
 		a.logger.Error(nil, fmt.Sprintf("skipping round %d: nonce %d blocked (%s)", round, nonce, reason),
 			"phase", phase.String(), "round", round, "nonce", nonce, "reason", reason)
+		if a.lane != nil {
+			a.lane.countClaimBlocking(txService, nonce)
+		}
 	}
 	return true
 }

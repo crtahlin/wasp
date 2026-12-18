@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"strings"
 	"sync"
 	"time"
 
@@ -57,6 +58,9 @@ const (
 	skipCheckFailed      = "check_failed"
 	skipAnchorMismatch   = "anchor_mismatch"
 	skipAnchorUnverified = "anchor_unverified"
+	// skipClaimBlocking: a lane claim still pending holds the nonce a
+	// later commit or claim would need, so that one is skipped (#1001)
+	skipClaimBlocking = "claim_blocking"
 )
 
 // LogFilterer reads chain logs.
@@ -528,3 +532,19 @@ func (noLaneContract) RoundAnchorAtElsewhere(context.Context, uint64) ([]byte, e
 	return nil, errNoLaneContract
 }
 func (noLaneContract) EstimateCommit(context.Context, uint64) error { return errNoLaneContract }
+
+// countClaimBlocking counts a skip behind a blocked nonce whose blocking
+// transaction is a lane claim, still pending after its claim phase.
+func (l *JoinEarly) countClaimBlocking(tx transaction.Service, nonce uint64) {
+	for _, b := range tx.BlockedBefore(nonce + 1) {
+		if b.Nonce != nonce {
+			continue
+		}
+		st, err := tx.StoredTransaction(b.Hash)
+		if err != nil || st.To == nil || *st.To != l.lane.Address || !strings.HasPrefix(st.Description, "claim win transaction") {
+			return
+		}
+		l.skip(skipClaimBlocking)
+		return
+	}
+}

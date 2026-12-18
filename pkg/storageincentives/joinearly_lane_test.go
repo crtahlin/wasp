@@ -1388,3 +1388,38 @@ func TestLaneCommitAfterMainSkips(t *testing.T) {
 		}
 	})
 }
+
+// TestClaimBlockingCounted: a lane claim still pending that blocks the
+// nonce a later main commit needs makes that commit skip, counted with
+// reason claim_blocking; a blocker that is not a lane claim is not
+// counted there. Mutation caught: no count.
+func TestClaimBlockingCounted(t *testing.T) {
+	t.Parallel()
+	for _, laneClaim := range []bool{true, false} {
+		h := newLaneHarness(t, 0, laneOpts{play: true})
+		to, desc := ljLaneAddr, "claim win transaction"
+		if !laneClaim {
+			to, desc = common.HexToAddress("0x1234"), "withdraw"
+		}
+		blocker := common.Hash{0xb1}
+		h.revealerTx(
+			transactionmock.WithBlockedNonceFunc(func() (uint64, string, bool) { return 4, "pending past its phase", true }),
+			transactionmock.WithBlockedBeforeFunc(func(uint64) []transaction.BlockedTransaction {
+				return []transaction.BlockedTransaction{{Hash: blocker, Nonce: 4}}
+			}),
+			transactionmock.WithStoredTransactionFunc(func(common.Hash) (*transaction.StoredTransaction, error) {
+				return &transaction.StoredTransaction{To: &to, Description: desc}, nil
+			}),
+		)
+		if !h.agent.skipBehindBlockedNonce(commit, ljRound) {
+			t.Fatal("commit not skipped behind the blocked nonce")
+		}
+		want := 0.0
+		if laneClaim {
+			want = 1
+		}
+		if got := skips(t, h.lane, skipClaimBlocking); got != want {
+			t.Fatalf("lane claim %v: claim_blocking %v, want %v", laneClaim, got, want)
+		}
+	}
+}
