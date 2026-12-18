@@ -64,7 +64,6 @@ environment variables:
 | `LC_BIN_N<i>` | the binary of node `i`, for example `LC_BIN_N2` for `n2`, so that two builds can be compared in one run on the same chain | `LC_BIN` |
 | `LC_NODE_BLOCK_TIME` | `unset` leaves `block-time` out of every `bee.yaml`, so the nodes use the block time they measure from the chain's headers (an explicit `block-time` wins over the measured one) | the chain's block time in whole seconds |
 | `LC_SECOND_REDISTRIBUTION` | `v0.9.5` also builds storage-incentives v0.9.5 (commit `86242daa`, archive checked against a pinned sha256), checks its Redistribution bytecode against ABI module v0.9.5 at L = 152, deploys it with the first deploy's staking, postage stamp and price oracle, grants it `PRICE_UPDATER_ROLE` and `REDISTRIBUTOR_ROLE`, and adds it to `deployed.json` as `redistribution_v095` (#1001) | unset: one contract |
-| `LC_JOIN_EARLY_N<i>` | `true` turns on the join-early lane of node i on that second contract, through the test overrides; `LC_JOIN_EARLY_UNTIL_ROUND` is its end round | off |
 | `LC_RUN` | run directory | `~/.cache/wasp-localchain/runs/<UTC time>` |
 | `LC_PORT` | anvil port; node `i` uses `LC_PORT+10i+88` (API), `+89` (p2p), `+90` (its proxy) | 19545 |
 | `LC_RESERVE`, `LC_UPLOAD_KB` | reserve capacity of each node, data uploaded to fill it | 4096 chunks, 10240 KB |
@@ -264,7 +263,7 @@ In the run directory:
 | `fault lag NODE N` | that node's proxy acts as an endpoint `N` blocks behind: head, "latest", headers, receipts and logs above it are not there | `eth_blockNumber` through the proxy |
 | `fault nocall NODE` | that node's proxy answers every `eth_call` with an error; everything else passes | |
 | `fault nocall NODE silent` | `eth_call` gets no answer for 60 s | |
-| `fault nologs NODE` | that node's proxy answers every `eth_getLogs` with an error; everything else passes (the join-early lane's reads, #1001) | |
+| `fault nologs NODE` | that node's proxy answers every `eth_getLogs` with an error; everything else passes (an endpoint fault; added for the join-early lane of #1001, which #1008 removed) | |
 | `fault pass NODE` | back to normal | |
 | `fault blocktime N` | `evm_setIntervalMining`: from now on anvil mines a block every `N` seconds, a whole number; the chain keeps running | the line in `faults.log` names the head at the command; the header timestamps in `headers.tsv` step by `N` from the next block or the one after |
 
