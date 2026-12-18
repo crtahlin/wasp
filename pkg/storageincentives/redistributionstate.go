@@ -25,6 +25,10 @@ const loggerNameNode = "nodestatus"
 
 const (
 	redistributionStatusKey = "redistribution_state"
+	// joinEarlyStatusKey holds the join-early lane's rounds (#1001). No
+	// build without the lane reads or writes it, so an older build can
+	// neither misread nor drop the lane's data.
+	joinEarlyStatusKey      = "redistribution_join_early_state"
 	purgeStaleDataThreshold = 10
 )
 
@@ -45,6 +49,14 @@ type RedistributionState struct {
 	// after the last such report is trusted. Not persisted.
 	uncheckedSamples map[uint64]struct{}
 	uncheckedKeys    map[uint64]struct{}
+	// key is the state-store key of the status.
+	key string
+	// clock, when not nil, is the state the current block, round and phase
+	// are read from: the main state, for the join-early lane's state.
+	clock *RedistributionState
+	// commitContract, when not nil, is stored with every commit key as
+	// RoundData.Contract: the lane's contract (#1001).
+	commitContract *common.Address
 }
 
 // Status provide internal status of the nodes in the redistribution game
@@ -101,6 +113,10 @@ type RoundData struct {
 	// stored in the commit key's synced write (#933). Nil in data stored
 	// by an older build.
 	CommitAnchor []byte `json:",omitempty"`
+	// Contract is the contract a join-early lane commit of the round went
+	// to, written in the same synced write as the commit key. Never set in
+	// redistribution_state, which stays byte-identical (#1001).
+	Contract *common.Address `json:"Contract,omitempty"`
 }
 
 type SampleData struct {
@@ -127,6 +143,7 @@ func NewRedistributionState(logger log.Logger, ethAddress common.Address, stateS
 		currentBalance: big.NewInt(0),
 		txService:      contract,
 		status:         NewStatus(),
+		key:            redistributionStatusKey,
 	}
 
 	status, err := s.Status()
@@ -235,17 +252,91 @@ func (r *RedistributionState) deleteRound(round uint64) error {
 	return nil
 }
 
+// NewJoinEarlyState is the join-early lane's state (#1001): its rounds
+// under their own key, its current block, round and phase read from main,
+// and contract stored with every commit key.
+func NewJoinEarlyState(main *RedistributionState, contract common.Address) (*RedistributionState, error) {
+	var cp *common.Address
+	if contract != (common.Address{}) {
+		c := contract
+		cp = &c
+	}
+	s := &RedistributionState{
+		ethAddress:     main.ethAddress,
+		stateStore:     main.stateStore,
+		erc20Service:   main.erc20Service,
+		logger:         main.logger,
+		currentBalance: big.NewInt(0),
+		txService:      main.txService,
+		status:         NewStatus(),
+		key:            joinEarlyStatusKey,
+		clock:          main,
+		commitContract: cp,
+	}
+	status, err := s.Status()
+	if err != nil {
+		if !errors.Is(err, storage.ErrNotFound) {
+			return nil, err
+		}
+		status = NewStatus()
+	}
+	s.status = status
+	// a lane sample or key from before this start is unchecked (#933)
+	s.uncheckedSamples = make(map[uint64]struct{})
+	s.uncheckedKeys = make(map[uint64]struct{})
+	s.markUncheckedLocked()
+	return s, nil
+}
+
+// HasJoinEarlyRounds reports whether the join-early lane's key holds a
+// round with a commit key, revealed or not: the lane is then built to send
+// an owed reveal and claim a won round whatever the settings (#1001).
+func HasJoinEarlyRounds(store storage.StateStorer) (bool, error) {
+	status := NewStatus()
+	if err := store.Get(joinEarlyStatusKey, status); err != nil {
+		if errors.Is(err, storage.ErrNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	for _, rd := range status.RoundData {
+		if rd.CommitKey != nil {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// HasJoinEarlyOwed reports whether the join-early lane's key holds a round
+// with a commit key and no reveal, so that its reveal is sent whatever the
+// setting (#1001).
+func HasJoinEarlyOwed(store storage.StateStorer) (bool, error) {
+	status := NewStatus()
+	if err := store.Get(joinEarlyStatusKey, status); err != nil {
+		if errors.Is(err, storage.ErrNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	for _, rd := range status.RoundData {
+		if rd.CommitKey != nil && !rd.HasRevealed {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // Status returns the node status
 func (r *RedistributionState) Status() (*Status, error) {
 	status := NewStatus()
-	if err := r.stateStore.Get(redistributionStatusKey, status); err != nil {
+	if err := r.stateStore.Get(r.key, status); err != nil {
 		return nil, err
 	}
 	return status, nil
 }
 
 func (r *RedistributionState) save() {
-	err := r.stateStore.Put(redistributionStatusKey, r.status)
+	err := r.stateStore.Put(r.key, r.status)
 	if err != nil {
 		r.logger.Error(err, "saving redistribution status")
 	}
@@ -253,7 +344,7 @@ func (r *RedistributionState) save() {
 
 // saveSync writes the status with a synced write and returns its error.
 func (r *RedistributionState) saveSync() error {
-	return r.stateStore.PutSync(redistributionStatusKey, r.status)
+	return r.stateStore.PutSync(r.key, r.status)
 }
 
 // SetERC20Service sets the token service, which the node creates after the
@@ -274,6 +365,9 @@ func (r *RedistributionState) SetCurrentBlock(block uint64) {
 
 // lastBlock returns the last block read and when it was read.
 func (r *RedistributionState) lastBlock() (uint64, time.Time) {
+	if r.clock != nil {
+		return r.clock.lastBlock()
+	}
 	r.mtx.Lock()
 	defer r.mtx.Unlock()
 	return r.status.Block, time.Unix(r.status.BlockSeenAt, 0)
@@ -439,11 +533,28 @@ func (r *RedistributionState) setCommitKey(round uint64, commitKey, anchor []byt
 		rd.CommitTxs = nil
 		rd.CommitConfirmed = false
 		rd.CommitAnchor = anchor
+		if r.commitContract != nil {
+			c := *r.commitContract
+			rd.Contract = &c
+		}
 	}); err != nil {
 		return err
 	}
 	r.trustKey(round)
 	return nil
+}
+
+// roundContract returns the contract stored with the round's commit key
+// by the join-early lane; nil when none was stored.
+func (r *RedistributionState) roundContract(round uint64) *common.Address {
+	r.mtx.Lock()
+	defer r.mtx.Unlock()
+	c := r.status.RoundData[round].Contract
+	if c == nil {
+		return nil
+	}
+	cc := *c
+	return &cc
 }
 
 // SetCommitTx lists the commit's signed hash with a synced write, before
@@ -631,12 +742,18 @@ func (r *RedistributionState) SetHasRevealed(round uint64) {
 }
 
 func (r *RedistributionState) currentRoundAndPhase() (uint64, PhaseType) {
+	if r.clock != nil {
+		return r.clock.currentRoundAndPhase()
+	}
 	r.mtx.Lock()
 	defer r.mtx.Unlock()
 	return r.status.Round, r.status.Phase
 }
 
 func (r *RedistributionState) currentBlock() uint64 {
+	if r.clock != nil {
+		return r.clock.currentBlock()
+	}
 	r.mtx.Lock()
 	defer r.mtx.Unlock()
 
@@ -651,10 +768,18 @@ func (r *RedistributionState) currentBlock() uint64 {
 // reveal's key (spec section 7, "The purge keeps an owed round"). A nil
 // stillOwed keeps nothing.
 func (r *RedistributionState) purgeStaleRoundData(stillOwed func(round uint64) bool) {
+	var clockRound uint64
+	if r.clock != nil {
+		clockRound, _ = r.clock.currentRoundAndPhase()
+	}
+
 	r.mtx.Lock()
 	defer r.mtx.Unlock()
 
 	currentRound := r.status.Round
+	if r.clock != nil {
+		currentRound = clockRound
+	}
 
 	if currentRound <= purgeStaleDataThreshold {
 		return

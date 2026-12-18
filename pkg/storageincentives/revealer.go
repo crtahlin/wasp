@@ -203,6 +203,11 @@ type Revealer struct {
 	owedLogged map[owedKey]struct{}
 
 	metrics revealerMetrics
+
+	// revealTarget, when not nil, gives the contract a round's reveal goes
+	// to: the join-early lane's owed-reveal routing (#1001). Set before
+	// the revealer runs.
+	revealTarget func(round uint64) redistribution.Contract
 }
 
 var _ RevealGuard = (*Revealer)(nil)
@@ -251,6 +256,36 @@ func NewRevealer(
 	state.mtx.Unlock()
 
 	return r
+}
+
+// NewSibling builds a Revealer on another state and contract that shares
+// r's transaction service, backend, block times, round length, block order,
+// startup round length and cancel threshold: the join-early lane's (#1001).
+// The sibling never records the chain state (SetChain is not called), so
+// redistribution_chain keeps the main play's values. Call it after r is
+// set up and before either runs.
+func (r *Revealer) NewSibling(state *RedistributionState, contract redistribution.Contract, logger log.Logger) *Revealer {
+	s := NewRevealer(state, contract, r.txService, r.backend, r.blockTime, 0, logger)
+	s.roundLength = r.roundLength
+	s.stepBlockTime = r.stepBlockTime
+	s.startupLength = r.startupLength
+	s.cancelAtRemaining = r.cancelAtRemaining
+	s.order = r.order
+	return s
+}
+
+// SetRevealTarget sets the function that gives the contract a round's
+// reveal goes to (#1001). Call it before the revealer runs.
+func (r *Revealer) SetRevealTarget(f func(round uint64) redistribution.Contract) {
+	r.revealTarget = f
+}
+
+// revealContract is the contract the round's reveal goes to.
+func (r *Revealer) revealContract(round uint64) redistribution.Contract {
+	if r.revealTarget != nil {
+		return r.revealTarget(round)
+	}
+	return r.contract
 }
 
 // State returns the shared redistribution state.
@@ -892,7 +927,7 @@ func (r *Revealer) revealStep(ctx context.Context, round uint64) (bool, error) {
 		}
 	}
 
-	txHash, err := r.contract.Reveal(revealCtx, sample.StorageRadius, sample.ReserveSampleHash.Bytes(), key, hook)
+	txHash, err := r.revealContract(round).Reveal(revealCtx, sample.StorageRadius, sample.ReserveSampleHash.Bytes(), key, hook)
 	if errors.Is(err, transaction.ErrEstimateReverted) {
 		return r.revealEstimateReverted(ctx, round, err)
 	}
