@@ -258,6 +258,8 @@ func (l *JoinEarly) setMainSampling(r uint64, on bool) {
 	defer l.mu.Unlock()
 	if on {
 		l.mainSampling[r] = struct{}{}
+		// a commit handler that ended before this sample does not count
+		delete(l.mainDone, r)
 	} else {
 		delete(l.mainSampling, r)
 	}

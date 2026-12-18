@@ -113,6 +113,12 @@ func (a *Agent) mainSample(ctx context.Context, round uint64) (bool, error) {
 // listed or confirmed, or its commit handler has finished.
 func (a *Agent) mainCommitSettled(r uint64) bool {
 	sampling, done := a.lane.mainState(r)
+	// a main commit handler that ended before the main sample was taken
+	// (the call at commit start while the sample still runs) does not
+	// count: the commit comes after the sample
+	if sampling {
+		return false
+	}
 	if done {
 		return true
 	}

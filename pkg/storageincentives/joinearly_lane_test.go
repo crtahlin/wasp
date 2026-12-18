@@ -1423,3 +1423,34 @@ func TestClaimBlockingCounted(t *testing.T) {
 		}
 	}
 }
+
+// TestLaneWaitsAfterEarlyMainHandler: the main commit handler ran at the
+// commit phase start with no sample yet and ended, while the main sample
+// still runs (precedence, main second); the lane waits for the main
+// sample and the main commit after it (code review round 1, W1). Mutation
+// caught: counting the early handler's end as settled.
+func TestLaneWaitsAfterEarlyMainHandler(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		h := newLaneHarness(t, ljRound*ljL, laneOpts{play: true})
+		h.state.SetCurrentBlock(h.chain.block())
+		h.lane.setMainSampling(ljRound, true)
+		h.lane.markMainCommitDone(ljRound) // handleCommit at phase start, no sample yet
+		h.storeSample(ljRound, true)
+		h.logs.add(ljRound, common.Hash{7}, ljRound*ljL+1)
+		go func() {
+			time.Sleep(6 * testBlockTime)
+			h.lane.setMainSampling(ljRound, false)
+			if err := h.state.SetCommitKey(ljRound, []byte{1}); err != nil {
+				t.Error(err)
+			}
+			if err := h.state.SetCommitTx(ljRound, common.Hash{0xab}); err != nil {
+				t.Error(err)
+			}
+		}()
+		h.agent.laneCommit(commitPhaseCtx(t, h, ljRound), ljRound)
+		if c := h.laneC.commits(); len(c) != 1 || c[0] < ljRound*ljL+6 {
+			t.Fatalf("lane commits %v; want one after the main sample ended at block %d", c, ljRound*ljL+6)
+		}
+	})
+}
