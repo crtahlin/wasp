@@ -79,6 +79,8 @@ func (t *transactionService) keptPending(ctx context.Context) (map[common.Hash]u
 	chainNonce, nonceErr := t.backend.NonceAt(ctx, t.sender, nil)
 	if nonceErr != nil {
 		t.logger.Debug("chain nonce unavailable; keeping every pending transaction", "error", nonceErr)
+	} else {
+		t.pruneResetTransfers(chainNonce)
 	}
 	for _, txHash := range hashes {
 		stored, err := t.StoredTransaction(txHash)

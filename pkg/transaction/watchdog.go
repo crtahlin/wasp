@@ -152,6 +152,7 @@ func (t *transactionService) checkPending(ctx context.Context) {
 		t.logger.Debug("watchdog: chain nonce unavailable", "error", err)
 		return
 	}
+	t.pruneResetTransfers(chainNonce)
 	entries, err := t.pendingEntries()
 	if err != nil {
 		t.logger.Debug("watchdog: pending transactions unavailable", "error", err)

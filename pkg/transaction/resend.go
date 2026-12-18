@@ -63,6 +63,11 @@ func (t *transactionService) ResendTransaction(ctx context.Context, txHash commo
 		}
 		return &ResendResult{NonceUsed: true}, nil
 	}
+	// after the chain nonce check, as TransactionStatus answers a receipt
+	// before the mark (#985)
+	if stored.DroppedAtReset {
+		return nil, ErrDroppedAtReset
+	}
 
 	tx, err := t.signedTransaction(txHash, stored)
 	if err != nil {

@@ -141,6 +141,9 @@ func (t *transactionService) cancelAtNonce(ctx context.Context, txHash common.Ha
 	if err != nil {
 		return nil, common.Hash{}, notBroadcast(err)
 	}
+	if stored.DroppedAtReset {
+		return stored, common.Hash{}, notBroadcast(ErrDroppedAtReset)
+	}
 	m := meta(stored)
 
 	gasFeeCap, gasTipCap, err := t.backend.SuggestedFeeAndTip(ctx, nil, 0)
