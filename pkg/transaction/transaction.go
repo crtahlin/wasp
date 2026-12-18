@@ -194,6 +194,11 @@ type StoredTransaction struct {
 	// CancelledForReveal is set on a transaction the node cancelled to
 	// protect a reveal.
 	CancelledForReveal bool
+	// DroppedAtReset is set on a transaction that
+	// transaction-reset-nonce-floor found at or above the first free nonce:
+	// the node never sends, replaces or cancels it again (#985). An earlier
+	// build ignores the field.
+	DroppedAtReset bool `json:"droppedAtReset,omitempty"`
 }
 
 // CancelReasonReveal is the CancelReason of a cancellation sent to protect

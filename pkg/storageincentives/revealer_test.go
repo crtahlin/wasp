@@ -756,6 +756,32 @@ func TestRevealCancelledSendsNew(t *testing.T) {
 	}
 }
 
+// A listed reveal that transaction-reset-nonce-floor marked reads as
+// cancelled; with no listed reveal mined, the revealer signs a new reveal
+// and neither replaces nor rebroadcasts the marked one. Test 16 of
+// docs/experiments/pending-after-reset/spec.md (#985).
+func TestRevealDroppedAtResetSendsNew(t *testing.T) {
+	t.Parallel()
+
+	f := revealFixtureInRevealPhase(t)
+	h := f.txs.newHash()
+	f.txs.set(h, transaction.TxCancelled)
+	if err := f.state().AddRevealTx(1, h, 21); err != nil {
+		t.Fatal(err)
+	}
+	if done, err := f.revealer.Reveal(context.Background(), 1); !done || err != nil {
+		t.Fatalf("done %v err %v", done, err)
+	}
+	if _, reveals := f.contract.counts(); reveals != 1 {
+		t.Fatalf("%d reveals, want 1", reveals)
+	}
+	f.txs.mu.Lock()
+	defer f.txs.mu.Unlock()
+	if len(f.txs.replaced) != 0 || len(f.txs.rebroadcast) != 0 {
+		t.Fatalf("replaced %v, rebroadcast %v; want neither", f.txs.replaced, f.txs.rebroadcast)
+	}
+}
+
 // An older reveal mined after a re-send sets HasRevealed; nothing more is
 // sent (test 21).
 func TestRevealOlderHashMined(t *testing.T) {
