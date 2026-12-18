@@ -197,9 +197,8 @@ func validate(p Profile) []error {
 	add(oneOf("l1-data-fee", p.L1DataFee, "none", "op-stack"))
 	add(oneOf("postage.snapshot", p.Postage.Snapshot, SnapshotEmbedded, SnapshotOff))
 	add(oneOf("transactions.monitor-poll", p.Transactions.MonitorPoll, monitorPollConfigured, monitorPollMeasured))
-	if p.Contracts.ABI != ABIV094 {
-		add(fmt.Errorf("contracts.abi: %q is not supported by this build, which has only the built-in %s set (#904)", p.Contracts.ABI, ABIV094))
-	}
+	add(validateABIName(p.Contracts.ABI))
+	errs = append(errs, validateVersions(p)...)
 	if d := p.Postage.ConfirmationDepth; d < 1 || d > MaxConfirmationDepth {
 		add(fmt.Errorf("postage.confirmation-depth %d: must be a number from 1 to %d", d, MaxConfirmationDepth))
 	}
@@ -223,6 +222,55 @@ func validate(p Profile) []error {
 		if !slices.Contains(BytecodeHashNames(), name) {
 			add(fmt.Errorf("contracts.bytecode-hashes.%s: not a contract the start check reads; use %s", name, strings.Join(BytecodeHashNames(), ", ")))
 		}
+	}
+	return errs
+}
+
+// validateABIName checks contracts.abi. It is empty only when the file
+// carries its own versions list, whose entries name their ABIs.
+func validateABIName(name string) error {
+	if name == "" {
+		return nil
+	}
+	if _, ok := RedistributionABI(name); !ok {
+		return fmt.Errorf("contracts.abi: %q is not supported by this build; accepted: %s (#904)", name, strings.Join(ABINames(), ", "))
+	}
+	return nil
+}
+
+// ErrStakingVersions is the refusal of a staking list with more than one
+// entry: staking does not switch in this build (#945 spec, section 5).
+var ErrStakingVersions = errors.New("contracts.staking: more than one version is not supported by this build (#914)")
+
+// validateVersions checks a file's version lists against the chain it
+// names (#948, the #945 spec, sections 5 and 9). A staking list with more
+// than one entry is refused first, so its message is the one the operator
+// sees. On a chain config.GetByChainID knows, a list must have the length
+// of the compiled-in one. The top-level contracts.abi sets the ABI of a
+// one-entry list only; on a list with later versions it must name version
+// 0's ABI.
+func validateVersions(p Profile) []error {
+	var errs []error
+	compiled, known := config.GetByChainID(p.ChainID)
+	c := p.Contracts
+	stakingRefused := len(c.StakingVersions) > 1
+	if stakingRefused {
+		errs = append(errs, ErrStakingVersions)
+	}
+	if known {
+		if n := len(c.RedistributionVersions); n > 0 && n != len(compiled.RedistributionVersions) {
+			errs = append(errs, fmt.Errorf("contracts.redistribution.versions: %d entries, but chain %d has %d compiled-in versions; a list on a known chain must have the same length", n, p.ChainID, len(compiled.RedistributionVersions)))
+		}
+		if n := len(c.StakingVersions); !stakingRefused && n > 0 && n != len(compiled.StakingVersions) {
+			errs = append(errs, fmt.Errorf("contracts.staking.versions: %d entries, but chain %d has %d compiled-in versions; a list on a known chain must have the same length", n, p.ChainID, len(compiled.StakingVersions)))
+		}
+	}
+	list := c.RedistributionVersions
+	if len(list) == 0 {
+		list = compiled.RedistributionVersions
+	}
+	if abi, ok := RedistributionABI(c.ABI); ok && len(list) > 1 && abi != list[0].ABI {
+		errs = append(errs, fmt.Errorf("contracts.abi: %q applies only to a one-entry redistribution list; the list on chain %d has later versions, and its version 0 uses %s", c.ABI, p.ChainID, redistributionABIName(list[0].ABI)))
 	}
 	return errs
 }

@@ -835,9 +835,10 @@ func NewBee(
 	// start, after the early reveal like every start refusal
 	pending = errors.Join(pending, validateContractVersions(chainCfg))
 	// how a single redistribution address applies to the list, logged
-	// once here, not in every ChainConfig call (#947)
+	// once here, not in every ChainConfig call (#947); an address that is
+	// a later version's is a warning (#948)
 	for _, n := range profile.VersionNotices(chainID) {
-		logger.Info(n.Msg, n.KeysAndValues...)
+		n.Log(logger)
 	}
 	if chainEnabled && profile.ChainID == chainprofile.FromEndpoint && !knownChain {
 		logger.Warning("no chain profile preset describes this chain; using the built-in contract ABI set",

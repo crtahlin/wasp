@@ -1,0 +1,32 @@
+# A file without base for a local test chain with a contract switch
+# (#948): the redistribution contract changes at round 26. Two-entry
+# lists are allowed here because chain 12345 has no compiled-in list.
+name: local-switch
+chain-id: 12345
+block-time:
+  fallback: 1s
+randomness: beacon
+contracts:
+  postage-stamp:
+    address: "0x1000000000000000000000000000000000000001"
+    deploy-block: 7
+  redistribution:
+    versions:
+      - address: "0x1000000000000000000000000000000000000002"
+        abi: v0.9.4
+        from-round: 0
+      - address: "0x1000000000000000000000000000000000000005"
+        abi: v0.9.5
+        from-round: 26
+  staking:
+    versions:
+      - address: "0x1000000000000000000000000000000000000003"
+        abi: v0.9.4
+        from-round: 0
+tokens:
+  swarm:
+    address: "0x1000000000000000000000000000000000000004"
+storage-incentives:
+  blocks-per-round: 152
+postage:
+  snapshot: off

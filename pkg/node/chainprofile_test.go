@@ -140,8 +140,9 @@ func TestNewBeeReadsProfileKeys(t *testing.T) {
 		"profile.ChainConfig(chainID)",
 		// #946: the version lists are validated at start
 		"pending = errors.Join(pending, validateContractVersions(chainCfg))",
-		// #947: the single-address notices, logged once
-		"for _, n := range profile.VersionNotices(chainID) { logger.Info(n.Msg, n.KeysAndValues...) }",
+		// #947: the single-address notices, logged once, each at its
+		// level (#948)
+		"for _, n := range profile.VersionNotices(chainID) { n.Log(logger) }",
 		"runsLottery := o.FullNodeMode && !o.BootnodeMode && o.EnableStorageIncentives",
 		"pending = withLotteryRefusal(pending, o.ChainProfileLotteryRefusal, runsLottery)",
 		"revealer.SetStartupRoundLength(plan.startupLength)",
@@ -183,6 +184,11 @@ func TestNewBeeReadsProfileKeys(t *testing.T) {
 		if !strings.Contains(strings.Join(strings.Fields(src.String()), " "), strings.Join(strings.Fields(want), " ")) {
 			t.Errorf("NewBee does not contain %q", want)
 		}
+	}
+	// the version notices, the R1 warning among them, are logged once per
+	// start, not in every ChainConfig call (#948)
+	if n := strings.Count(src.String(), "VersionNotices("); n != 1 {
+		t.Errorf("NewBee calls VersionNotices %d times, want 1", n)
 	}
 }
 
