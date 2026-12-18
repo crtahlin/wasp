@@ -1299,3 +1299,92 @@ func TestLaneSendWindow(t *testing.T) {
 		}
 	})
 }
+
+// TestLaneCommitWaitsForMainCommit: with a main sample for the round, the
+// lane commit is signed only after the main commit is listed, so a pending
+// lane commit cannot hold the main commit back on the shared nonce; when
+// the main commit never settles, the lane sends nothing after the send
+// bound (spec section 9, J11). Mutation caught: no wait for the main
+// commit.
+func TestLaneCommitWaitsForMainCommit(t *testing.T) {
+	t.Parallel()
+	for _, settles := range []bool{true, false} {
+		synctest.Test(t, func(t *testing.T) {
+			h := newLaneHarness(t, ljRound*ljL, laneOpts{play: true})
+			h.state.SetCurrentBlock(h.chain.block())
+			h.state.SetSampleData(ljRound-1, SampleData{Anchor1: []byte{9}, ReserveSampleHash: swarm.NewAddress(make([]byte, swarm.HashSize)), StorageRadius: 1}, 0)
+			h.storeSample(ljRound, true)
+			h.logs.add(ljRound, common.Hash{7}, ljRound*ljL+1)
+			mainListedAt := uint64(ljRound*ljL + 6)
+			if settles {
+				go func() {
+					time.Sleep(6 * testBlockTime)
+					if err := h.state.SetCommitKey(ljRound, []byte{1}); err != nil {
+						t.Error(err)
+					}
+					if err := h.state.SetCommitTx(ljRound, common.Hash{0xaa}); err != nil {
+						t.Error(err)
+					}
+				}()
+			}
+			h.agent.laneCommit(commitPhaseCtx(t, h, ljRound), ljRound)
+			commits := h.laneC.commits()
+			if !settles {
+				if len(commits) != 0 {
+					t.Fatalf("lane committed at %v while the main commit never settled", commits)
+				}
+				return
+			}
+			if len(commits) != 1 || commits[0] < mainListedAt {
+				t.Fatalf("lane commits %v, want one at or after block %d, when the main commit was listed", commits, mainListedAt)
+			}
+		})
+	}
+}
+
+// TestLaneCommitWaitsForMainSample: while the main sample of the round is
+// still being taken, the lane commit waits for the main commit too.
+// Mutation caught: not tracking the main sample.
+func TestLaneCommitWaitsForMainSample(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		h := newLaneHarness(t, ljRound*ljL, laneOpts{play: true})
+		h.state.SetCurrentBlock(h.chain.block())
+		h.lane.setMainSampling(ljRound, true)
+		h.storeSample(ljRound, true)
+		h.logs.add(ljRound, common.Hash{7}, ljRound*ljL+1)
+		go func() {
+			time.Sleep(6 * testBlockTime)
+			h.lane.setMainSampling(ljRound, false)
+			h.lane.markMainCommitDone(ljRound)
+		}()
+		h.agent.laneCommit(commitPhaseCtx(t, h, ljRound), ljRound)
+		if commits := h.laneC.commits(); len(commits) != 1 || commits[0] < ljRound*ljL+6 {
+			t.Fatalf("lane commits %v, want one after the main sample and commit", commits)
+		}
+	})
+}
+
+// TestLaneCommitAfterMainSkips: a main commit handler that ends without a
+// commit (here the main contract's round disagrees) lets the lane commit
+// at once. Mutation caught: the main handler not recording that it ended.
+func TestLaneCommitAfterMainSkips(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		h := newLaneHarness(t, ljRound*ljL, laneOpts{play: true})
+		h.state.SetCurrentBlock(h.chain.block())
+		h.state.SetSampleData(ljRound-1, SampleData{Anchor1: []byte{9}, ReserveSampleHash: swarm.NewAddress(make([]byte, swarm.HashSize)), StorageRadius: 1}, 0)
+		h.main.round = func() uint64 { return ljRound + 5 }
+		h.storeSample(ljRound, true)
+		h.logs.add(ljRound, common.Hash{7}, ljRound*ljL+1)
+		ctx := commitPhaseCtx(t, h, ljRound)
+		go func() { _ = h.agent.handleCommit(ctx, ljRound) }()
+		h.agent.laneCommit(ctx, ljRound)
+		if n := h.log.count("commit:main"); n != 0 {
+			t.Fatalf("%d main commits; the main round check should have stopped it", n)
+		}
+		if commits := h.laneC.commits(); len(commits) != 1 {
+			t.Fatalf("lane commits %v, want one once the main handler ended", commits)
+		}
+	})
+}

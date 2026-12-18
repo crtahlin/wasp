@@ -456,6 +456,10 @@ func (a *Agent) handleCommit(ctx context.Context, round uint64) error {
 	// race conditions when handler is triggered again from sample phase
 	a.commitLock.Lock()
 	defer a.commitLock.Unlock()
+	if a.lane != nil {
+		// a lane commit waits for this one on the shared nonce (#1001)
+		defer a.lane.markMainCommitDone(round)
+	}
 
 	if !a.IsEnabled() {
 		a.logger.Info("skipping commit because redistribution is disabled", "round", round)

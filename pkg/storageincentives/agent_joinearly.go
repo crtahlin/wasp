@@ -70,7 +70,7 @@ func (a *Agent) sampleWithLane(ctx context.Context, round uint64) (bool, error) 
 			prec = false
 		case !selected:
 			l.skip(skipNotSelected)
-			return a.handleSample(ctx, round)
+			return a.mainSample(ctx, round)
 		}
 	}
 	if prec {
@@ -82,11 +82,11 @@ func (a *Agent) sampleWithLane(ctx context.Context, round uint64) (bool, error) 
 			a.countOldSkipped(ctx, round)
 			return false, nil
 		}
-		return a.handleSample(ctx, round)
+		return a.mainSample(ctx, round)
 	}
 
 	start := time.Now()
-	played, err := a.handleSample(ctx, round)
+	played, err := a.mainSample(ctx, round)
 	dur := time.Since(start)
 	if !played {
 		dur = 0
@@ -97,6 +97,32 @@ func (a *Agent) sampleWithLane(ctx context.Context, round uint64) (bool, error) 
 	}
 	a.laneSample(ctx, round, prec, false)
 	return played, err
+}
+
+// mainSample is handleSample, recorded so that a lane commit can wait for
+// the main commit (spec section 9, J11).
+func (a *Agent) mainSample(ctx context.Context, round uint64) (bool, error) {
+	a.lane.setMainSampling(round+1, true)
+	defer a.lane.setMainSampling(round+1, false)
+	return a.handleSample(ctx, round)
+}
+
+// mainCommitSettled reports whether the main play's commit of round r can
+// no longer come after a lane commit on the shared nonce sequence: the
+// main play has no sample for r and is not taking one, its commit is
+// listed or confirmed, or its commit handler has finished.
+func (a *Agent) mainCommitSettled(r uint64) bool {
+	sampling, done := a.lane.mainState(r)
+	if done {
+		return true
+	}
+	if a.state.CommitTx(r) != (common.Hash{}) || a.state.CommitConfirmed(r) {
+		return true
+	}
+	if _, ok := a.state.SampleData(r - 1); ok {
+		return false
+	}
+	return !sampling
 }
 
 // lanePlayCheckBlocks bounds the lane's play check that the main sample
@@ -447,6 +473,20 @@ func (a *Agent) laneCommitSend(ctx context.Context, sample SampleData, r, otherB
 		a.logger.Error(err, "join-early: wrap commit")
 		return
 	}
+	// The main commit goes first on the shared nonce sequence: a pending
+	// lane commit, which the guard cannot cancel, must not hold it back
+	// (spec section 9, J11). The wait ends at the send bound below.
+	for !a.mainCommitSettled(r) {
+		if l := a.rounds.Length(); l == 0 || a.estimatedBlock() > r*l+l/4-3 {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(a.blockTime()):
+		}
+	}
+
 	// A pending lane commit cannot be cancelled by the reveal guard (it is
 	// a lottery transaction), so it must not reach into the reveal phase
 	// ahead of the main reveal's nonce: the first send is no later than

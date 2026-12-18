@@ -108,8 +108,12 @@ type JoinEarly struct {
 	backfilled bool
 	pending    map[uint64]struct{} // commit rounds whose lane sample may come
 	committing map[uint64]struct{} // commit rounds with a lane commit loop
-	claims     map[uint64]*laneClaim
-	others     map[common.Address]redistribution.Contract
+	// mainSampling: commit rounds whose main sample is being taken;
+	// mainDone: commit rounds whose main commit handler has finished
+	mainSampling map[uint64]struct{}
+	mainDone     map[uint64]struct{}
+	claims       map[uint64]*laneClaim
+	others       map[common.Address]redistribution.Contract
 }
 
 // laneClaim is the outcome of a round's lane claim, for the main claim's
@@ -142,21 +146,23 @@ func NewJoinEarly(o JoinEarlyOptions) (*JoinEarly, error) {
 		return nil, fmt.Errorf("join-early state: %w", err)
 	}
 	l := &JoinEarly{
-		settings:   o.Settings,
-		lane:       o.Lane,
-		play:       o.Play && o.Contract != nil && o.Lane.Address != (common.Address{}),
-		contract:   o.Contract,
-		forAddress: o.ForAddress,
-		state:      state,
-		logs:       o.Logs,
-		overlay:    common.BytesToHash(o.Overlay.Bytes()),
-		logger:     o.Logger.WithName("joinearly").Register(),
-		metrics:    newJoinEarlyMetrics(),
-		evidence:   make(map[uint64]map[common.Hash]struct{}),
-		pending:    make(map[uint64]struct{}),
-		committing: make(map[uint64]struct{}),
-		claims:     make(map[uint64]*laneClaim),
-		others:     make(map[common.Address]redistribution.Contract),
+		settings:     o.Settings,
+		lane:         o.Lane,
+		play:         o.Play && o.Contract != nil && o.Lane.Address != (common.Address{}),
+		contract:     o.Contract,
+		forAddress:   o.ForAddress,
+		state:        state,
+		logs:         o.Logs,
+		overlay:      common.BytesToHash(o.Overlay.Bytes()),
+		logger:       o.Logger.WithName("joinearly").Register(),
+		metrics:      newJoinEarlyMetrics(),
+		evidence:     make(map[uint64]map[common.Hash]struct{}),
+		pending:      make(map[uint64]struct{}),
+		committing:   make(map[uint64]struct{}),
+		mainSampling: make(map[uint64]struct{}),
+		mainDone:     make(map[uint64]struct{}),
+		claims:       make(map[uint64]*laneClaim),
+		others:       make(map[common.Address]redistribution.Contract),
 	}
 	l.revealer = o.Main.NewSibling(state, o.Contract, l.logger)
 	l.revealer.SetRevealTarget(l.contractFor)
@@ -239,6 +245,39 @@ func (l *JoinEarly) expectsSample(r uint64) bool {
 	defer l.mu.Unlock()
 	_, ok := l.pending[r]
 	return ok
+}
+
+// setMainSampling records that the main sample for commit round r is
+// being taken (on) or has ended.
+func (l *JoinEarly) setMainSampling(r uint64, on bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if on {
+		l.mainSampling[r] = struct{}{}
+	} else {
+		delete(l.mainSampling, r)
+	}
+}
+
+// markMainCommitDone records that the main commit handler of round r has
+// finished, with or without a commit.
+func (l *JoinEarly) markMainCommitDone(r uint64) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.mainDone[r] = struct{}{}
+	for d := range l.mainDone {
+		if d+purgeStaleDataThreshold < r {
+			delete(l.mainDone, d)
+		}
+	}
+}
+
+func (l *JoinEarly) mainState(r uint64) (sampling, done bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	_, sampling = l.mainSampling[r]
+	_, done = l.mainDone[r]
+	return sampling, done
 }
 
 // startCommit claims the round's commit loop; false when one runs.
