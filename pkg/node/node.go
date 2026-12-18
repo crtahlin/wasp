@@ -207,10 +207,7 @@ type Options struct {
 	PushsyncWaitOnOverdraft bool
 	// StopWaitForReveal makes a stop wait for a pending storage-lottery
 	// reveal, bounded by the end of its reveal phase (#725).
-	StopWaitForReveal bool
-	// JoinEarly are the join-early settings (#1001), checked after the
-	// early reveals have started.
-	JoinEarly                       JoinEarlyOptions
+	StopWaitForReveal               bool
 	BlockSyncInterval               uint64
 	BootnodeMode                    bool
 	Bootnodes                       []string
@@ -870,7 +867,7 @@ func NewBee(
 		redistributionContracts redistribution.Contracts
 		revealer                *storageincentives.Revealer
 		roundTracker            *storageincentives.RoundTracker
-		joinEarlyLane           *storageincentives.JoinEarly
+		joinEarlyDrain          *storageincentives.Revealer
 	)
 	runsLottery := o.FullNodeMode && !o.BootnodeMode && o.EnableStorageIncentives
 	pending = withLotteryRefusal(pending, o.ChainProfileLotteryRefusal, runsLottery)
@@ -883,9 +880,6 @@ func NewBee(
 			return nil, fmt.Errorf("storage incentives state: %w", err)
 		}
 		owedRound, owed := redistributionState.OwedRound()
-		// redistribution-use-new-contract (#1001): its refusal is raised
-		// with the others after the early reveals
-		useNewAddr, useNewRefusal := useNewContract(o.JoinEarly, chainID)
 		plan := planLottery(lotteryInputs{
 			pending:       pending,
 			profile:       *profile,
@@ -895,7 +889,6 @@ func NewBee(
 			havePersisted: havePersistedChain,
 			owedRound:     owedRound,
 			owed:          owed,
-			useNew:        useNewAddr,
 		})
 		pending = plan.refusal
 		// one contract per listed version; a call goes to the contract of
@@ -907,7 +900,7 @@ func NewBee(
 		if err != nil {
 			return nil, fmt.Errorf("redistribution contracts: %w", err)
 		}
-		redistributionContracts = playedContracts(logger, versionedContracts, plan.useNew, redistributionState.LastBlock, plan.startupLength)
+		redistributionContracts = versionedContracts
 		// a transaction to any listed contract is a lottery transaction,
 		// never cancelled automatically (#819, #947)
 		transactionService.SetLotteryContracts(redistributionContracts.Addresses()...)
@@ -940,31 +933,22 @@ func NewBee(
 		}))
 		if plan.startEarlyReveal {
 			b.startRevealer(revealer, o.StopWaitForReveal)
-			// the join-early lane (#1001): its early reveal starts here,
-			// and its settings' refusal joins the pending ones, raised
-			// below after both early reveals have started
-			lane, laneRefusal, laneErr := b.startJoinEarly(joinEarlyInputs{
-				opts:      o.JoinEarly,
-				chainID:   chainID,
-				mainAddr:  redistributionContracts.AddressForRound(0),
-				main:      revealer,
-				txService: transactionService,
-				logs:      chainBackend,
-				store:     stateStore,
-				overlay:   swarmAddress,
-				owner:     overlayEthAddress,
-				gasLimit:  contractGasLimit,
-				logger:    logger,
-				// the lane's rounds were committed with the startup length
-				roundLength: plan.startupLength,
-				blockTime:   blockTime,
-			})
-			joinEarlyLane = lane
-			pending = errors.Join(pending, laneRefusal, laneErr)
+			// a reveal owed in the join-early state of v0.1.6-rc.2 (#1008):
+			// sent here, next to the main early reveal, before any
+			// refusal is raised; the lane's rounds were committed with
+			// the startup length
+			drain, drainRefusal, drainErr := b.startJoinEarlyDrain(storageincentives.JoinEarlyDrainInputs{
+				Main:        revealer,
+				Contracts:   redistributionContracts,
+				ChainID:     chainID,
+				RoundLength: plan.startupLength,
+				Logger:      logger,
+			}, blockTime)
+			joinEarlyDrain = drain
+			pending = errors.Join(pending, drainRefusal, drainErr)
 		} else {
 			revealer = nil
 		}
-		pending = errors.Join(pending, useNewRefusal)
 
 		// Checks 4 and 6 at start (spec section 5.3), after the early
 		// reveal has started, as every start refusal: a stated length must
@@ -988,7 +972,7 @@ func NewBee(
 	// one may be what was refused (spec section 12).
 	if pending != nil {
 		if revealer != nil {
-			setMinWaitBlockTime(revealer, joinEarlyLane, max(o.BlockTime, chainprofile.NetworkBlockTime(networkID)))
+			setMinWaitBlockTime(revealer, joinEarlyDrain, max(o.BlockTime, chainprofile.NetworkBlockTime(networkID)))
 		}
 		return nil, pending
 	}
@@ -1102,7 +1086,7 @@ func NewBee(
 		startChecks.add(res)
 		if err != nil {
 			if revealer != nil {
-				setMinWaitBlockTime(revealer, joinEarlyLane, refusalWaitBlockTime(o.BlockTime, chainprofile.NetworkBlockTime(networkID), res.MeasuredBlockTime))
+				setMinWaitBlockTime(revealer, joinEarlyDrain, refusalWaitBlockTime(o.BlockTime, chainprofile.NetworkBlockTime(networkID), res.MeasuredBlockTime))
 			}
 			return nil, err
 		}
@@ -1965,7 +1949,7 @@ func NewBee(
 				saludService,
 				logger,
 				o.ReserveProofMode,
-				joinEarlyAgentOptions(joinEarlyLane)...,
+				drainAgentOptions(joinEarlyDrain)...,
 			)
 			if err != nil {
 				return nil, fmt.Errorf("storage incentives agent: %w", err)
@@ -2489,12 +2473,10 @@ func lotteryVersions(refused bool, chainCfg config.ChainConfig, fallback *chainp
 // there is one, so that ConfirmChain keeps confirming it, otherwise the
 // address played before the switch. recordChain sets the address of each
 // commit's round before the commit's write (#947).
-func recordSeed(versions []config.ContractVersion, useNew common.Address, persisted storageincentives.ChainState, havePersisted bool) common.Address {
+func recordSeed(versions []config.ContractVersion, persisted storageincentives.ChainState, havePersisted bool) common.Address {
 	switch {
 	case havePersisted && persisted.RedistributionAddress != (common.Address{}):
 		return persisted.RedistributionAddress
-	case useNew != (common.Address{}):
-		return useNew
 	case len(versions) > 0:
 		return versions[0].Address
 	default:
@@ -2529,10 +2511,6 @@ type lotteryInputs struct {
 	// owed.
 	owedRound uint64
 	owed      bool
-	// useNew is the new redistribution contract the main play uses from
-	// this start (redistribution-use-new-contract, #1001); zero for the
-	// list's own selection.
-	useNew common.Address
 }
 
 // postageAheadOfHeadError is the start-up refusal when the stored postage
@@ -2572,9 +2550,6 @@ type lotteryPlan struct {
 	// with: the profile's, or on a refused start the network-ID
 	// profile's (#947).
 	versions []config.ContractVersion
-	// useNew is redistribution-use-new-contract's contract on a start
-	// that is not refused, zero otherwise.
-	useNew common.Address
 	// startupLength is the round length a round committed before this
 	// start is revealed with.
 	startupLength uint64
@@ -2617,14 +2592,10 @@ func planLottery(in lotteryInputs) lotteryPlan {
 
 	cfg, _ := in.profile.ChainConfig(in.chainID)
 	p.versions = lotteryVersions(refused, cfg, in.fallback, in.chainID)
-	// a refused start plays nothing; its owed reveal follows the commit
-	if !refused {
-		p.useNew = in.useNew
-	}
 	p.persist = storageincentives.ChainState{
 		RoundLength:           p.roundLength,
 		ChainID:               in.chainID,
-		RedistributionAddress: recordSeed(p.versions, p.useNew, in.persisted, in.havePersisted),
+		RedistributionAddress: recordSeed(p.versions, in.persisted, in.havePersisted),
 	}
 
 	if refused && in.havePersisted && in.chainID != in.persisted.ChainID && in.owed {

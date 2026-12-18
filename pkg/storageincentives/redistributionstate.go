@@ -25,9 +25,9 @@ const loggerNameNode = "nodestatus"
 
 const (
 	redistributionStatusKey = "redistribution_state"
-	// joinEarlyStatusKey holds the join-early lane's rounds (#1001). No
-	// build without the lane reads or writes it, so an older build can
-	// neither misread nor drop the lane's data.
+	// joinEarlyStatusKey held the join-early lane's rounds in v0.1.6-rc.2
+	// (#1001). The lane was removed (#1008): the key is only read, to send
+	// a reveal still owed, and then deleted.
 	joinEarlyStatusKey      = "redistribution_join_early_state"
 	purgeStaleDataThreshold = 10
 )
@@ -52,13 +52,9 @@ type RedistributionState struct {
 	// key is the state-store key of the status.
 	key string
 	// clock, when not nil, is the state the current block, round and phase
-	// are read from: the main state, for the join-early lane's state.
+	// are read from: the main state, for the join-early drain's state
+	// (#1008).
 	clock *RedistributionState
-	// commitContract, when not nil, is stored with every commit key as
-	// RoundData.Contract, and commitChain as RoundData.ChainID: the lane's
-	// contract and chain (#1001).
-	commitContract *common.Address
-	commitChain    *int64
 }
 
 // Status provide internal status of the nodes in the redistribution game
@@ -116,11 +112,12 @@ type RoundData struct {
 	// by an older build.
 	CommitAnchor []byte `json:",omitempty"`
 	// Contract is the contract a join-early lane commit of the round went
-	// to, written in the same synced write as the commit key. Never set in
-	// redistribution_state, which stays byte-identical (#1001).
+	// to, written by v0.1.6-rc.2 in the same synced write as the commit
+	// key. Never set in redistribution_state; read only by the drain of
+	// #1008.
 	Contract *common.Address `json:"Contract,omitempty"`
-	// ChainID is the chain of that commit, written in the same synced
-	// write; an owed lane reveal is sent only on it (#1001).
+	// ChainID is the chain of that commit; an owed lane reveal is sent
+	// only on it (#1001, #1008).
 	ChainID *int64 `json:"ChainID,omitempty"`
 }
 
@@ -257,15 +254,10 @@ func (r *RedistributionState) deleteRound(round uint64) error {
 	return nil
 }
 
-// NewJoinEarlyState is the join-early lane's state (#1001): its rounds
-// under their own key, its current block, round and phase read from main,
-// and contract stored with every commit key.
-func NewJoinEarlyState(main *RedistributionState, contract common.Address, chainID int64) (*RedistributionState, error) {
-	var cp *common.Address
-	if contract != (common.Address{}) {
-		c := contract
-		cp = &c
-	}
+// NewJoinEarlyState is the state of the join-early lane that v0.1.6-rc.2
+// left (#1001), for the drain of #1008: its rounds under their own key,
+// its current block, round and phase read from main.
+func NewJoinEarlyState(main *RedistributionState) (*RedistributionState, error) {
 	s := &RedistributionState{
 		ethAddress:     main.ethAddress,
 		stateStore:     main.stateStore,
@@ -276,8 +268,6 @@ func NewJoinEarlyState(main *RedistributionState, contract common.Address, chain
 		status:         NewStatus(),
 		key:            joinEarlyStatusKey,
 		clock:          main,
-		commitContract: cp,
-		commitChain:    &chainID,
 	}
 	status, err := s.Status()
 	if err != nil {
@@ -557,14 +547,6 @@ func (r *RedistributionState) setCommitKey(round uint64, commitKey, anchor []byt
 		rd.CommitTxs = nil
 		rd.CommitConfirmed = false
 		rd.CommitAnchor = anchor
-		if r.commitContract != nil {
-			c := *r.commitContract
-			rd.Contract = &c
-		}
-		if r.commitChain != nil {
-			id := *r.commitChain
-			rd.ChainID = &id
-		}
 	}); err != nil {
 		return err
 	}

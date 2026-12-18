@@ -79,7 +79,7 @@ func TestConfirmChainAfterRestartKeepsRecord(t *testing.T) {
 	}
 	rv := storageincentives.NewRevealer(state, nil, transactionmock.New(), backendmock.New(), func() time.Duration { return time.Second }, 152, log.Noop)
 	defer rv.Close()
-	rv.SetChain(storageincentives.ChainState{RoundLength: 152, ChainID: 100, RedistributionAddress: recordSeed(config.Mainnet.RedistributionVersions, common.Address{}, persisted, have)})
+	rv.SetChain(storageincentives.ChainState{RoundLength: 152, ChainID: 100, RedistributionAddress: recordSeed(config.Mainnet.RedistributionVersions, persisted, have)})
 	rv.ConfirmChain(500)
 	got, ok, err := storageincentives.LoadChainState(store)
 	if err != nil || !ok {

@@ -208,7 +208,7 @@ type Revealer struct {
 	metrics revealerMetrics
 
 	// revealTarget, when not nil, gives the contract a round's reveal goes
-	// to: the join-early lane's owed-reveal routing (#1001). Set before
+	// to: the join-early drain's routing (#1008). Set before
 	// the revealer runs. Without it the main play's owed-reveal rule
 	// applies (roundAddress).
 	revealTarget func(round uint64) redistribution.Contract
@@ -264,7 +264,7 @@ func NewRevealer(
 
 // NewSibling builds a Revealer on another state and contract that shares
 // r's transaction service, backend, block times, round length, block order,
-// startup round length and cancel threshold: the join-early lane's (#1001).
+// startup round length and cancel threshold: the join-early drain's (#1008).
 // The sibling never records the chain state (SetChain is not called), so
 // redistribution_chain keeps the main play's values. Call it after r is
 // set up and before either runs.
@@ -290,7 +290,7 @@ func (r *Revealer) SetRevealTarget(f func(round uint64) redistribution.Contract)
 //  1. The target of the round's newest stored commit transaction
 //     (CommitTx), listed or not: exact for every commit by v0.1.6-rc.1 or
 //     later, including one made by another build or before a restart into
-//     or out of redistribution-use-new-contract (#1001).
+//     or out of the removed redistribution-use-new-contract (#1001).
 //  2. Without CommitTx and without CommitConfirmed, version 0: such a key
 //     was stored either by a build before v0.1.6-rc.1, which knows only
 //     version 0, or by a commit that stopped before its broadcast, whose

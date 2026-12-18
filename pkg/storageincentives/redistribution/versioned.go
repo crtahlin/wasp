@@ -65,9 +65,6 @@ type Versioned struct {
 	abis      []abi.ABI
 	contracts []Contract
 	build     Factory
-	// floor, when not -1, is the lowest version played: ForRound never
-	// returns an earlier one (PlayingFrom).
-	floor int
 
 	mu     sync.Mutex
 	others map[common.Address]Contract
@@ -82,7 +79,6 @@ func NewVersioned(versions []config.ContractVersion, build Factory) (*Versioned,
 	v := &Versioned{
 		versions: append([]config.ContractVersion(nil), versions...),
 		build:    build,
-		floor:    -1,
 		others:   make(map[common.Address]Contract),
 	}
 	for i, ver := range versions {
@@ -105,11 +101,7 @@ func (v *Versioned) Versions() []config.ContractVersion {
 func (v *Versioned) ABI(i int) abi.ABI { return v.abis[i] }
 
 func (v *Versioned) index(round uint64) int {
-	i := config.VersionIndex(v.versions, round)
-	if v.floor > i {
-		i = v.floor
-	}
-	return i
+	return config.VersionIndex(v.versions, round)
 }
 
 // ForRound implements Contracts.
@@ -165,55 +157,12 @@ func (v *Versioned) ForAddress(addr common.Address) Contract {
 	return c
 }
 
-// PlayingFrom returns the set that plays addr from round 0 on and the
-// list's selection after it: redistribution-use-new-contract (#1001). When
-// addr is version i, ForRound(r) is version max(i, ForRound's own), so
-// from that version's FromRound on the set is the list's. When addr is not
-// listed, a test chain's override, every round plays addr.
-func (v *Versioned) PlayingFrom(addr common.Address) Contracts {
-	if i, ok := v.Listed(addr); ok {
-		w := &Versioned{versions: v.versions, abis: v.abis, contracts: v.contracts, build: v.build, floor: i, others: v.others}
-		return &sharedOthers{Versioned: w, base: v}
-	}
-	return &pinned{base: v, addr: addr}
-}
-
-// sharedOthers is a floored view that shares the base set's unlisted
-// contracts, so that one address has one contract.
-type sharedOthers struct {
-	*Versioned
-	base *Versioned
-}
-
-func (s *sharedOthers) ForAddress(addr common.Address) Contract { return s.base.ForAddress(addr) }
-
-// pinned plays one unlisted address in every round.
-type pinned struct {
-	base *Versioned
-	addr common.Address
-}
-
-func (p *pinned) ForRound(uint64) Contract              { return p.base.ForAddress(p.addr) }
-func (p *pinned) AddressForRound(uint64) common.Address { return p.addr }
-func (p *pinned) ForAddress(addr common.Address) Contract {
-	return p.base.ForAddress(addr)
-}
-func (p *pinned) Version0() common.Address { return p.base.Version0() }
-func (p *pinned) Addresses() []common.Address {
-	return append(p.base.Addresses(), p.addr)
-}
-
 // RoundReaderVersionsOf is the version list round reads go to for the set
-// cs, with redistribution-use-new-contract's floor applied: a round of a
-// version below the floor is read from the played contract.
+// cs.
 func RoundReaderVersionsOf(cs Contracts) []RoundReaderVersion {
 	switch v := cs.(type) {
 	case *Versioned:
 		return v.readerVersions()
-	case *sharedOthers:
-		return v.readerVersions()
-	case *pinned:
-		return []RoundReaderVersion{{Address: v.addr, ABI: v.base.abis[0]}}
 	default:
 		return nil
 	}
@@ -222,11 +171,7 @@ func RoundReaderVersionsOf(cs Contracts) []RoundReaderVersion {
 func (v *Versioned) readerVersions() []RoundReaderVersion {
 	out := make([]RoundReaderVersion, len(v.versions))
 	for j, ver := range v.versions {
-		k := j
-		if v.floor > k {
-			k = v.floor
-		}
-		out[j] = RoundReaderVersion{Address: v.versions[k].Address, ABI: v.abis[k], FromRound: ver.FromRound}
+		out[j] = RoundReaderVersion{Address: ver.Address, ABI: v.abis[j], FromRound: ver.FromRound}
 	}
 	return out
 }

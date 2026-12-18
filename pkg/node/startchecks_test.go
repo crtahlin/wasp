@@ -486,7 +486,7 @@ func TestStartChecksAfterSyncWait(t *testing.T) {
 	}
 	b := strings.Join(strings.Fields(render(body[checks])), " ")
 	for _, want := range []string{
-		"setMinWaitBlockTime(revealer, joinEarlyLane, refusalWaitBlockTime(o.BlockTime, chainprofile.NetworkBlockTime(networkID), res.MeasuredBlockTime))",
+		"setMinWaitBlockTime(revealer, joinEarlyDrain, refusalWaitBlockTime(o.BlockTime, chainprofile.NetworkBlockTime(networkID), res.MeasuredBlockTime))",
 		"return nil, err",
 	} {
 		if !strings.Contains(b, want) {

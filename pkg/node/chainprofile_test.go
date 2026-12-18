@@ -150,13 +150,14 @@ func TestNewBeeReadsProfileKeys(t *testing.T) {
 		// #947: one contract per listed version, every address recognised
 		// as a lottery transaction
 		"versionedContracts, err := redistribution.NewVersioned(plan.versions,",
-		"redistributionContracts = playedContracts(logger, versionedContracts, plan.useNew, redistributionState.LastBlock, plan.startupLength)",
+		"redistributionContracts = versionedContracts",
 		"transactionService.SetLotteryContracts(redistributionContracts.Addresses()...)",
 		"if plan.startEarlyReveal { b.startRevealer(revealer, o.StopWaitForReveal)",
-		// #1001: the lane starts after the main Revealer, and its refusal
-		// joins the pending ones raised after both early reveals
-		"lane, laneRefusal, laneErr := b.startJoinEarly(joinEarlyInputs{",
-		"pending = errors.Join(pending, laneRefusal, laneErr) } else { revealer = nil }",
+		// #1008: the join-early drain starts after the main Revealer, and
+		// its refusal joins the pending ones raised after both early
+		// reveals
+		"drain, drainRefusal, drainErr := b.startJoinEarlyDrain(storageincentives.JoinEarlyDrainInputs{",
+		"pending = errors.Join(pending, drainRefusal, drainErr) } else { revealer = nil }",
 		"pending: pending,",
 		"chainID: chainID,",
 		"persisted: persistedChain,",
@@ -168,17 +169,12 @@ func TestNewBeeReadsProfileKeys(t *testing.T) {
 		"profile: *profile,",
 		"fallback: o.ChainProfileFallback,",
 		"Persisted:     persistedChain.ChainID",
-		"setMinWaitBlockTime(revealer, joinEarlyLane, max(o.BlockTime, chainprofile.NetworkBlockTime(networkID)))",
+		"setMinWaitBlockTime(revealer, joinEarlyDrain, max(o.BlockTime, chainprofile.NetworkBlockTime(networkID)))",
 		// #903: the round tracker and its keys
 		"storageincentives.NewRevealer(redistributionState, redistributionContracts, transactionService, chainBackend, blockTime, plan.roundLength, logger)",
 		"revealer.SetCancelAtRemainingBlocks(profile.StorageIncentives.CancelAtRemainingBlocks)",
 		"roundTracker = newRoundTracker(logger, profile.StorageIncentives, plan.roundLength, chainBackend, blockTime, o.BlockSyncInterval, revealer,",
 		"redistribution.NewVersionedRoundReader(transactionService, redistribution.RoundReaderVersionsOf(redistributionContracts), roundOf, profile.Contracts.StoragePriceOracle)",
-		// #1001: redistribution-use-new-contract, its refusal raised with
-		// the others
-		"useNewAddr, useNewRefusal := useNewContract(o.JoinEarly, chainID)",
-		"useNew: useNewAddr,",
-		"pending = errors.Join(pending, useNewRefusal)",
 		"revealer.UseRoundTracker(roundTracker)",
 		"if pending == nil && !profile.StorageIncentives.Auto {",
 		"pending = roundTracker.CheckAtStart(cctx)",
@@ -210,15 +206,11 @@ func TestLotteryVersions(t *testing.T) {
 	if len(got) != 2 || got[0].Address != config.Mainnet.RedistributionVersions[0].Address || got[1].Address != config.Mainnet.RedistributionVersions[1].Address {
 		t.Errorf("refused: %v, want the network-ID profile's list", got)
 	}
-	if s := recordSeed(cfg.RedistributionVersions, common.Address{}, persisted, true); s != persistedAddr {
+	if s := recordSeed(cfg.RedistributionVersions, persisted, true); s != persistedAddr {
 		t.Errorf("seed with a record: %s", s)
 	}
-	if s := recordSeed(cfg.RedistributionVersions, common.Address{}, storageincentives.ChainState{}, false); s != profileAddr {
+	if s := recordSeed(cfg.RedistributionVersions, storageincentives.ChainState{}, false); s != profileAddr {
 		t.Errorf("seed without a record: %s", s)
-	}
-	newAddr := common.HexToAddress("0x09")
-	if s := recordSeed(cfg.RedistributionVersions, newAddr, storageincentives.ChainState{}, false); s != newAddr {
-		t.Errorf("seed with use-new-contract: %s", s)
 	}
 }
 

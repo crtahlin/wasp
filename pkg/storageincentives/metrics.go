@@ -62,7 +62,8 @@ type metrics struct {
 	StaleRoundData *prometheus.CounterVec
 	// ClaimPriceAdjusted counts claims not sent because the shared
 	// PriceOracle answered PriceAlreadyAdjusted(), by contract: "current"
-	// for the main play, "early" for the join-early lane (#1001).
+	// for the main play (#1001); the join-early lane's "early" went with
+	// the lane (#1008).
 	ClaimPriceAdjusted *prometheus.CounterVec
 
 	// Counts persisted in the state store across restarts (#725): a stop
@@ -116,7 +117,7 @@ func newMetrics() metrics {
 			Namespace: m.Namespace,
 			Subsystem: subsystem,
 			Name:      "claim_price_adjusted_total",
-			Help:      "Claims not sent because the shared PriceOracle answered PriceAlreadyAdjusted(): a claim on another contract took the round's price adjustment, by contract (current or early; wasp #1001).",
+			Help:      "Claims not sent because the shared PriceOracle answered PriceAlreadyAdjusted(): a claim on another contract took the round's price adjustment, by contract (current; wasp #1001).",
 		}, []string{"contract"}),
 		SkippedWhileEvicting: prometheus.NewCounter(prometheus.CounterOpts{
 			Namespace: m.Namespace,
@@ -289,9 +290,6 @@ func (a *Agent) Metrics() []prometheus.Collector {
 	}
 	if a.rounds != nil {
 		collectors = append(collectors, a.rounds.Metrics()...)
-	}
-	if a.lane != nil {
-		collectors = append(collectors, a.lane.Metrics()...)
 	}
 	return collectors
 }

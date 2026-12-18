@@ -36,8 +36,8 @@ var (
 )
 
 type switchHarness struct {
-	*laneHarness
-	third *laneFakeContract
+	*agentHarness
+	third *fakeLotteryContract
 	cs    *redistribution.Versioned
 }
 
@@ -47,11 +47,10 @@ type switchHarness struct {
 // "third".
 func newSwitchHarness(t *testing.T, block uint64) *switchHarness {
 	t.Helper()
-	h := newLaneHarness(t, block, laneOpts{noLane: true, chain: &ChainState{RoundLength: ljL, ChainID: 100, RedistributionAddress: swOld}})
-	h.agent.lane = nil
+	h := newAgentHarness(t, block, agentOpts{chain: &ChainState{RoundLength: ljL, ChainID: 100, RedistributionAddress: swOld}})
 	h.main.name, h.other.name = "old", "new"
 	h.other.salt = []byte{9}
-	third := &laneFakeContract{name: "third", log: h.log, chain: h.chain, playing: true, salt: []byte{9}}
+	third := &fakeLotteryContract{name: "third", log: h.log, chain: h.chain, playing: true, salt: []byte{9}}
 	versions := []config.ContractVersion{
 		{Address: swOld, ABI: config.Mainnet.RedistributionVersions[0].ABI},
 		{Address: swNew, ABI: config.Mainnet.RedistributionVersions[1].ABI, FromRound: swS},
@@ -72,7 +71,7 @@ func newSwitchHarness(t *testing.T, block uint64) *switchHarness {
 	h.agent.contracts = cs
 	h.agent.revealer.contracts = cs
 	h.agent.batchExpirer = noExpire{}
-	return &switchHarness{laneHarness: h, third: third, cs: cs}
+	return &switchHarness{agentHarness: h, third: third, cs: cs}
 }
 
 // committed stores round r's commit key with a commit transaction to
@@ -102,7 +101,7 @@ func (h *switchHarness) commitRound(t *testing.T, r uint64, anchor []byte, unche
 		// as a sample loaded from the store at start
 		h.state.markUnchecked()
 	}
-	if err := h.agent.handleCommit(commitPhaseCtx(t, h.laneHarness, r), r); err != nil {
+	if err := h.agent.handleCommit(commitPhaseCtx(t, h.agentHarness, r), r); err != nil {
 		t.Fatalf("handleCommit: %v", err)
 	}
 }

@@ -128,9 +128,18 @@ type Agent struct {
 	// float64 bits; 0 is off (#907).
 	sampleBudgetShare atomic.Uint64
 
-	// lane is the join-early lane (#1001); nil when there is none, and
-	// then every path is the main play's alone.
-	lane *JoinEarly
+	// drain is the Revealer of a reveal owed in the join-early lane's
+	// state left by v0.1.6-rc.2 (#1008); nil when there is none.
+	drain *Revealer
+}
+
+// AgentOption configures an Agent.
+type AgentOption func(*Agent)
+
+// WithDrainRevealer makes RevealPending report the reveal of the
+// join-early drain too (#1008).
+func WithDrainRevealer(rv *Revealer) AgentOption {
+	return func(a *Agent) { a.drain = rv }
 }
 
 // OverlayGate reports whether the overlay staked for the node's address is
@@ -308,11 +317,7 @@ func (a *Agent) start(blockTime func() time.Duration) {
 			isPhasePlayed bool
 			err           error
 		)
-		if a.lane != nil && a.lane.active(round+1) {
-			isPhasePlayed, err = a.sampleWithLane(ctx, round)
-		} else {
-			isPhasePlayed, err = a.handleSample(ctx, round)
-		}
+		isPhasePlayed, err = a.handleSample(ctx, round)
 		logErr(sample, round, err)
 
 		// Sample handled could potentially take long time, therefore it could overlap with commit
@@ -325,10 +330,6 @@ func (a *Agent) start(blockTime func() time.Duration) {
 			phaseEvents.Publish(commit)
 		}
 	})
-
-	if a.lane != nil {
-		a.registerJoinEarly(phaseEvents)
-	}
 
 	var (
 		prevPhase    PhaseType = -1
@@ -458,10 +459,6 @@ func (a *Agent) handleCommit(ctx context.Context, round uint64) error {
 	// race conditions when handler is triggered again from sample phase
 	a.commitLock.Lock()
 	defer a.commitLock.Unlock()
-	if a.lane != nil {
-		// a lane commit waits for this one on the shared nonce (#1001)
-		defer a.lane.markMainCommitDone(round)
-	}
 
 	if !a.IsEnabled() {
 		a.logger.Info("skipping commit because redistribution is disabled", "round", round)
@@ -486,9 +483,8 @@ func (a *Agent) handleCommit(ctx context.Context, round uint64) error {
 		if !a.mayCommit(ctx, round) {
 			return nil
 		}
-		// read on the contract the key's commit went to, which after a
-		// restart into redistribution-use-new-contract may be the other
-		// one (#1001)
+		// read on the contract the key's commit went to, which for a key
+		// from another build may differ from the round's (#947)
 		anchor, res := a.readRoundAnchorOn(ctx, a.revealer.revealContract(round), round)
 		if res != anchorRead {
 			return nil
@@ -635,8 +631,7 @@ func (a *Agent) settleStaleKey(ctx context.Context, round uint64, key, keyAnchor
 	return a.settleStaleKeyOn(ctx, a.revealer, round, key, keyAnchor, contractAnchor)
 }
 
-// settleStaleKeyOn is settleStaleKey through Revealer rv and its contract:
-// the join-early lane's Revealer for a lane key (#1001).
+// settleStaleKeyOn is settleStaleKey through Revealer rv and its contract.
 func (a *Agent) settleStaleKeyOn(ctx context.Context, rv *Revealer, round uint64, key, keyAnchor, contractAnchor []byte) bool {
 	outcome, err := rv.checkStaleKey(ctx, round, key)
 	switch outcome {
@@ -691,8 +686,7 @@ func (a *Agent) readRoundAnchor(ctx context.Context, round uint64) ([]byte, anch
 	return a.readRoundAnchorOn(ctx, a.contracts.ForRound(round), round)
 }
 
-// readRoundAnchorOn is readRoundAnchor on contract c: the join-early
-// lane's for a lane commit (#1001).
+// readRoundAnchorOn is readRoundAnchor on contract c.
 func (a *Agent) readRoundAnchorOn(ctx context.Context, c redistribution.Contract, round uint64) ([]byte, anchorResult) {
 	l := a.rounds.Length()
 	if l == 0 {
@@ -794,9 +788,6 @@ func (a *Agent) skipBehindBlockedNonce(phase PhaseType, round uint64) bool {
 		a.metrics.SkippedBlockedNonce.WithLabelValues(phase.String()).Inc()
 		a.logger.Error(nil, fmt.Sprintf("skipping round %d: nonce %d blocked (%s)", round, nonce, reason),
 			"phase", phase.String(), "round", round, "nonce", nonce, "reason", reason)
-		if a.lane != nil {
-			a.lane.countClaimBlocking(txService, nonce)
-		}
 	}
 	return true
 }
@@ -977,11 +968,6 @@ func (a *Agent) handleClaim(ctx context.Context, round uint64) error {
 	// (spec section 5.2).
 	if !a.rounds.ClaimAllowed(round) {
 		a.logger.Debug("not claiming: the round structure check disagrees", "round", round)
-		return nil
-	}
-
-	// a won lane round's claim goes first (#1001)
-	if a.lane != nil && a.beforeMainClaim(ctx, round) {
 		return nil
 	}
 
@@ -1476,8 +1462,10 @@ func (a *Agent) Status() (*Status, error) {
 // miss it.
 func (a *Agent) RevealPending() (pending bool, safeToRestartAfterBlock uint64) {
 	_, deadline, ok := a.revealer.Pending()
-	if d, laneOK := a.laneRevealPending(); laneOK && (!ok || d > deadline) {
-		deadline, ok = d, true
+	if a.drain != nil {
+		if _, d, drainOK := a.drain.Pending(); drainOK && (!ok || d > deadline) {
+			deadline, ok = d, true
+		}
 	}
 	if !ok {
 		return false, 0
@@ -1550,12 +1538,6 @@ func (a *Agent) SampleWithProofs(
 }
 
 func (a *Agent) HasEnoughFundsToPlay(ctx context.Context) (*big.Int, bool, error) {
-	return a.hasEnoughFundsFor(ctx, 1)
-}
-
-// hasEnoughFundsFor is HasEnoughFundsToPlay for plays plays in a round:
-// the join-early lane asks for 2 when the main play committed too (#1001).
-func (a *Agent) hasEnoughFundsFor(ctx context.Context, plays int64) (*big.Int, bool, error) {
 	balance, err := a.backend.BalanceAt(ctx, a.state.ethAddress, nil)
 	if err != nil {
 		return nil, false, err
@@ -1574,7 +1556,7 @@ func (a *Agent) hasEnoughFundsFor(ctx context.Context, plays int64) (*big.Int, b
 	}
 
 	avgTxFee := new(big.Int).Mul(big.NewInt(avgTxGas), price)
-	minBalance := new(big.Int).Mul(avgTxFee, big.NewInt(minTxCountToCover*plays))
+	minBalance := new(big.Int).Mul(avgTxFee, big.NewInt(minTxCountToCover))
 
 	return minBalance, balance.Cmp(minBalance) >= 1, nil
 }

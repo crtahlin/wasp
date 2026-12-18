@@ -76,35 +76,7 @@ func TestVersionedSelection(t *testing.T) {
 	if got := v.Addresses(); len(got) != 2 || got[0] != vOld || got[1] != vNew || v.Version0() != vOld {
 		t.Fatalf("addresses %v", got)
 	}
-}
-
-// TestPlayingFrom: redistribution-use-new-contract plays the new version
-// before its round and the list's selection after it; an unlisted
-// address plays in every round and is listed for the watchdog (#947).
-// Mutation caught: no floor.
-func TestPlayingFrom(t *testing.T) {
-	t.Parallel()
-	v, _ := testVersions(t)
-	cs := v.PlayingFrom(vNew)
-	for _, r := range []uint64{0, 9, 10, 100} {
-		if cs.AddressForRound(r) != vNew || addrOf(cs.ForRound(r)) != vNew {
-			t.Fatalf("round %d plays %s", r, cs.AddressForRound(r))
-		}
-	}
-	if cs.Version0() != vOld || addrOf(cs.ForAddress(vOld)) != vOld {
-		t.Fatal("an owed reveal to the old contract is not reachable")
-	}
-	pinned := v.PlayingFrom(vOther)
-	if pinned.AddressForRound(50) != vOther || addrOf(pinned.ForRound(0)) != vOther {
-		t.Fatal("an unlisted address is not played")
-	}
-	if a := pinned.Addresses(); len(a) != 3 || a[2] != vOther {
-		t.Fatalf("addresses %v", a)
-	}
-	if got := redistribution.RoundReaderVersionsOf(cs); len(got) != 2 || got[0].Address != vNew || got[1].Address != vNew {
-		t.Fatalf("round reads with the floor: %+v", got)
-	}
-	if got := redistribution.RoundReaderVersionsOf(v); got[0].Address != vOld || got[1].Address != vNew || got[1].FromRound != 10 {
+	if got := redistribution.RoundReaderVersionsOf(v); len(got) != 2 || got[0].Address != vOld || got[1].Address != vNew || got[1].FromRound != 10 {
 		t.Fatalf("round reads: %+v", got)
 	}
 }
