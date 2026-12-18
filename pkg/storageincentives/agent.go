@@ -623,7 +623,13 @@ func (a *Agent) mayCommit(ctx context.Context, round uint64) bool {
 // reports whether the key was removed, so that the round may be committed
 // with the sample; otherwise the round is skipped as before.
 func (a *Agent) settleStaleKey(ctx context.Context, round uint64, key, keyAnchor, contractAnchor []byte) bool {
-	outcome, err := a.revealer.checkStaleKey(ctx, round, key)
+	return a.settleStaleKeyOn(ctx, a.revealer, round, key, keyAnchor, contractAnchor)
+}
+
+// settleStaleKeyOn is settleStaleKey through Revealer rv and its contract:
+// the join-early lane's Revealer for a lane key (#1001).
+func (a *Agent) settleStaleKeyOn(ctx context.Context, rv *Revealer, round uint64, key, keyAnchor, contractAnchor []byte) bool {
+	outcome, err := rv.checkStaleKey(ctx, round, key)
 	switch outcome {
 	case staleKeyPending:
 		a.staleRoundData("commit_key_kept", round, func() {
@@ -673,6 +679,12 @@ const (
 // with ctx at the reveal phase as anchorCancelled, and no commit is sent,
 // as main's commit could not be sent through those endpoints either.
 func (a *Agent) readRoundAnchor(ctx context.Context, round uint64) ([]byte, anchorResult) {
+	return a.readRoundAnchorOn(ctx, a.contract, round)
+}
+
+// readRoundAnchorOn is readRoundAnchor on contract c: the join-early
+// lane's for a lane commit (#1001).
+func (a *Agent) readRoundAnchorOn(ctx context.Context, c redistribution.Contract, round uint64) ([]byte, anchorResult) {
 	l := a.rounds.Length()
 	if l == 0 {
 		return nil, anchorUnanswered
@@ -680,11 +692,11 @@ func (a *Agent) readRoundAnchor(ctx context.Context, round uint64) ([]byte, anch
 	block := round * l
 	deadline := block + l/8
 	for attempt := 1; ; attempt++ {
-		anchor, err := a.contract.RoundAnchorAt(ctx, block)
+		anchor, err := c.RoundAnchorAt(ctx, block)
 		if err == nil {
 			return anchor, anchorRead
 		}
-		anchor, errElsewhere := a.contract.RoundAnchorAtElsewhere(ctx, block)
+		anchor, errElsewhere := c.RoundAnchorAtElsewhere(ctx, block)
 		if errElsewhere == nil {
 			return anchor, anchorRead
 		}
