@@ -207,12 +207,17 @@ func (s *Service) transactionResendHandler(w http.ResponseWriter, r *http.Reques
 
 	res, err := s.transaction.ResendTransaction(r.Context(), paths.Hash)
 	if err != nil {
+		if errors.Is(err, transaction.ErrDroppedAtReset) {
+			// a refusal the caller can act on, not a node failure, as
+			// the 409 for a used nonce is not logged as one either
+			logger.Debug("resend transaction refused: removed by transaction-reset-nonce-floor", "tx_hash", paths.Hash)
+			droppedAtResetConflict(w, paths.Hash)
+			return
+		}
 		logger.Error(nil, "resend transaction failed", "tx_hash", paths.Hash, "error", err)
 		switch {
 		case errors.Is(err, transaction.ErrUnknownTransaction):
 			jsonhttp.NotFound(w, errUnknownTransaction)
-		case errors.Is(err, transaction.ErrDroppedAtReset):
-			droppedAtResetConflict(w, paths.Hash)
 		default:
 			jsonhttp.InternalServerError(w, errCantResendTransaction)
 		}
@@ -281,13 +286,16 @@ func (s *Service) transactionCancelHandler(w http.ResponseWriter, r *http.Reques
 
 	txHash, err := s.transaction.CancelTransaction(ctx, paths.Hash)
 	if err != nil {
+		if errors.Is(err, transaction.ErrDroppedAtReset) {
+			logger.Debug("cancel transaction refused: removed by transaction-reset-nonce-floor", "tx_hash", paths.Hash)
+			droppedAtResetConflict(w, paths.Hash)
+			return
+		}
 		logger.Debug("cancel transaction failed", "tx_hash", paths.Hash, "error", err, "canceled_tx_hash", txHash)
 		logger.Error(nil, "cancel transaction failed", "tx_hash", paths.Hash)
 		switch {
 		case errors.Is(err, transaction.ErrUnknownTransaction):
 			jsonhttp.NotFound(w, errUnknownTransaction)
-		case errors.Is(err, transaction.ErrDroppedAtReset):
-			droppedAtResetConflict(w, paths.Hash)
 		default:
 			jsonhttp.InternalServerError(w, errCantResendTransaction)
 		}
