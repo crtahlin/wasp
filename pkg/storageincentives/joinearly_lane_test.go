@@ -7,6 +7,7 @@ package storageincentives
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math/big"
 	"sync"
 	"testing"
@@ -1139,7 +1140,9 @@ func TestClaimOrderBothWon(t *testing.T) {
 		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
 			h := setup(t)
-			h.laneC.claimErr = errPriceAdjusted
+			// the oracle's answer at the claim's gas estimate, as the
+			// redistribution binding returns it
+			h.laneC.claimErr = fmt.Errorf("%w: %w", transaction.ErrEstimateReverted, errPriceAlreadyAdjusted)
 			done := make(chan bool)
 			go func() {
 				<-h.lane.claimFor(ljRound).decided
@@ -1148,6 +1151,14 @@ func TestClaimOrderBothWon(t *testing.T) {
 			h.agent.laneClaim(context.Background(), ljRound)
 			if <-done {
 				t.Fatal("main claim held after the lane claim failed")
+			}
+			// the lane's claim ended on the revert at two heads, so the
+			// main claim went on well before the block-114 bound
+			if b, limit := h.chain.block(), uint64(ljRound*ljL+ljL/2+ljL/4); b >= limit-4 {
+				t.Fatalf("main claim released at block %d, near the bound %d", b, limit)
+			}
+			if got := gaugeValue(t, h.agent.metrics.ClaimPriceAdjusted.WithLabelValues(claimContractEarly)); got != 1 {
+				t.Fatalf("claim_price_adjusted_total{early} %v, want 1", got)
 			}
 		})
 	})
@@ -1453,4 +1464,49 @@ func TestLaneWaitsAfterEarlyMainHandler(t *testing.T) {
 			t.Fatalf("lane commits %v; want one after the main sample ended at block %d", c, ljRound*ljL+6)
 		}
 	})
+}
+
+// TestHandleClaimBothWon drives the main play's handleClaim with both
+// plays won: a mined lane claim stops the main claim; a lane claim that
+// ends on PriceAlreadyAdjusted() lets the main claim go. Mutations caught:
+// no beforeMainClaim call in handleClaim; c.won alone for c.won && c.mined.
+func TestHandleClaimBothWon(t *testing.T) {
+	t.Parallel()
+	for _, laneMined := range []bool{true, false} {
+		synctest.Test(t, func(t *testing.T) {
+			h := newLaneHarness(t, ljRound*ljL+ljL/2, laneOpts{play: true})
+			h.state.SetCurrentBlock(h.chain.block())
+			h.agent.batchExpirer = noExpire{}
+			sample := storer.RandSample(t, []byte{9})
+			for _, st := range []*RedistributionState{h.state, h.lane.state} {
+				if err := st.SetCommitKey(ljRound, []byte{1}); err != nil {
+					t.Fatal(err)
+				}
+				st.SetHasRevealed(ljRound)
+				st.SetSampleData(ljRound-1, SampleData{Anchor1: []byte{9}, ReserveSampleItems: sample.Items, StorageRadius: 1}, 0)
+			}
+			h.main.winner, h.laneC.winner = true, true
+			if !laneMined {
+				h.laneC.claimErr = fmt.Errorf("%w: %w", transaction.ErrEstimateReverted, errPriceAlreadyAdjusted)
+			}
+			ctx := context.Background()
+			laneDone := make(chan struct{})
+			go func() {
+				defer close(laneDone)
+				h.agent.laneClaim(ctx, ljRound)
+			}()
+			<-h.lane.claimFor(ljRound).decided
+			if err := h.agent.handleClaim(ctx, ljRound); err != nil {
+				t.Fatalf("handleClaim: %v", err)
+			}
+			<-laneDone
+			mains := h.log.count("claim:main")
+			if laneMined && mains != 0 {
+				t.Fatalf("main claim sent after a mined lane claim: %v", h.log.list())
+			}
+			if !laneMined && mains == 0 {
+				t.Fatalf("main claim not sent after the lane claim failed: %v", h.log.list())
+			}
+		})
+	}
 }
