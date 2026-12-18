@@ -22,9 +22,13 @@ import (
 
 var oldMainnetAddr = common.HexToAddress("0x5069cdfB3D9E56d23B1cAeE83CE6109A7E4fd62d")
 
+// owedLaneRound is the lane round the tests store, committed on chain 100.
+const owedLaneRound = 329000
+
 // joinEarlySetup is a main Revealer on a store, with an owed lane round
-// in the lane's key when owed is set.
-func joinEarlySetup(t *testing.T, owed bool) (*storageincentives.Revealer, storage.StateStorer) {
+// in the lane's key when owed is set, and lastBlock as the last block seen
+// (0: not known).
+func joinEarlySetup(t *testing.T, owed bool, lastBlock uint64) (*storageincentives.Revealer, storage.StateStorer) {
 	t.Helper()
 	store := mock.NewStateStore()
 	txs := transactionmock.New()
@@ -37,9 +41,12 @@ func joinEarlySetup(t *testing.T, owed bool) (*storageincentives.Revealer, stora
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := lane.SetCommitKey(329000, []byte{1}); err != nil {
+		if err := lane.SetCommitKey(owedLaneRound, []byte{1}); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if lastBlock != 0 {
+		state.SetCurrentBlock(lastBlock)
 	}
 	main := storageincentives.NewRevealer(state, nil, txs, backendmock.New(), func() time.Duration { return time.Second }, 152, log.Noop)
 	return main, store
@@ -47,47 +54,55 @@ func joinEarlySetup(t *testing.T, owed bool) (*storageincentives.Revealer, stora
 
 // TestJoinEarlyRefusalAfterLaneReveal: an invalid or refused join-early
 // setting is returned as a pending refusal, never raised before the lane;
-// an owed lane round builds the lane, reveal and claim only, whatever the
-// setting, the chain, the overrides or the main address, and registers the
-// pair as the stop guard (spec section 5, "Start refusals" and "When the
-// lane is built"). Mutations caught: returning the refusal before the lane
-// is built; building the lane only when the setting is on; only on a
-// qualifying chain.
+// an owed lane round on the endpoint's chain builds the lane, reveal and
+// claim only, whatever the setting, the overrides, the main address or
+// the round, and registers the pair as the stop guard; a round owed on
+// another chain builds nothing and refuses; a round past its reveal
+// deadline builds nothing (spec section 5, "Start refusals" and "When the
+// lane is built"; section 1, "The chain must match"). Mutations caught:
+// returning the refusal before the lane is built; building the lane only
+// when the setting is on; only on a qualifying chain; ignoring the stored
+// chain; counting a round past its deadline as owed.
 func TestJoinEarlyRefusalAfterLaneReveal(t *testing.T) {
 	t.Parallel()
 	valid := JoinEarlyOptions{Enabled: true, WatchBlocks: 20, PrecedenceRounds: 4}
+	off := JoinEarlyOptions{WatchBlocks: 20, PrecedenceRounds: 4}
+	override := JoinEarlyOptions{Enabled: true, WatchBlocks: 20, OverrideAddress: "0x0000000000000000000000000000000000001234", OverrideUntil: 9}
 	for _, tc := range []struct {
 		name     string
 		opts     JoinEarlyOptions
 		chainID  int64
 		mainAddr common.Address
 		owed     bool
+		block    uint64
 		refused  bool
 		lane     bool
 		plays    bool
 	}{
-		{"valid on mainnet", valid, 100, oldMainnetAddr, false, false, true, true},
-		{"off, nothing owed", JoinEarlyOptions{WatchBlocks: 20, PrecedenceRounds: 4}, 100, oldMainnetAddr, false, false, false, false},
-		{"off, owed", JoinEarlyOptions{WatchBlocks: 20, PrecedenceRounds: 4}, 100, oldMainnetAddr, true, false, true, false},
-		{"watch blocks 0, owed", JoinEarlyOptions{Enabled: true, PrecedenceRounds: 4}, 100, oldMainnetAddr, true, true, true, false},
-		{"watch blocks 0, nothing owed", JoinEarlyOptions{Enabled: true, PrecedenceRounds: 4}, 100, oldMainnetAddr, false, true, false, false},
-		{"override on mainnet, owed", JoinEarlyOptions{Enabled: true, WatchBlocks: 20, OverrideAddress: "0x0000000000000000000000000000000000001234", OverrideUntil: 9}, 100, oldMainnetAddr, true, true, true, false},
-		{"override on Sepolia, owed", JoinEarlyOptions{Enabled: true, WatchBlocks: 20, OverrideAddress: "0x0000000000000000000000000000000000001234", OverrideUntil: 9}, 11155111, oldMainnetAddr, true, true, true, false},
-		{"Sepolia, owed", valid, 11155111, oldMainnetAddr, true, false, true, false},
-		{"Sepolia, nothing owed", valid, 11155111, oldMainnetAddr, false, false, false, false},
-		{"main address equals the lane's, owed", valid, 100, joinearly.MainnetAddress, true, false, true, false},
-		{"main address equals the lane's, nothing owed", valid, 100, joinearly.MainnetAddress, false, false, false, false},
-		{"bad address, owed", JoinEarlyOptions{Enabled: true, WatchBlocks: 20, OverrideAddress: "0xnothex", OverrideUntil: 9}, 4242, oldMainnetAddr, true, true, true, false},
-		{"test chain with both overrides", JoinEarlyOptions{Enabled: true, WatchBlocks: 5, OverrideAddress: "0x0000000000000000000000000000000000001234", OverrideUntil: 9}, 4242, oldMainnetAddr, false, false, true, true},
+		{name: "valid on mainnet", opts: valid, chainID: 100, mainAddr: oldMainnetAddr, lane: true, plays: true},
+		{name: "off, nothing owed", opts: off, chainID: 100, mainAddr: oldMainnetAddr},
+		{name: "off, owed", opts: off, chainID: 100, mainAddr: oldMainnetAddr, owed: true, lane: true},
+		{name: "watch blocks 0, owed", opts: JoinEarlyOptions{Enabled: true, PrecedenceRounds: 4}, chainID: 100, mainAddr: oldMainnetAddr, owed: true, refused: true, lane: true},
+		{name: "watch blocks 0, nothing owed", opts: JoinEarlyOptions{Enabled: true, PrecedenceRounds: 4}, chainID: 100, mainAddr: oldMainnetAddr, refused: true},
+		{name: "override on mainnet, owed", opts: override, chainID: 100, mainAddr: oldMainnetAddr, owed: true, refused: true, lane: true},
+		{name: "override on Sepolia, owed on chain 100", opts: override, chainID: 11155111, mainAddr: oldMainnetAddr, owed: true, refused: true},
+		{name: "Sepolia endpoint, owed on chain 100", opts: valid, chainID: 11155111, mainAddr: oldMainnetAddr, owed: true, refused: true},
+		{name: "Sepolia, nothing owed", opts: valid, chainID: 11155111, mainAddr: oldMainnetAddr},
+		{name: "main address equals the lane's, owed", opts: valid, chainID: 100, mainAddr: joinearly.MainnetAddress, owed: true, lane: true},
+		{name: "main address equals the lane's, nothing owed", opts: valid, chainID: 100, mainAddr: joinearly.MainnetAddress},
+		{name: "owed in its reveal phase", opts: off, chainID: 100, mainAddr: oldMainnetAddr, owed: true, block: owedLaneRound*152 + 75, lane: true},
+		{name: "owed round past its reveal deadline", opts: off, chainID: 100, mainAddr: oldMainnetAddr, owed: true, block: owedLaneRound*152 + 76},
+		{name: "test chain with both overrides", opts: JoinEarlyOptions{Enabled: true, WatchBlocks: 5, OverrideAddress: "0x0000000000000000000000000000000000001234", OverrideUntil: 9}, chainID: 4242, mainAddr: oldMainnetAddr, lane: true, plays: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			main, store := joinEarlySetup(t, tc.owed)
+			main, store := joinEarlySetup(t, tc.owed, tc.block)
 			b := &Bee{revealGuard: main}
 			lane, refusal, err := b.startJoinEarly(joinEarlyInputs{
 				opts: tc.opts, chainID: tc.chainID, mainAddr: tc.mainAddr, main: main,
 				txService: transactionmock.New(), logs: backendmock.New(), store: store,
 				overlay: swarm.RandAddress(t), owner: common.Address{}, logger: log.Noop,
+				roundLength: 152, blockTime: func() time.Duration { return 5 * time.Second },
 			})
 			if err != nil {
 				t.Fatal(err)

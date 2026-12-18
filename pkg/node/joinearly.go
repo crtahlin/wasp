@@ -5,6 +5,7 @@
 package node
 
 import (
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -44,6 +45,11 @@ type joinEarlyInputs struct {
 	owner     common.Address
 	gasLimit  uint64
 	logger    log.Logger
+	// roundLength is the length the lane's rounds were committed with: the
+	// startup length (persisted, or 152); blockTime estimates the head
+	// from the last block seen.
+	roundLength uint64
+	blockTime   func() time.Duration
 }
 
 // startJoinEarly builds the join-early lane after the main Revealer has
@@ -92,11 +98,33 @@ func (b *Bee) startJoinEarly(in joinEarlyInputs) (*storageincentives.JoinEarly, 
 		in.logger.Info("join-early has nothing to do on this chain", "chain_id", in.chainID)
 	}
 
-	committed, err := storageincentives.HasJoinEarlyRounds(in.store)
+	// lane rounds that still need the lane: owed by the main play's
+	// deadline, or revealed with the claim phase open, by the last block
+	// seen (spec sections 1 and 5)
+	block, seen := in.main.State().LastBlock()
+	if block != 0 && !seen.IsZero() && in.blockTime != nil {
+		if bt := in.blockTime(); bt > 0 {
+			if since := time.Since(seen); since > 0 {
+				block += uint64(since / bt)
+			}
+		}
+	}
+	live, err := storageincentives.JoinEarlyLiveRounds(in.store, block, in.roundLength)
 	if err != nil {
 		return nil, refusal, fmt.Errorf("join-early state: %w", err)
 	}
-	if !play && !committed {
+	// an owed lane reveal is sent only on the chain of its commit, as the
+	// main play's (planLottery)
+	for _, r := range live {
+		if r.Revealed || r.ChainID == nil || *r.ChainID == in.chainID {
+			continue
+		}
+		last := storageincentives.LastRevealBlock(r.Round, in.roundLength)
+		mismatch := fmt.Errorf("join-early: a reveal is owed on chain %d for round %d and must be mined by block %d, but the blockchain rpc endpoint is on chain %d; point the node at chain %d before then",
+			*r.ChainID, r.Round, last, in.chainID, *r.ChainID)
+		return nil, errors.Join(refusal, mismatch), nil
+	}
+	if !play && len(live) == 0 {
 		return nil, refusal, nil
 	}
 	if !play {
@@ -128,6 +156,7 @@ func (b *Bee) startJoinEarly(in joinEarlyInputs) (*storageincentives.JoinEarly, 
 		Play:       play,
 		Contract:   contract,
 		ForAddress: forAddress,
+		ChainID:    in.chainID,
 		Main:       in.main,
 		Logs:       in.logs,
 		Overlay:    in.overlay,

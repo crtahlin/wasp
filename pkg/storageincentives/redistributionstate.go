@@ -345,13 +345,6 @@ func JoinEarlyLiveRounds(store storage.StateStorer, block, l uint64) ([]JoinEarl
 	return out, nil
 }
 
-// HasJoinEarlyRounds reports whether the join-early lane's key holds a
-// round with a commit key, revealed or not (#1001).
-func HasJoinEarlyRounds(store storage.StateStorer) (bool, error) {
-	rounds, err := JoinEarlyLiveRounds(store, 0, 0)
-	return len(rounds) > 0, err
-}
-
 // HasJoinEarlyOwed reports whether the join-early lane's key holds a round
 // with a commit key and no reveal, whatever its deadline (#1001).
 func HasJoinEarlyOwed(store storage.StateStorer) (bool, error) {

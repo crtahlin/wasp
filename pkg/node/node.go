@@ -924,6 +924,9 @@ func NewBee(
 				owner:     overlayEthAddress,
 				gasLimit:  contractGasLimit,
 				logger:    logger,
+				// the lane's rounds were committed with the startup length
+				roundLength: plan.startupLength,
+				blockTime:   blockTime,
 			})
 			joinEarlyLane = lane
 			pending = errors.Join(pending, laneRefusal, laneErr)

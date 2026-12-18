@@ -361,7 +361,7 @@
 # redistribution-join-early-contract: false
 
 ## the last block-in-round at which another overlay's commit on the new
-## contract counts (default 20; 1 to L/4 - 3, 35 at 152-block rounds; 0 is a
+## contract counts (default 20; 1 to L/4 - 5, 33 at 152-block rounds; 0 is a
 ## start refusal). Raising it joins overlays that commit later and leaves less
 ## of the commit phase for the commit; lowering it misses them (measured on
 ## 2026-12-18: 73 of 84 commits at block 2, 83 by block 7, one at 36).
