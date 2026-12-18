@@ -290,6 +290,9 @@ func (a *Agent) Metrics() []prometheus.Collector {
 	if a.rounds != nil {
 		collectors = append(collectors, a.rounds.Metrics()...)
 	}
+	if a.lane != nil {
+		collectors = append(collectors, a.lane.Metrics()...)
+	}
 	return collectors
 }
 

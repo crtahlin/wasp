@@ -125,6 +125,10 @@ type Agent struct {
 	// sampleBudgetShare is storage-incentives.sample-budget-warning as
 	// float64 bits; 0 is off (#907).
 	sampleBudgetShare atomic.Uint64
+
+	// lane is the join-early lane (#1001); nil when there is none, and
+	// then every path is the main play's alone.
+	lane *JoinEarly
 }
 
 // OverlayGate reports whether the overlay staked for the node's address is
@@ -207,6 +211,7 @@ func New(overlay swarm.Address,
 	health Health,
 	logger log.Logger,
 	reserveProofMode string,
+	opts ...AgentOption,
 ) (*Agent, error) {
 	a := &Agent{
 		overlay:                overlay,
@@ -226,6 +231,9 @@ func New(overlay swarm.Address,
 		chainStateGetter:       chainStateGetter,
 		revealer:               revealer,
 		state:                  revealer.State(),
+	}
+	for _, o := range opts {
+		o(a)
 	}
 	a.setStopCounts()
 	a.metrics.Enabled.Set(1)
@@ -294,7 +302,15 @@ func (a *Agent) start(blockTime func() time.Duration) {
 
 	phaseEvents.On(sample, func(ctx context.Context) {
 		round, _ := a.state.currentRoundAndPhase()
-		isPhasePlayed, err := a.handleSample(ctx, round)
+		var (
+			isPhasePlayed bool
+			err           error
+		)
+		if a.lane != nil && a.lane.active(round+1) {
+			isPhasePlayed, err = a.sampleWithLane(ctx, round)
+		} else {
+			isPhasePlayed, err = a.handleSample(ctx, round)
+		}
 		logErr(sample, round, err)
 
 		// Sample handled could potentially take long time, therefore it could overlap with commit
@@ -307,6 +323,10 @@ func (a *Agent) start(blockTime func() time.Duration) {
 			phaseEvents.Publish(commit)
 		}
 	})
+
+	if a.lane != nil {
+		a.registerJoinEarly(phaseEvents)
+	}
 
 	var (
 		prevPhase    PhaseType = -1
@@ -778,8 +798,13 @@ func (a *Agent) transactionService() transaction.Service {
 // warning: an endpoint lagging that long, not an early node, is the likely
 // cause, and the commit can still be mined in the right round.
 func (a *Agent) waitForCommitRound(ctx context.Context, round uint64) (contractRound uint64, send bool, err error) {
+	return a.waitForCommitRoundOn(ctx, a.contract, round)
+}
+
+// waitForCommitRoundOn is waitForCommitRound on contract c.
+func (a *Agent) waitForCommitRoundOn(ctx context.Context, c redistribution.Contract, round uint64) (contractRound uint64, send bool, err error) {
 	for attempt := 1; ; attempt++ {
-		contractRound, err = a.contract.CurrentRound(ctx)
+		contractRound, err = c.CurrentRound(ctx)
 		if err != nil || contractRound+1 != round {
 			if err == nil && contractRound == round && attempt > 1 {
 				a.metrics.CommitRoundCaughtUp.Inc()
@@ -925,6 +950,11 @@ func (a *Agent) handleClaim(ctx context.Context, round uint64) error {
 		return nil
 	}
 
+	// a won lane round's claim goes first (#1001)
+	if a.lane != nil && a.beforeMainClaim(ctx, round) {
+		return nil
+	}
+
 	txHash, err := a.claim(ctx, round, proofs)
 	switch {
 	case errors.Is(err, errClaimedByOther):
@@ -982,8 +1012,13 @@ func (a *Agent) claim(ctx context.Context, round uint64, proofs redistribution.C
 // fails, or the phase ends first, the last error is returned with one
 // warning; the caller counts it once.
 func (a *Agent) isWinner(ctx context.Context) (bool, error) {
+	return a.isWinnerOn(ctx, a.contract)
+}
+
+// isWinnerOn is isWinner on contract c.
+func (a *Agent) isWinnerOn(ctx context.Context, c redistribution.Contract) (bool, error) {
 	for attempt := 1; ; attempt++ {
-		won, err := a.contract.IsWinner(ctx)
+		won, err := c.IsWinner(ctx)
 		if err == nil {
 			if attempt > 1 {
 				a.metrics.WinnerCheckRecovered.Inc()
@@ -1020,8 +1055,13 @@ func (a *Agent) isWinner(ctx context.Context) (bool, error) {
 // as a play check error. A false answer is the contract's answer and is never
 // asked again; any other error is returned as before.
 func (a *Agent) isPlaying(ctx context.Context, depth uint8) (bool, error) {
+	return a.isPlayingOn(ctx, a.contract, depth)
+}
+
+// isPlayingOn is isPlaying on contract c.
+func (a *Agent) isPlayingOn(ctx context.Context, c redistribution.Contract, depth uint8) (bool, error) {
 	for attempt := 1; ; attempt++ {
-		playing, err := a.contract.IsPlaying(ctx, depth)
+		playing, err := c.IsPlaying(ctx, depth)
 		if err == nil {
 			if attempt > 1 {
 				a.metrics.PlayCheckRecovered.Inc()
@@ -1235,7 +1275,12 @@ func (a *Agent) reserveSampleAndHash(ctx context.Context, anchor []byte, depth u
 }
 
 func (a *Agent) makeSample(ctx context.Context, committedDepth uint8) (SampleData, error) {
-	salt, err := a.contract.ReserveSalt(ctx)
+	return a.makeSampleOn(ctx, a.contract, committedDepth)
+}
+
+// makeSampleOn is makeSample with the anchor of contract c.
+func (a *Agent) makeSampleOn(ctx context.Context, c redistribution.Contract, committedDepth uint8) (SampleData, error) {
+	salt, err := c.ReserveSalt(ctx)
 	if err != nil {
 		return SampleData{}, err
 	}
@@ -1402,6 +1447,9 @@ func (a *Agent) Status() (*Status, error) {
 // miss it.
 func (a *Agent) RevealPending() (pending bool, safeToRestartAfterBlock uint64) {
 	_, deadline, ok := a.revealer.Pending()
+	if d, laneOK := a.laneRevealPending(); laneOK && (!ok || d > deadline) {
+		deadline, ok = d, true
+	}
 	if !ok {
 		return false, 0
 	}
