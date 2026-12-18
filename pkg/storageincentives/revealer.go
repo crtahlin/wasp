@@ -5,6 +5,7 @@
 package storageincentives
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -328,10 +329,14 @@ func (r *Revealer) UseRoundTracker(t *RoundTracker) {
 
 // UseBlockOrder makes the revealer and the agent follow the block order
 // check (#912): the heads the revealer reads go to it, and a step back
-// starts the reveal across it. Call it before the revealer runs.
+// starts the reveal across it. A step back or a forward jump also makes
+// every stored sample and commit key unchecked (#933). Call it before the
+// revealer runs.
 func (r *Revealer) UseBlockOrder(b *BlockOrder) {
 	r.order = b
 	b.setOnStepBack(r.startStepBackReveal)
+	b.setOnStepBack(r.state.markUnchecked)
+	b.setOnJump(r.state.markUnchecked)
 }
 
 // BlockOrder returns the block order check in use.
@@ -469,10 +474,11 @@ func (r *Revealer) recordChain() error {
 	return nil
 }
 
-// beginCommit stores the commit key before the commit is sent and marks
-// the round's commit in progress, unless the node is stopping or the round
+// beginCommit stores the commit key, with the anchor of the sample the
+// commit is made with (#933), before the commit is sent and marks the
+// round's commit in progress, unless the node is stopping or the round
 // already has a key.
-func (r *Revealer) beginCommit(round uint64, key []byte) error {
+func (r *Revealer) beginCommit(round uint64, key, anchor []byte) error {
 	r.commitGate.Lock()
 	defer r.commitGate.Unlock()
 
@@ -488,11 +494,76 @@ func (r *Revealer) beginCommit(round uint64, key []byte) error {
 	if err := r.recordChain(); err != nil {
 		return fmt.Errorf("not committing: %w", err)
 	}
-	if err := r.state.SetCommitKey(round, key); err != nil {
+	if err := r.state.setCommitKey(round, key, anchor); err != nil {
 		return fmt.Errorf("storing commit key: %w", err)
 	}
 	r.inProgress[round] = struct{}{}
 	return nil
+}
+
+// staleKeyOutcome is what checkStaleKey found for a commit key whose
+// stored anchor differs from the contract's for its round (#933).
+type staleKeyOutcome int
+
+const (
+	// staleKeyKept: the key stays and stays unchecked; the round is
+	// skipped as before.
+	staleKeyKept staleKeyOutcome = iota
+	// staleKeyPending: one of the key's commit transactions is pending or
+	// mined, or a lookup failed; the key stays.
+	staleKeyPending
+	// staleKeyOnChain: the contract reports a commit by this overlay in
+	// the round; the key stays and is trusted.
+	staleKeyOnChain
+	// staleKeyRemoved: no commit of this overlay is on chain in the
+	// round; the round's entry was deleted.
+	staleKeyRemoved
+)
+
+// checkStaleKey settles a commit key whose stored anchor differs from the
+// contract's anchor for its round, read in the round's commit phase
+// (spec docs/experiments/stale-round-data, section 2). Every listed
+// commit transaction is looked up first: pending, mined or a failed lookup
+// keeps the key. Then the contract is asked, with a commit estimate,
+// whether the overlay has committed in the round: AlreadyCommitted() keeps
+// the key and trusts it; a passing estimate deletes the round's whole
+// entry, under commitGate, so that no commit of the round is in progress
+// then; any other answer keeps the key. The reveal path never calls it.
+func (r *Revealer) checkStaleKey(ctx context.Context, round uint64, key []byte) (staleKeyOutcome, error) {
+	for _, txHash := range r.state.CommitTxs(round) {
+		st, err := r.txService.TransactionStatus(ctx, txHash)
+		if err != nil {
+			return staleKeyPending, fmt.Errorf("commit %s: %w", txHash, err)
+		}
+		if st == transaction.TxPending || st == transaction.TxMined {
+			return staleKeyPending, nil
+		}
+	}
+
+	err := r.contract.EstimateCommit(ctx, round)
+	if err != nil {
+		if kind, _ := redistribution.EstimateRevert(err); kind == redistribution.RevertCommitted {
+			r.state.trustKey(round)
+			return staleKeyOnChain, nil
+		}
+		return staleKeyKept, err
+	}
+
+	r.commitGate.Lock()
+	defer r.commitGate.Unlock()
+	// handleCommit holds commitLock across this call, so through it no
+	// commit of the round can start and the key cannot change meanwhile;
+	// these rechecks guard any other caller (TestCheckStaleKeyRechecks).
+	if _, inProgress := r.inProgress[round]; inProgress {
+		return staleKeyKept, nil
+	}
+	if current, ok := r.state.CommitKey(round); !ok || !bytes.Equal(current, key) {
+		return staleKeyKept, nil
+	}
+	if err := r.state.deleteRound(round); err != nil {
+		return staleKeyKept, fmt.Errorf("removing the stale round data: %w", err)
+	}
+	return staleKeyRemoved, nil
 }
 
 // endCommit settles the commit key after the commit's send and receipt

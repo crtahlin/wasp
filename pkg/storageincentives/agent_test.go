@@ -698,6 +698,19 @@ func (m *mockContract) ReserveSalt(context.Context) ([]byte, error) {
 	return m.salt, nil
 }
 
+// RoundAnchorAt answers the anchor ReserveSalt gives: one chain history
+// (#933).
+func (m *mockContract) RoundAnchorAt(context.Context, uint64) ([]byte, error) {
+	return m.salt, nil
+}
+
+func (m *mockContract) RoundAnchorAtElsewhere(context.Context, uint64) ([]byte, error) {
+	return m.salt, nil
+}
+
+// EstimateCommit passes: no commit of the overlay on chain (#933).
+func (m *mockContract) EstimateCommit(context.Context, uint64) error { return nil }
+
 func (m *mockContract) IsPlaying(_ context.Context, r uint8) (bool, error) {
 	if m.beforeIsPlaying != nil {
 		m.beforeIsPlaying()

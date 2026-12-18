@@ -65,6 +65,11 @@ func (c *scriptedWinnerContract) ReserveSalt(context.Context) ([]byte, error) {
 	return c.salt, nil
 }
 
+// RoundAnchorAt answers the anchor ReserveSalt gives (#933).
+func (c *scriptedWinnerContract) RoundAnchorAt(context.Context, uint64) ([]byte, error) {
+	return c.salt, nil
+}
+
 // Claim sends the claim as fakeContract.Commit does: it calls the hook with
 // a fresh hash, and the transaction is mined at once.
 func (c *scriptedWinnerContract) Claim(_ context.Context, _ redistribution.ChunkInclusionProofs, hook transaction.BeforeBroadcastFunc) (common.Hash, error) {

@@ -26,7 +26,7 @@ func TestAutoCommitsOnlyWithALearnedLength(t *testing.T) {
 	auto.RoundLength = 0
 	f.revealer.SetChain(auto)
 
-	err := f.revealer.beginCommit(1, []byte("key"))
+	err := f.revealer.beginCommit(1, []byte("key"), nil)
 	if !errors.Is(err, errRoundLengthUnknown) {
 		t.Fatalf("commit before the length is known: %v", err)
 	}
@@ -38,7 +38,7 @@ func TestAutoCommitsOnlyWithALearnedLength(t *testing.T) {
 	}
 
 	f.revealer.SetChainRoundLength(76)
-	if err := f.revealer.beginCommit(1, []byte("key")); err != nil {
+	if err := f.revealer.beginCommit(1, []byte("key"), nil); err != nil {
 		t.Fatal(err)
 	}
 	got, ok, err := LoadChainState(store)
@@ -62,7 +62,7 @@ func TestConfirmationBlockPersisted(t *testing.T) {
 		t.Fatal("chain state persisted by a confirmation before any commit")
 	}
 
-	if err := f.revealer.beginCommit(1, []byte("key")); err != nil {
+	if err := f.revealer.beginCommit(1, []byte("key"), nil); err != nil {
 		t.Fatal(err)
 	}
 	if got, _, _ := LoadChainState(store); got.ConfirmedAtBlock != 300 {

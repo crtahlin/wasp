@@ -6,8 +6,11 @@
 The live checks (anvil, contracts, faults on a running chain) are in
 `localchain.sh selftest`.
 """
+import datetime
 import json
 import os
+import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -283,6 +286,16 @@ class FakeLotteryChain(BaseHTTPRequestHandler):
         100: [("0xc2", NODE, chainctl.SEL_REVEAL, 1)],
         152: [("0xc3", NODE, chainctl.SEL_CLAIM, 0), ("0xc4", "0x" + "22" * 20, chainctl.SEL_COMMIT, 1)],
     }
+    # the commit's input: obfuscated hash, then round 1
+    INPUT = {"0xc1": chainctl.SEL_COMMIT + "ee" * 32 + chainctl.word(1)}
+    # Revealed(round, overlay, stake, density, hash, depth) and
+    # TruthSelected(hash, depth); one log from another contract first
+    LOGS = {
+        "0xc2": [{"address": "0x" + "bb" * 20, "topics": [chainctl.TOPIC_REVEALED], "data": "0x" + "00" * 192},
+                 {"address": REDIS, "topics": [chainctl.TOPIC_REVEALED],
+                  "data": "0x" + chainctl.word(1) + "11" * 32 + chainctl.word(5) + chainctl.word(6) + "ab" * 32 + chainctl.word(3)}],
+        "0xc3": [{"address": REDIS, "topics": [chainctl.TOPIC_TRUTH], "data": "0x" + "cd" * 32 + chainctl.word(2)}],
+    }
 
     def log_message(self, *a):
         pass
@@ -295,12 +308,12 @@ class FakeLotteryChain(BaseHTTPRequestHandler):
             res = hex(160)
         elif m == "eth_getBlockByNumber":
             b = int(p[0], 16)
-            res = {"number": p[0], "transactions": [{"hash": h, "from": f, "to": REDIS, "input": sel + "00" * 4} for h, f, sel, _ in self.TXS.get(b, [])]}
+            res = {"number": p[0], "transactions": [{"hash": h, "from": f, "to": REDIS, "input": self.INPUT.get(h, sel + "00" * 4)} for h, f, sel, _ in self.TXS.get(b, [])]}
         elif m == "eth_getTransactionReceipt":
             for txs in self.TXS.values():
                 for h, _, _, st in txs:
                     if h == p[0]:
-                        res = {"status": hex(st)}
+                        res = {"status": hex(st), "logs": self.LOGS.get(h, [])}
         elif m == "debug_traceTransaction":
             res = {"output": "0x6f118d82"}
         body = json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": res}).encode()
@@ -341,6 +354,14 @@ class TxScanTest(unittest.TestCase):
             ("100", "1", "24", "reveal", "reveal", "n1", "ok", ""),
             ("152", "2", "0", "commit", "claim", "n1", "reverted", "NotClaimPhase"),
             ("152", "2", "0", "commit", "commit", "other", "ok", ""),
+        ])
+        # #933: the revealed hash and depth from Revealed, the truth from
+        # TruthSelected, the commit's round from its input
+        detail = [(r["kind"], r["hash"], r["depth"], r["arg_round"]) for r in rows[:3]]
+        self.assertEqual(detail, [
+            ("commit", "", "", "1"),
+            ("reveal", "0x" + "ab" * 32, "3", "1"),
+            ("claim", "0x" + "cd" * 32, "2", ""),
         ])
 
 
@@ -590,13 +611,15 @@ class LagTest(unittest.TestCase):
 
 class FakeChain(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    calls = []
 
     def log_message(self, *a):
         pass
 
     def do_POST(self):
         req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        res = {"eth_blockNumber": hex(500), "eth_call": "0x01"}.get(req["method"], None)
+        FakeChain.calls.append(req)
+        res = {"eth_blockNumber": hex(500), "eth_call": "0x01", "eth_sendRawTransaction": "0x" + "ab" * 32}.get(req["method"], None)
         body = json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": res}).encode()
         self.send_response(200)
         self.send_header("Content-Length", str(len(body)))
@@ -658,6 +681,291 @@ class ProxyTest(unittest.TestCase):
     def test_lag_mode(self):
         self.set_mode({"mode": "lag", "lag": 10})
         self.assertEqual(self.call("eth_blockNumber")["result"], hex(490))
+
+    def send_raw(self, raw):
+        body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "eth_sendRawTransaction", "params": [raw]}).encode()
+        req = urllib.request.Request(self.url, body, {"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=5) as r:
+            return json.load(r)
+
+    def test_sent_transactions_are_recorded(self):
+        # #933: a commit sent through the proxy is in its log with its
+        # round, whether or not it is mined
+        commit = bytes.fromhex(chainctl.SEL_COMMIT[2:]) + b"\xee" * 32 + (1234).to_bytes(32, "big")
+        raw = eip1559(nonce=7, to=bytes.fromhex("aa" * 20), data=commit)
+        self.assertEqual(self.send_raw(raw)["result"], "0x" + "ab" * 32)
+        other = legacy(nonce=300, to=bytes.fromhex("cc" * 20), data=bytes.fromhex(chainctl.SEL_REVEAL[2:]) + b"\x00" * 96)
+        self.send_raw(other)
+        with open(os.path.join(self.tmp, "log")) as f:
+            lines = [ln for ln in f.read().splitlines() if " sent " in ln]
+        self.assertEqual(len(lines), 2)
+        self.assertTrue(lines[0].endswith(f"sent hash=0x{'ab' * 32} nonce=7 to=0x{'aa' * 20} selector={chainctl.SEL_COMMIT} round=1234"), lines[0])
+        self.assertTrue(lines[1].endswith(f"nonce=300 to=0x{'cc' * 20} selector={chainctl.SEL_REVEAL} round="), lines[1])
+        got = collect.read_sent(os.path.join(self.tmp, "log"))
+        self.assertEqual([(r, h, n) for _, r, h, n in got], [(1234, "0x" + "ab" * 32, "7")])
+
+    def test_anchor_reads_and_commit_simulations_are_recorded(self):
+        def call(data, block):
+            body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "eth_call", "params": [{"to": "0x0", "data": data}, block]}).encode()
+            req = urllib.request.Request(self.url, body, {"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=5) as r:
+                return json.load(r)
+        call(chainctl.SEL_CURRENT_ROUND_ANCHOR, hex(1520))
+        call(chainctl.SEL_COMMIT + "00" * 64, "latest")
+        call(chainctl.SEL_CURRENT_ROUND, "latest")
+        with open(os.path.join(self.tmp, "log")) as f:
+            lines = [ln.split(" ", 1)[1] for ln in f.read().splitlines() if " call " in ln]
+        self.assertEqual(lines, ["call currentRoundAnchor block=0x5f0", "call commit block=latest"])
+        self.assertEqual(collect.read_calls(os.path.join(self.tmp, "log")), [("currentRoundAnchor", "0x5f0"), ("commit", "latest")])
+
+
+def rlp(v):
+    """RLP encoding of bytes, an int or a list, for the tests."""
+    if isinstance(v, int):
+        v = v.to_bytes((v.bit_length() + 7) // 8, "big") if v else b""
+    if isinstance(v, list):
+        body = b"".join(rlp(x) for x in v)
+        return rlp_len(len(body), 0xc0) + body
+    if len(v) == 1 and v[0] < 0x80:
+        return v
+    return rlp_len(len(v), 0x80) + v
+
+
+def rlp_len(n, base):
+    if n < 56:
+        return bytes([base + n])
+    b = n.to_bytes((n.bit_length() + 7) // 8, "big")
+    return bytes([base + 55 + len(b)]) + b
+
+
+def eip1559(nonce, to, data):
+    fields = [12345, nonce, 2, 100, 800000, to, 0, data, [], 1, b"\x01" * 32, b"\x02" * 32]
+    return "0x02" + rlp(fields).hex()
+
+
+def legacy(nonce, to, data):
+    return "0x" + rlp([nonce, 100, 800000, to, 0, data, 27, b"\x01" * 32, b"\x02" * 32]).hex()
+
+
+class StaleColumnsTest(unittest.TestCase):
+    """The rounds.tsv columns of the stale round data runs (#933)."""
+    L = 152
+
+    def rows(self, lines, txs=(), polls=(), step_backs=(), sent=None):
+        logs = {"n1": [collect.parse_line(x) for x in lines]}
+        return collect.build_rows(self.L, logs, list(txs), heads_every_second(1200), list(polls), {}, list(step_backs), sent)
+
+    def test_samples_before_and_after_the_last_step_back(self):
+        lines = [phase(530, "claim", 532, 3), logline(540, "produced sample", hash="aa11", round=3),
+                 phase(608, "commit", 608, 4), phase(682, "claim", 684, 4), logline(700, "produced sample", hash="bb22", round=4)]
+        r = self.rows(lines, step_backs=[T0 + 600])
+        self.assertEqual(r[("n1", 4)]["samples"], "aa11@before")
+        self.assertEqual(r[("n1", 5)]["samples"], "bb22@after")
+        r = self.rows(lines)
+        self.assertEqual(r[("n1", 4)]["samples"], "aa11")
+
+    def test_stale_lines_by_kind_and_round(self):
+        lines = [
+            logline(10, "not committing: the stored sample was taken against a different round anchor than the contract's; round data from before a renumbering or step back of the chain causes this", round=7),
+            logline(11, "the round anchor matches the sample's", round=6),
+            logline(12, "the round anchor matches the stored commit key's", round=6),
+            logline(13, "removed a stored commit key made against a different round anchor than the contract's for this round; round data from before a renumbering or step back of the chain causes this", round=6),
+            logline(14, "not committing: the round anchor of a sample from before a restart or step back could not be read", round=8),
+            logline(15, "a stored commit key differs from the round's anchor, but the contract reports a commit by this overlay in the round; keeping the key", round=8),
+        ]
+        r = self.rows(lines)
+        self.assertEqual(r[("n1", 7)]["stale"], "sample=1")
+        self.assertEqual(r[("n1", 6)]["stale"], "anchor_match=2,commit_key=1")
+        self.assertEqual(r[("n1", 8)]["stale"], "commit_key_kept=1,sample_unverified=1")
+
+    def test_blocked_nonce_skip(self):
+        r = self.rows([logline(10, "skipping round 9: nonce 41 blocked (nonce too low)", round=9)])
+        self.assertEqual(r[("n1", 9)]["blocked_skip"], 1)
+
+    def test_revealed_truth_and_sent_commits(self):
+        txs = [
+            {"block": "500", "round": "3", "phase_block": "44", "phase": "reveal", "kind": "reveal", "node": "n1", "status": "ok", "error": "", "hash": "0xab", "depth": "0", "arg_round": "3"},
+            {"block": "600", "round": "3", "phase_block": "144", "phase": "claim", "kind": "claim", "node": "n1", "status": "ok", "error": "", "hash": "0xcd", "depth": "0", "arg_round": ""},
+            {"block": "510", "round": "3", "phase_block": "54", "phase": "reveal", "kind": "reveal", "node": "n1", "status": "reverted", "error": "OutOfDepth", "hash": "", "depth": "", "arg_round": ""},
+        ]
+        r = self.rows([], txs=txs, sent={"n1": [(1.0, 4, "0x" + "ef" * 32, "12")]})
+        self.assertEqual(r[("n1", 3)]["revealed"], "0xab:0")
+        self.assertEqual(r[("n1", 3)]["truth"], "0xcd:0")
+        self.assertEqual(r[("n1", 4)]["commit_sent"], "0xefefefef(nonce 12)")
+
+    def test_stale_counter(self):
+        text = ('# HELP x\nbee_storageincentives_stale_round_data_total{kind="sample"} 2\n'
+                'bee_storageincentives_stale_round_data_total{kind="commit_key"} 1\nbee_other 5\n')
+        self.assertEqual(collect.stale_counter(text), {"sample": 2, "commit_key": 1})
+        r = self.rows([], polls=[{"node": "n1", "block": 470, "stale": {"sample": 2, "commit_key": 1}}])
+        self.assertEqual(r[("n1", 3)]["stale_counter"], "commit_key=1,sample=2")
+
+    def test_step_back_times(self):
+        d = tempfile.mkdtemp()
+        p = os.path.join(d, "faults.log")
+        with open(p, "w") as f:
+            f.write("2026-12-16T10:00:00Z n1 {\"mode\": \"pass\"}\n")
+            f.write("2026-12-16T10:05:00Z step back: block 900 round 5 -> block 700 round 4\n")
+        self.assertEqual(collect.read_step_backs(p), [datetime.datetime(2026, 12, 16, 10, 5, tzinfo=datetime.timezone.utc).timestamp()])
+
+
+SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "localchain.sh")
+
+
+def free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+
+def sh(env, *args, timeout=60):
+    e = dict(os.environ, **env)
+    return subprocess.run(["bash", SCRIPT, *args], capture_output=True, text=True, env=e, timeout=timeout)
+
+
+class FakeAPI(BaseHTTPRequestHandler):
+    """A node API: /health, /loggers, /addresses, /connect and PATCH
+    /redistributionstate, with the requests recorded."""
+    protocol_version = "HTTP/1.1"
+    seen = []
+
+    def log_message(self, *a):
+        pass
+
+    def answer(self, obj):
+        body = json.dumps(obj).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        FakeAPI.seen.append(("GET", self.path, None))
+        if self.path == "/addresses":
+            self.answer({"underlay": ["/ip4/127.0.0.1/tcp/1/p2p/x"]})
+        else:
+            self.answer({"status": "ok"})
+
+    def do_PUT(self):
+        FakeAPI.seen.append(("PUT", self.path, None))
+        self.answer({})
+
+    def do_POST(self):
+        FakeAPI.seen.append(("POST", self.path, None))
+        self.answer({})
+
+    def do_PATCH(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        FakeAPI.seen.append(("PATCH", self.path, json.loads(self.rfile.read(n))))
+        self.answer({})
+
+
+FAKE_BEE = '''#!/usr/bin/env python3
+# A stand-in for the wasp binary: records its arguments and serves a node
+# API until it is stopped.
+import json, sys
+sys.path.insert(0, {here!r})
+from http.server import ThreadingHTTPServer
+import test_localchain as t
+open({out!r}, "a").write(json.dumps(sys.argv[1:]) + "\\n")
+srv = ThreadingHTTPServer(("127.0.0.1", {port}), t.FakeAPI)
+srv.serve_forever()
+'''
+
+
+class NodeCommandTest(unittest.TestCase):
+    """localchain.sh node stop|start, lottery, wait-block and anchor
+    (#933), against stand-ins for the node and the chain."""
+
+    def setUp(self):
+        self.run_dir = make_run()
+        self.api = free_port()
+        self.env = {"LC_RUN": self.run_dir, "LC_PORT": str(self.api - 98), "LC_NODES": "1", "PYTHONDONTWRITEBYTECODE": "1"}
+        nd = os.path.join(self.run_dir, "nodes", "n1")
+        with open(os.path.join(nd, "bee.yaml"), "w") as f:
+            f.write("api-addr: x\n")
+        self.args = os.path.join(self.run_dir, "args.jsonl")
+        self.bin = os.path.join(self.run_dir, "fakebee")
+        with open(self.bin, "w") as f:
+            f.write(FAKE_BEE.format(here=os.path.dirname(os.path.abspath(__file__)), out=self.args, port=self.api))
+        os.chmod(self.bin, 0o755)
+        self.env["LC_BIN"] = self.bin
+        with open(os.path.join(self.run_dir, "run.json"), "w") as f:
+            json.dump({"round_length": 152, "block_time": 1}, f)
+
+    def tearDown(self):
+        sh(self.env, "node", "stop", "n1")
+
+    def starts(self):
+        with open(self.args) as f:
+            return [json.loads(x) for x in f.read().splitlines()]
+
+    def test_start_with_options_then_stop(self):
+        r = sh(self.env, "node", "start", "n1", "--resync", "--reset-nonce-floor")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        cfg = os.path.join(self.run_dir, "nodes", "n1", "bee.yaml")
+        self.assertEqual(self.starts(), [["start", "--config", cfg, "--resync", "--transaction-reset-nonce-floor"]])
+        self.assertNotEqual(sh(self.env, "node", "start", "n1").returncode, 0, "a running node started twice")
+        with open(os.path.join(self.run_dir, "nodes", "n1", "bee.pid")) as f:
+            pid = int(f.read())
+        self.assertEqual(sh(self.env, "node", "stop", "n1").returncode, 0)
+        with self.assertRaises(OSError):
+            os.kill(pid, 0)
+        # the options apply to that start only
+        self.assertEqual(sh(self.env, "node", "start", "n1").returncode, 0)
+        self.assertEqual(self.starts()[-1], ["start", "--config", cfg])
+        with open(os.path.join(self.run_dir, "faults.log")) as f:
+            log = f.read()
+        self.assertIn("n1 started --resync --transaction-reset-nonce-floor", log)
+        self.assertIn("n1 stopped", log)
+
+    def test_unknown_start_option(self):
+        self.assertNotEqual(sh(self.env, "node", "start", "n1", "--fast").returncode, 0)
+
+    def test_lottery_off_and_on(self):
+        srv = ThreadingHTTPServer(("127.0.0.1", self.api), FakeAPI)
+        srv.daemon_threads = True
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            FakeAPI.seen.clear()
+            self.assertEqual(sh(self.env, "lottery", "n1", "off").returncode, 0)
+            self.assertEqual(sh(self.env, "lottery", "n1", "on").returncode, 0)
+            self.assertNotEqual(sh(self.env, "lottery", "n1", "maybe").returncode, 0)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        patches = [x for x in FakeAPI.seen if x[0] == "PATCH"]
+        self.assertEqual(patches, [("PATCH", "/redistributionstate", {"enabled": False}),
+                                   ("PATCH", "/redistributionstate", {"enabled": True})])
+
+    def test_wait_block(self):
+        srv = serve(FakeChain)
+        env = dict(self.env, LC_PORT=str(srv.server_address[1]))
+        try:
+            self.assertEqual(sh(env, "wait-block", "400", timeout=10).returncode, 0)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                sh(env, "wait-block", "600", timeout=3)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_anchor(self):
+        srv = serve(FakeChain)
+        env = dict(self.env, LC_PORT=str(srv.server_address[1]))
+        try:
+            FakeChain.calls.clear()
+            r = sh(env, "anchor", "1520")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("anchor at block 1520: 0x01", r.stdout)
+        calls = [c for c in FakeChain.calls if c["method"] == "eth_call"]
+        self.assertEqual(calls[0]["params"], [{"to": REDIS, "data": chainctl.SEL_CURRENT_ROUND_ANCHOR}, hex(1520)])
+        with open(os.path.join(self.run_dir, "faults.log")) as f:
+            self.assertIn("anchor at block 1520: 0x01", f.read())
 
 
 if __name__ == "__main__":

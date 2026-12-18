@@ -14,8 +14,20 @@ library only.
 Rounds are the contract's rounds (block // L, with L the deployed length),
 not the node's: on a chain whose length differs from the node's compiled-in
 152, the two disagree, and the contract's is the one that decides.
+
+The stale round data columns (#933): `samples` lists each "produced sample"
+hash of the round, marked `before` or `after` the last step back in
+RUNDIR/faults.log; `revealed` and `truth` the hash and depth of the node's
+Revealed event and of the round's TruthSelected; `commit_sent` each commit
+the node's endpoint proxy passed on for that round (from
+RUNDIR/proxy/<node>.log), mined or not; `blocked_skip` the "skipping round
+... nonce ... blocked" lines; `stale` the stale round data lines by kind,
+with `anchor_match` for each debug line that found the anchor equal; and
+`stale_counter` the node's bee_storageincentives_stale_round_data_total as
+last polled in the round.
 """
 import bisect
+import calendar
 import json
 import os
 import re
@@ -39,6 +51,27 @@ NOT_PLAYED_MESSAGES = (
 )
 
 WINNER_REVERT = "0x6f118d82"  # NotClaimPhase()
+
+# The lines of the stale round data checks (#933), by kind. Each carries
+# the round of the commit it is about in its "round" field. sample,
+# sample_unverified, commit_key and commit_key_kept are the kinds of the
+# node's counter; unchecked_commit and anchor_match label log lines the
+# node does not count.
+STALE_MESSAGES = {
+    "not committing: the stored sample was taken against a different round anchor than the contract's; round data from before a renumbering or step back of the chain causes this": "sample",
+    "not committing: the round anchor of a sample from before a restart or step back could not be read": "sample_unverified",
+    "removed a stored commit key made against a different round anchor than the contract's for this round; round data from before a renumbering or step back of the chain causes this": "commit_key",
+    "a stored commit key differs from the round's anchor, but one of its commit transactions is pending or mined; keeping the key": "commit_key_kept",
+    "a stored commit key differs from the round's anchor, but the contract reports a commit by this overlay in the round; keeping the key": "commit_key_kept",
+    "committing without checking the sample's round anchor: the read failed": "unchecked_commit",
+    "the round anchor matches the sample's": "anchor_match",
+    "the round anchor matches the stored commit key's": "anchor_match",
+}
+
+_BLOCKED_SKIP = re.compile(r"^skipping round (\d+): nonce \d+ blocked")
+_SENT = re.compile(r"^([0-9.]+) sent hash=(\S*) nonce=(\S*) to=(\S*) selector=(\S*) round=(\S*)$")
+_STEP_BACK = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ) step back: ")
+SEL_COMMIT = "0x5838d673"
 
 _KV = re.compile(r'"([^"]+)"=("((?:[^"\\]|\\.)*)"|[^ ]+)')
 
@@ -110,7 +143,63 @@ def empty_row(node, rnd):
         "learned_length": "n/a", "length_source": "n/a",
         "round_check": "", "batch_ttl": "", "sample_seconds": "",
         "budget_warning": "n/a",
+        "samples": "", "revealed": "", "truth": "", "commit_sent": "",
+        "blocked_skip": 0, "stale": "", "stale_counter": "",
     }
+
+
+def read_step_backs(path):
+    """Unix times of the step backs logged in faults.log."""
+    out = []
+    if os.path.exists(path):
+        with open(path) as f:
+            for line in f:
+                m = _STEP_BACK.match(line)
+                if m:
+                    out.append(calendar.timegm(time.strptime(m.group(1), "%Y-%m-%dT%H:%M:%SZ")))
+    return out
+
+
+def read_sent(path):
+    """The commits a node's endpoint proxy passed on: [(time, round, hash,
+    nonce)]."""
+    out = []
+    if os.path.exists(path):
+        with open(path) as f:
+            for line in f:
+                m = _SENT.match(line.rstrip("\n"))
+                if m and m.group(5) == SEL_COMMIT and m.group(6).isdigit():
+                    out.append((float(m.group(1)), int(m.group(6)), m.group(2), m.group(3)))
+    return out
+
+
+def read_calls(path):
+    """The recorded eth_calls of a node's endpoint proxy: [(name, block)]."""
+    out = []
+    if os.path.exists(path):
+        with open(path) as f:
+            for line in f:
+                m = re.match(r"^[0-9.]+ call (\S+) block=(\S+)$", line.rstrip("\n"))
+                if m:
+                    out.append((m.group(1), m.group(2)))
+    return out
+
+
+def stale_counter(text):
+    """bee_storageincentives_stale_round_data_total by kind, from /metrics."""
+    out = {}
+    for line in text.splitlines():
+        m = re.match(r'^bee_storageincentives_stale_round_data_total\{kind="([a-z_]+)"\} ([0-9.e+]+)$', line)
+        if m:
+            out[m.group(1)] = int(float(m.group(2)))
+    return out
+
+
+def count_kind(cell, kind):
+    """Adds one to kind in a "kind=n,kind=n" cell."""
+    d = dict(p.split("=") for p in cell.split(",") if p)
+    d[kind] = str(int(d.get(kind, "0")) + 1)
+    return ",".join(f"{k}={d[k]}" for k in sorted(d))
 
 
 # Lines about the round the node is in (its own commit, its winner check).
@@ -193,12 +282,14 @@ def add_reason(r, why):
         r["not_played_reason"] = (r["not_played_reason"] + "; " + why).strip("; ")
 
 
-def build_rows(length, logs, txs, heads, polls, checks):
+def build_rows(length, logs, txs, heads, polls, checks, step_backs=(), sent=None):
     """logs: {node: [parsed log dicts]}; txs: txs.tsv rows; heads: Heads
     (only for the head shown next to a noticed phase change); polls:
-    poll.jsonl records; checks: {round: "ok"|"MISMATCH"}.
+    poll.jsonl records; checks: {round: "ok"|"MISMATCH"}; step_backs: unix
+    times of the step backs in faults.log; sent: {node: read_sent rows}.
     Returns rows keyed (node, contract round)."""
     rows = {}
+    last_step = max(step_backs) if step_backs else None
 
     def row(node, rnd):
         return rows.setdefault((node, rnd), empty_row(node, rnd))
@@ -221,6 +312,14 @@ def build_rows(length, logs, txs, heads, polls, checks):
                     r[key] = cell
                 continue
             err = d.get("error", "")
+            if msg in STALE_MESSAGES and d.get("round", "").isdigit():
+                r = row(node, int(d["round"]))
+                r["stale"] = count_kind(r["stale"], STALE_MESSAGES[msg])
+                continue
+            m = _BLOCKED_SKIP.match(msg)
+            if m:
+                row(node, int(m.group(1)))["blocked_skip"] += 1
+                continue
             if msg.startswith("the node's round disagrees"):
                 rnd = int(d["contract_round"]) if d.get("contract_round", "").isdigit() else ev.current_round(i)
                 if rnd is not None:
@@ -263,6 +362,10 @@ def build_rows(length, logs, txs, heads, polls, checks):
                     r = row(node, rnd)
                     r["sample_seconds"] = r["sample_seconds"] or "logged"
                     sample_at.setdefault(node, []).append((d.get("_ts", 0), rnd))
+                    when = ""
+                    if last_step is not None and "_ts" in d:
+                        when = "@before" if d["_ts"] < last_step else "@after"
+                    r["samples"] = (r["samples"] + " " + d.get("hash", "?") + when).strip()
                 else:
                     add_reason(row(node, rnd), msg)
 
@@ -276,6 +379,16 @@ def build_rows(length, logs, txs, heads, polls, checks):
             r[k] = (r[k] + " " + cell).strip()
             if k == "commit" and t["status"] == "ok":
                 r["played"] = "yes"
+        if t["status"] == "ok" and t.get("hash"):
+            if k == "reveal":
+                r["revealed"] = (r["revealed"] + f" {t['hash']}:{t.get('depth', '')}").strip()
+            elif k == "claim":
+                r["truth"] = (r["truth"] + f" {t['hash']}:{t.get('depth', '')}").strip()
+
+    for node, commits in (sent or {}).items():
+        for _, rnd, h, nonce in commits:
+            r = row(node, rnd)
+            r["commit_sent"] = (r["commit_sent"] + f" {h[:10]}(nonce {nonce})").strip()
 
     last_sample = {}
     for p in polls:
@@ -288,6 +401,8 @@ def build_rows(length, logs, txs, heads, polls, checks):
         # A new lastSampleDurationSeconds belongs to the latest sample the
         # node logged before this poll (lastPlayedRound counts the node's
         # own rounds, which differ from the contract's when L is not 152).
+        if p.get("stale") is not None:
+            r["stale_counter"] = ",".join(f"{k}={v}" for k, v in sorted(p["stale"].items()))
         s = p.get("lastSampleDurationSeconds")
         if s and s != last_sample.get(node):
             last_sample[node] = s
@@ -332,7 +447,8 @@ def longest_streak(rounds):
 
 COLUMNS = ["node", "round", "noticed_commit", "noticed_reveal", "noticed_claim", "commit", "reveal", "claim",
            "played", "not_played_reason", "winner_check_reverts", "winner_check_retries", "round_disagreement",
-           "learned_length", "length_source", "round_check", "batch_ttl", "sample_seconds", "budget_warning"]
+           "learned_length", "length_source", "round_check", "batch_ttl", "sample_seconds", "budget_warning",
+           "samples", "revealed", "truth", "commit_sent", "blocked_skip", "stale", "stale_counter"]
 
 
 def summarise(meta, rows, nodes, txs, header_rows):
@@ -395,7 +511,9 @@ def report(rundir):
                 parts = line.rstrip("\n").split("\t")
                 if len(parts) >= 5 and parts[0].isdigit():
                     checks[int(parts[0])] = parts[-1]
-    rows = build_rows(length, logs, txs, heads, polls, checks)
+    sent = {n: read_sent(os.path.join(rundir, "proxy", n + ".log")) for n in nodes}
+    rows = build_rows(length, logs, txs, heads, polls, checks,
+                      read_step_backs(os.path.join(rundir, "faults.log")), sent)
     with open(os.path.join(rundir, "rounds.tsv"), "w") as f:
         f.write("\t".join(COLUMNS) + "\n")
         for key in sorted(rows):
@@ -437,6 +555,8 @@ def poll(rundir, stopfile):
                 cs = get_json(api + "/chainstate")
                 for k in ("chainTip", "totalAmount", "currentPrice"):
                     rec[k] = cs.get(k)
+                with urllib.request.urlopen(api + "/metrics", timeout=3) as mr:
+                    rec["stale"] = stale_counter(mr.read().decode(errors="replace"))
             except Exception as e:
                 rec["error"] = str(e)[:120]
             out.write(json.dumps(rec) + "\n")

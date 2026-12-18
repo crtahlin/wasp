@@ -264,6 +264,17 @@ func (c *fakeContract) CurrentRound(context.Context) (uint64, error) {
 	return 0, errors.New("not set")
 }
 
+// RoundAnchorAt answers nil, the anchor of the fixture's samples
+// (setSample), so a commit goes ahead as before the anchor check (#933).
+func (c *fakeContract) RoundAnchorAt(context.Context, uint64) ([]byte, error) { return nil, nil }
+
+func (c *fakeContract) RoundAnchorAtElsewhere(context.Context, uint64) ([]byte, error) {
+	return nil, nil
+}
+
+// EstimateCommit passes: no commit of the overlay on chain (#933).
+func (c *fakeContract) EstimateCommit(context.Context, uint64) error { return nil }
+
 func (c *fakeContract) Reveal(ctx context.Context, _ uint8, _ []byte, key []byte, hook transaction.BeforeBroadcastFunc) (common.Hash, error) {
 	c.mu.Lock()
 	c.attemptAt = append(c.attemptAt, c.chain.block())
@@ -1098,7 +1109,7 @@ func TestPendingConcurrentWithCommits(t *testing.T) {
 	go func() {
 		defer close(done)
 		for round := uint64(1); round <= 200; round++ {
-			_ = f.revealer.beginCommit(round, []byte("key"))
+			_ = f.revealer.beginCommit(round, []byte("key"), nil)
 			f.revealer.endCommit(round, transaction.ErrNotBroadcast)
 		}
 	}()
@@ -1334,7 +1345,7 @@ func TestWaitEndsWhenTheCommitIsGone(t *testing.T) {
 		const round = 1
 		f.setSample(round)
 		f.state().SetCurrentBlock(f.chain.block())
-		if err := f.revealer.beginCommit(round, []byte("key")); err != nil {
+		if err := f.revealer.beginCommit(round, []byte("key"), nil); err != nil {
 			t.Fatal(err)
 		}
 

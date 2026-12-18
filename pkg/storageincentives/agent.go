@@ -5,6 +5,7 @@
 package storageincentives
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"errors"
@@ -110,6 +111,11 @@ type Agent struct {
 	// nonce was logged, by phase.
 	blockedSkipMu     sync.Mutex
 	blockedSkipLogged map[PhaseType]uint64
+
+	// staleLogged is the last round whose stale round data line was
+	// logged, by kind (#933).
+	staleMu     sync.Mutex
+	staleLogged map[string]uint64
 
 	// tooYoungLogged: the chain-too-young line was logged (#912).
 	tooYoungLogged sync.Once
@@ -436,9 +442,37 @@ func (a *Agent) handleCommit(ctx context.Context, round uint64) error {
 		return nil
 	}
 
-	if _, exists := a.state.CommitKey(round); exists {
-		// already committed on this round, phase is skipped
-		return nil
+	// contractAnchor is the round's anchor, once read (anchored); for a
+	// stored key it is read first, and the sample is compared with the
+	// same answer (#933).
+	var (
+		contractAnchor []byte
+		anchored       bool
+	)
+	if key, exists := a.state.CommitKey(round); exists {
+		// Already committed on this round, phase is skipped; a key stored
+		// before a restart or step back with its anchor is checked first
+		// (#933).
+		keyAnchor := a.state.CommitAnchor(round)
+		if keyAnchor == nil || !a.state.keyUnchecked(round) {
+			return nil
+		}
+		if !a.mayCommit(ctx, round) {
+			return nil
+		}
+		anchor, res := a.readRoundAnchor(ctx, round)
+		if res != anchorRead {
+			return nil
+		}
+		if bytes.Equal(anchor, keyAnchor) {
+			a.state.trustKey(round)
+			a.logger.Debug("the round anchor matches the stored commit key's", "round", round)
+			return nil
+		}
+		if !a.settleStaleKey(ctx, round, key, keyAnchor, anchor) {
+			return nil
+		}
+		contractAnchor, anchored = anchor, true
 	}
 
 	// no sample is taken for rounds 0 and 1 (handleSample); round 0 has no
@@ -454,6 +488,63 @@ func (a *Agent) handleCommit(ctx context.Context, round uint64) error {
 		return nil
 	}
 
+	if !anchored {
+		if !a.mayCommit(ctx, round) {
+			return nil
+		}
+		// The sample is committed only if it was taken against the
+		// contract's anchor for the round (#933).
+		anchor, res := a.readRoundAnchor(ctx, round)
+		switch res {
+		case anchorCancelled:
+			return nil
+		case anchorUnanswered:
+			if a.state.sampleUnchecked(round - 1) {
+				a.staleRoundData("sample_unverified", round, func() {
+					a.logger.Warning("not committing: the round anchor of a sample from before a restart or step back could not be read", "round", round)
+				})
+				return nil
+			}
+			a.logger.Warning("committing without checking the sample's round anchor: the read failed", "round", round)
+		case anchorRead:
+			contractAnchor, anchored = anchor, true
+		}
+	}
+	if anchored && !bytes.Equal(sample.Anchor1, contractAnchor) {
+		if err := a.state.clearSample(round - 1); err != nil {
+			a.logger.Error(err, "removing the stale sample", "round", round)
+		}
+		a.staleRoundData("sample", round, func() {
+			a.logger.Error(nil, "not committing: the stored sample was taken against a different round anchor than the contract's; round data from before a renumbering or step back of the chain causes this",
+				"round", round, "stored_anchor", fmt.Sprintf("%x", sample.Anchor1), "contract_anchor", fmt.Sprintf("%x", contractAnchor))
+		})
+		return nil
+	}
+	if anchored {
+		a.logger.Debug("the round anchor matches the sample's", "round", round)
+	}
+
+	if a.skipBehindBlockedNonce(commit, round) {
+		return nil
+	}
+
+	err := a.commit(ctx, sample, round)
+	if errors.Is(err, errSkipCommit) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+
+	a.state.SetLastPlayedRound(round)
+
+	return nil
+}
+
+// mayCommit runs the checks before a commit: the round structure, the
+// block order, the overlay and the contract's round, with the wait of
+// waitForCommitRound. It reports whether the commit may go ahead.
+func (a *Agent) mayCommit(ctx context.Context, round uint64) bool {
 	// A round check that has answered and disagreed (#903) stops the
 	// commit of that round, or every commit once confirmed; the tracker
 	// logs why. The commit does not wait for the round's pin, which runs
@@ -462,16 +553,16 @@ func (a *Agent) handleCommit(ctx context.Context, round uint64) error {
 	// below.
 	if !a.rounds.MayPlay(round) {
 		a.logger.Debug("not committing: the round structure check disagrees", "round", round)
-		return nil
+		return false
 	}
 	// block numbers stepped back (#912); the check logs why
 	if !a.order().MayPlay(round) {
 		a.logger.Debug("not committing: block numbers are out of order", "round", round)
-		return nil
+		return false
 	}
 	if !a.overlayMayPlay(ctx) {
 		a.logger.Debug("not committing: the staked overlay is not this node's", "round", round)
-		return nil
+		return false
 	}
 
 	// The node computes the round from its compiled-in round length. If the
@@ -494,7 +585,7 @@ func (a *Agent) handleCommit(ctx context.Context, round uint64) error {
 	// it, as it does behind a commit being sent.
 	contractRound, send, err := a.waitForCommitRound(ctx, round)
 	if !send {
-		return nil
+		return false
 	}
 	switch {
 	case err != nil:
@@ -502,24 +593,138 @@ func (a *Agent) handleCommit(ctx context.Context, round uint64) error {
 	case roundsDiffer(contractRound, round):
 		a.metrics.RoundMismatch.Inc()
 		a.logger.Error(nil, "the node's round disagrees with the redistribution contract's; not committing in this round", "node_round", round, "contract_round", contractRound)
-		return nil
+		return false
 	}
+	return true
+}
 
-	if a.skipBehindBlockedNonce(commit, round) {
-		return nil
+// settleStaleKey handles a commit key, stored before a restart or step
+// back, whose anchor differs from the contract's for the round (#933). It
+// reports whether the key was removed, so that the round may be committed
+// with the sample; otherwise the round is skipped as before.
+func (a *Agent) settleStaleKey(ctx context.Context, round uint64, key, keyAnchor, contractAnchor []byte) bool {
+	outcome, err := a.revealer.checkStaleKey(ctx, round, key)
+	switch outcome {
+	case staleKeyPending:
+		a.staleRoundData("commit_key_kept", round, func() {
+			a.logger.Warning("a stored commit key differs from the round's anchor, but one of its commit transactions is pending or mined; keeping the key",
+				"round", round, "error", err)
+		})
+		return false
+	case staleKeyOnChain:
+		a.staleRoundData("commit_key_kept", round, func() {
+			a.logger.Warning("a stored commit key differs from the round's anchor, but the contract reports a commit by this overlay in the round; keeping the key", "round", round)
+		})
+		return false
+	case staleKeyRemoved:
+		a.staleRoundData("commit_key", round, func() {
+			a.logger.Warning("removed a stored commit key made against a different round anchor than the contract's for this round; round data from before a renumbering or step back of the chain causes this",
+				"round", round, "stored_anchor", fmt.Sprintf("%x", keyAnchor), "contract_anchor", fmt.Sprintf("%x", contractAnchor))
+		})
+		return true
 	}
+	a.logger.Debug("a stored commit key differs from the round's anchor; keeping it, the commit check did not answer", "round", round, "error", err)
+	return false
+}
 
-	err = a.commit(ctx, sample, round)
-	if errors.Is(err, errSkipCommit) {
-		return nil
+// anchorResult is how a read of the round anchor ended.
+type anchorResult int
+
+const (
+	anchorRead       anchorResult = iota // answered
+	anchorUnanswered                     // no answer by the read deadline
+	anchorCancelled                      // the handler's context ended
+)
+
+// readRoundAnchor reads the contract's anchor of the round at its first
+// block, round x L (#933). The read is pinned to that block, so an endpoint
+// that lags into the previous round answers with an error rather than
+// another anchor. A failed read on the endpoint in use, whatever the
+// error, is made again at once on another endpoint (a JSON-RPC error
+// answer never moves the failover backend), and the pair is repeated once
+// per block time until the node's estimated block reaches the middle of
+// the commit phase (L/8 into the round) or ctx ends.
+//
+// The deadline is checked between reads, not during one. Under
+// transaction.WithPersistentCalls a single CallAt goes round the endpoints
+// while each fails with a transport error, so it can return after phase
+// block L/8. A late answer is still compared with the sample, so it is
+// never committed unchecked; when every endpoint stays down, the read ends
+// with ctx at the reveal phase as anchorCancelled, and no commit is sent,
+// as main's commit could not be sent through those endpoints either.
+func (a *Agent) readRoundAnchor(ctx context.Context, round uint64) ([]byte, anchorResult) {
+	l := a.rounds.Length()
+	if l == 0 {
+		return nil, anchorUnanswered
 	}
+	block := round * l
+	deadline := block + l/8
+	for attempt := 1; ; attempt++ {
+		anchor, err := a.contract.RoundAnchorAt(ctx, block)
+		if err == nil {
+			return anchor, anchorRead
+		}
+		anchor, errElsewhere := a.contract.RoundAnchorAtElsewhere(ctx, block)
+		if errElsewhere == nil {
+			return anchor, anchorRead
+		}
+		a.logger.Debug("reading the round anchor failed", "round", round, "block", block, "attempt", attempt, "error", err, "error_elsewhere", errElsewhere)
+		if ctx.Err() != nil {
+			return nil, anchorCancelled
+		}
+		if a.pastAnchorDeadline(ctx, deadline) {
+			return nil, anchorUnanswered
+		}
+		timer := time.NewTimer(a.anchorRetryTime())
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, anchorCancelled
+		case <-timer.C:
+		}
+		if a.pastAnchorDeadline(ctx, deadline) {
+			return nil, anchorUnanswered
+		}
+	}
+}
+
+// pastAnchorDeadline reports whether the node's estimated block has
+// reached the read deadline; the last block seen when the estimate cannot
+// be read.
+func (a *Agent) pastAnchorDeadline(ctx context.Context, deadline uint64) bool {
+	b, err := a.revealer.blockNumber(ctx)
 	if err != nil {
-		return err
+		b = a.state.currentBlock()
 	}
+	return b >= deadline
+}
 
-	a.state.SetLastPlayedRound(round)
+// anchorRetryTime is the time between two anchor reads: one block time.
+func (a *Agent) anchorRetryTime() time.Duration {
+	if a.blockTime != nil {
+		if bt := a.blockTime(); bt > 0 {
+			return bt
+		}
+	}
+	return a.revealer.blockTime()
+}
 
-	return nil
+// staleRoundData counts and logs, once per round and kind, what the
+// stale round data checks found (#933).
+func (a *Agent) staleRoundData(kind string, round uint64, log func()) {
+	a.staleMu.Lock()
+	if a.staleLogged == nil {
+		a.staleLogged = make(map[string]uint64)
+	}
+	last, logged := a.staleLogged[kind]
+	first := !logged || last != round
+	a.staleLogged[kind] = round
+	a.staleMu.Unlock()
+	if !first {
+		return
+	}
+	a.metrics.StaleRoundData.WithLabelValues(kind).Inc()
+	log()
 }
 
 // skipBehindBlockedNonce reports whether a commit or claim must not be
@@ -1112,7 +1317,7 @@ func (a *Agent) commit(ctx context.Context, sample SampleData, round uint64) err
 
 	// The key is stored, with a synced write, before the commit is sent:
 	// a mined commit without its key can never be revealed.
-	if err := a.revealer.beginCommit(round, key); err != nil {
+	if err := a.revealer.beginCommit(round, key, sample.Anchor1); err != nil {
 		if errors.Is(err, errCommitRefused) || errors.Is(err, errAlreadyCommitted) || errors.Is(err, errRoundLengthUnknown) {
 			a.logger.Info("not committing", "round", round, "reason", err)
 			return errSkipCommit

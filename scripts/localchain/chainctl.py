@@ -20,7 +20,12 @@ both through anvil impersonation, so no private key is read or written.
                                          one boundary check: exit 1 on a
                                          mismatch, 2 when it cannot be read
   chainctl.py txscan URL RUNDIR L        every transaction to Redistribution:
-                                         RUNDIR/txs.tsv
+                                         RUNDIR/txs.tsv, with the revealed
+                                         hash and depth of each reveal, the
+                                         truth of each claim and the round
+                                         argument of each commit
+  chainctl.py anchor URL RUNDIR [BLOCK]  currentRoundAnchor() at BLOCK
+                                         (default the head)
   chainctl.py wait-block URL N           return once the head is at least N
   chainctl.py reorg URL DEPTH            replace the last DEPTH blocks
   chainctl.py snapshot URL               evm_snapshot, prints the id
@@ -45,11 +50,17 @@ SEL_CURRENT_ROUND = "0x8a19c8bc"  # currentRound()
 SEL_PHASE_COMMIT = "0xd1e8b63d"  # currentPhaseCommit()
 SEL_PHASE_REVEAL = "0x2f3906da"  # currentPhaseReveal()
 SEL_PHASE_CLAIM = "0x8d8b6428"  # currentPhaseClaim()
+SEL_CURRENT_ROUND_ANCHOR = "0x64c34a85"  # currentRoundAnchor()
 SEL_SET_SAMPLE_MAX = "0xf69ee1d1"  # setSampleMaxValue(uint256)
 SEL_MANAGE_STAKE = "0x663e54f9"  # manageStake(bytes32,uint256,uint8)
 SEL_APPROVE = "0x095ea7b3"  # approve(address,uint256)
 SEL_TRANSFER = "0xa9059cbb"  # transfer(address,uint256)
 SEL_BALANCE_OF = "0x70a08231"  # balanceOf(address)
+
+# Event topics (keccak-256 of the signature), from the same ABI. Neither
+# event has an indexed field: every value is in the data.
+TOPIC_REVEALED = "0x13fc17fd71632266fe82092de6dd91a06b4fa68d8dc950492e5421cbed55a6a5"  # Revealed(uint256,bytes32,uint256,uint256,bytes32,uint8)
+TOPIC_TRUTH = "0x34e8eda4cd857cd2865becf58a47748f31415f4a382cbb2cc0c64b9a27c717be"  # TruthSelected(bytes32,uint8)
 
 TX_KIND = {SEL_COMMIT: "commit", SEL_REVEAL: "reveal", SEL_CLAIM: "claim", SEL_SET_SAMPLE_MAX: "setSampleMaxValue"}
 
@@ -306,6 +317,37 @@ def revert_data(url, txhash):
     return t.get("output") or ""
 
 
+def data_words(data):
+    """The 32-byte words of hex data, as hex strings without 0x."""
+    d = (data or "")[2:] if (data or "").startswith("0x") else (data or "")
+    return [d[i:i + 64] for i in range(0, len(d) - 63, 64)]
+
+
+def tx_detail(kind, tx_input, logs, redis):
+    """What a lottery transaction carried: (hash, depth, round). A reveal's
+    revealed hash and depth come from its Revealed event, a claim's from
+    TruthSelected (the round's truth), a commit's round from its input."""
+    if kind == "commit":
+        w = data_words("0x" + tx_input[10:])
+        return "", "", str(int(w[1], 16)) if len(w) > 1 else ""
+    topic = {"reveal": TOPIC_REVEALED, "claim": TOPIC_TRUTH}.get(kind)
+    for lg in logs or []:
+        if (lg.get("address") or "").lower() != redis or not lg.get("topics") or lg["topics"][0].lower() != topic:
+            continue
+        w = data_words(lg.get("data"))
+        if kind == "reveal" and len(w) >= 6:
+            return "0x" + w[4], str(int(w[5], 16)), str(int(w[0], 16))
+        if kind == "claim" and len(w) >= 2:
+            return "0x" + w[0], str(int(w[1], 16)), ""
+    return "", "", ""
+
+
+def round_anchor(url, rundir, block="latest"):
+    """currentRoundAnchor() of the run's Redistribution at block."""
+    c = load_run(rundir)
+    return call(url, c["redistribution"], SEL_CURRENT_ROUND_ANCHOR, block)
+
+
 def txscan(url, rundir, length):
     c = load_run(rundir)
     redis = c["redistribution"].lower()
@@ -316,7 +358,7 @@ def txscan(url, rundir, length):
     n = head(url)
     out = os.path.join(rundir, "txs.tsv")
     with open(out, "w") as f:
-        f.write("block\tround\tphase_block\tphase\tkind\tnode\tstatus\terror\n")
+        f.write("block\tround\tphase_block\tphase\tkind\tnode\tstatus\terror\thash\tdepth\targ_round\ttx\n")
         for b in range(0, n + 1):
             blk = rpc(url, "eth_getBlockByNumber", [hex(b), True])
             for t in blk["transactions"]:
@@ -327,7 +369,8 @@ def txscan(url, rundir, length):
                 kind = TX_KIND.get(t["input"][:10], t["input"][:10])
                 err = "" if ok else error_name(revert_data(url, t["hash"]))
                 who = names.get(t["from"].lower(), "other")
-                f.write(f"{b}\t{b // length}\t{b % length}\t{phase_of(b, length)}\t{kind}\t{who}\t{'ok' if ok else 'reverted'}\t{err}\n")
+                h, depth, arg = tx_detail(kind, t["input"], rc.get("logs"), redis)
+                f.write(f"{b}\t{b // length}\t{b % length}\t{phase_of(b, length)}\t{kind}\t{who}\t{'ok' if ok else 'reverted'}\t{err}\t{h}\t{depth}\t{arg}\t{t['hash']}\n")
     print(f"scanned blocks 0..{n} into {out}")
 
 
@@ -421,6 +464,9 @@ def main(argv):
         return 0 if ok else 1
     elif cmd == "txscan":
         txscan(url, a[0], int(a[1]))
+    elif cmd == "anchor":
+        block = int(a[1]) if len(a) > 1 else head(url)
+        print(f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} anchor at block {block}: {round_anchor(url, a[0], block)}")
     elif cmd == "wait-block":
         while head(url) < int(a[0]):
             time.sleep(0.5)
