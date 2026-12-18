@@ -15,6 +15,7 @@ import (
 
 	"github.com/ethersphere/bee/v2/pkg/log"
 	"github.com/ethersphere/bee/v2/pkg/statestore/mock"
+	"github.com/ethersphere/bee/v2/pkg/storageincentives/redistribution"
 )
 
 // Tests 1 to 6 of docs/experiments/commit-round-wait/spec.md (#838).
@@ -93,7 +94,7 @@ func runCommitRound(t *testing.T, ctx context.Context, answer func(call int) (ui
 	f.agent.logger = log.NewLogger(t.Name(), log.WithSink(logs), log.WithVerbosity(log.VerbosityAll)).Build()
 	f.agent.blockTime = func() time.Duration { return testBlockTime }
 	contract := &scriptedRoundContract{fakeContract: f.contract, answer: answer}
-	f.agent.contract = contract
+	f.agent.contracts = redistribution.Single(contract)
 	f.setSample(round)
 
 	start := time.Now()

@@ -16,6 +16,7 @@ import (
 	"github.com/ethersphere/bee/v2/pkg/log"
 	"github.com/ethersphere/bee/v2/pkg/postage"
 	"github.com/ethersphere/bee/v2/pkg/statestore/mock"
+	"github.com/ethersphere/bee/v2/pkg/storageincentives/redistribution"
 	"github.com/ethersphere/bee/v2/pkg/storer"
 	mockstorer "github.com/ethersphere/bee/v2/pkg/storer/mock"
 )
@@ -108,7 +109,7 @@ func sampleFixture(t *testing.T, postageBlock uint64) (*revealFixture, *headerRe
 	logs := &lockedBuffer{}
 	f.agent.logger = log.NewLogger(t.Name(), log.WithSink(logs), log.WithVerbosity(log.VerbosityAll)).Build()
 	f.agent.backend = backend
-	f.agent.contract = contract
+	f.agent.contracts = redistribution.Single(contract)
 	f.agent.store = mockstorer.NewReserve(mockstorer.WithSample(storer.RandSample(t, nil)))
 	f.agent.chainStateGetter = &chainStateAt{block: postageBlock}
 	f.agent.reserveProofMode = storer.ReserveProofModeClassic

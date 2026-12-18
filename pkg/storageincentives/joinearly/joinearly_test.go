@@ -38,7 +38,7 @@ func TestCopiedABIHash(t *testing.T) {
 func TestCopiedABIEncodesLikeMain(t *testing.T) {
 	t.Parallel()
 	lane := joinearly.MustParseABI()
-	main, err := abi.JSON(strings.NewReader(config.Mainnet.RedistributionABI))
+	main, err := abi.JSON(strings.NewReader(config.Mainnet.RedistributionVersions[0].ABI))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -188,7 +188,7 @@ func (m *transactionServiceMock) BlockedBefore(nonce uint64) []transaction.Block
 	return nil
 }
 
-func (m *transactionServiceMock) SetLotteryContract(common.Address) {}
+func (m *transactionServiceMock) SetLotteryContracts(...common.Address) {}
 
 func (m *transactionServiceMock) IsLotteryTransaction(txHash common.Hash) bool {
 	if m.isLottery != nil {

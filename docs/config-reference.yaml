@@ -340,7 +340,8 @@
 # storage-incentives-phase-check-blocks: 5
 
 ## play the early-live redistribution contract next to the current one
-## before the mainnet switch round 329983 (default false; wasp #1001).
+## before the mainnet switch round 329983, from which the main play plays the
+## new contract (default false; wasp #1001, #947).
 ##
 ## Another overlay's claim on the new contract can take a round's single
 ## price adjustment, after which this node's won claim on the current contract
@@ -387,11 +388,11 @@
 ## play the storage lottery on the new Redistribution contract from this
 ## start, instead of the current one (default false; #1001). Chain 100, or a
 ## test chain with the two join-early overrides above; refused on any other
-## chain. A reveal owed from before the start goes to the contract its commit
-## went to (the stored commit transaction's target, else the persisted
-## chain record), and that round's claim is skipped; turning it off again
-## works the same way. Change it only by a restart. Removed when the
-## per-round contract switch (#947) lands.
+## chain. A reveal, winner check and claim of a round committed before the
+## start go to the contract its commit went to; turning it off again works
+## the same way. Change it only by a restart. From the switch round 329983 on
+## it changes nothing, because the version list plays the new contract by
+## itself (#947); a start past that round logs that it has nothing to do.
 # redistribution-use-new-contract: false
 
 ## wait, on a stop, for a pending storage-lottery reveal (default true).

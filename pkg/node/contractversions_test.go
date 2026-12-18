@@ -33,3 +33,18 @@ func TestValidateContractVersionsAtStart(t *testing.T) {
 		t.Fatalf("staking: %v", err)
 	}
 }
+
+// TestStakingVersionZero: staking does not switch; the node builds it
+// from version 0 of the staking list, also when a list had a second
+// entry, and on mainnet from the address and ABI v0.1.6-rc.1 uses (#947,
+// the #945 spec, section 5). Mutation caught: reading version 1.
+func TestStakingVersionZero(t *testing.T) {
+	t.Parallel()
+	two := []config.ContractVersion{{Address: common.HexToAddress("0x1"), ABI: "a"}, {Address: common.HexToAddress("0x2"), ABI: "b", FromRound: 5}}
+	if v := stakingVersion0(two); v.Address != two[0].Address || v.ABI != "a" {
+		t.Fatalf("two entries: %+v", v)
+	}
+	if v := stakingVersion0(config.Mainnet.StakingVersions); v.Address != common.HexToAddress("0xda2a16EE889E7F04980A8d597b48c8D51B9518F4") {
+		t.Fatalf("mainnet staking %s", v.Address)
+	}
+}

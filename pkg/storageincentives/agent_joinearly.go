@@ -191,7 +191,7 @@ func (a *Agent) estimatedBlock() uint64 {
 // when the node is selected on the main contract.
 func (a *Agent) countOldSkipped(ctx context.Context, round uint64) {
 	radius, _ := a.store.RadiusState()
-	if playing, err := a.isPlayingOn(ctx, a.contract, radius+a.store.CapacityDoubling()); err == nil && playing {
+	if playing, err := a.isPlaying(ctx, round, radius+a.store.CapacityDoubling()); err == nil && playing {
 		a.lane.metrics.OldSkipped.Inc()
 		a.logger.Info("join-early: not sampling for the current contract; the early-live contract had precedence and a second sample does not fit", "round", round+1)
 	}

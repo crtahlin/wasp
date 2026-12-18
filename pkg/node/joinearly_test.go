@@ -14,8 +14,10 @@ import (
 	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/core/types"
 
+	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethersphere/bee/v2/pkg/chainprofile"
+	"github.com/ethersphere/bee/v2/pkg/config"
 	"github.com/ethersphere/bee/v2/pkg/log"
 	erc20mock "github.com/ethersphere/bee/v2/pkg/settlement/swap/erc20/mock"
 	"github.com/ethersphere/bee/v2/pkg/statestore/mock"
@@ -112,10 +114,12 @@ func TestJoinEarlyRefusalAfterLaneReveal(t *testing.T) {
 		{name: "owed in its reveal phase", opts: off, chainID: 100, mainAddr: oldMainnetAddr, owed: true, block: owedLaneRound*152 + 75, lane: true},
 		{name: "owed round past its reveal deadline", opts: off, chainID: 100, mainAddr: oldMainnetAddr, owed: true, block: owedLaneRound*152 + 76},
 		{name: "test chain with both overrides", opts: JoinEarlyOptions{Enabled: true, WatchBlocks: 5, OverrideAddress: "0x0000000000000000000000000000000000001234", OverrideUntil: 9}, chainID: 4242, mainAddr: oldMainnetAddr, lane: true, plays: true},
-		// the main play's switch round (#946): before it the lane plays;
-		// once the last block seen is in it or later there is nothing to
-		// join
+		// the main play's switch round, version 1's round since #947:
+		// before it the lane plays; once the last block seen is in it or
+		// later the main play plays the new contract and there is nothing
+		// to join
 		{name: "valid, a round today", opts: valid, chainID: 100, mainAddr: oldMainnetAddr, block: 327970*152 + 100, lane: true, plays: true},
+		{name: "valid, after the switch round", opts: valid, chainID: 100, mainAddr: oldMainnetAddr, block: 329990*152 + 100},
 		{name: "valid, the round before the main play switches", opts: valid, chainID: 100, mainAddr: oldMainnetAddr, block: (joinearly.MainnetUntilRound-1)*152 + 100, lane: true, plays: true},
 		{name: "valid, main play switch round past, nothing owed", opts: valid, chainID: 100, mainAddr: oldMainnetAddr, block: joinearly.MainnetUntilRound * 152},
 	} {
@@ -187,16 +191,9 @@ func TestSettingOffNoLane(t *testing.T) {
 			t.Fatalf("chain %d: guard changed or %d log reads", chainID, logs.n)
 		}
 		// redistribution-use-new-contract off: no new contract, no
-		// refusal, and with the record on the played contract no
-		// earlier-contract routing
+		// refusal
 		if addr, err := useNewContract(JoinEarlyOptions{PrecedenceRounds: 4}, chainID); addr != (common.Address{}) || err != nil {
 			t.Fatalf("chain %d: use-new-contract off gives %s, %v", chainID, addr, err)
-		}
-		if routeEarlierRounds(main, oldMainnetAddr, earlierRecord(oldMainnetAddr, true, oldMainnetAddr), nil) {
-			t.Fatalf("chain %d: earlier-contract routing set up with the setting off", chainID)
-		}
-		if _, elsewhere := main.Elsewhere(owedLaneRound); elsewhere {
-			t.Fatalf("chain %d: a round routed elsewhere with the setting off", chainID)
 		}
 	}
 }
@@ -285,11 +282,11 @@ func TestUseNewContract(t *testing.T) {
 }
 
 // TestPlanLotteryUseNew: with the setting resolved, the main play's
-// contract and the persisted record become the new contract; a refused
-// start keeps the persisted contract, where an owed reveal goes; and a
-// persisted record that names the other contract on the same chain is no
-// refusal and keeps the early reveal (#1001). Mutations caught: switching
-// on a refused start; refusing on an address change.
+// set plays the new contract and the record starts from it without a
+// persisted one; a refused start plays nothing new and keeps the
+// persisted record; a persisted record that names the other contract is
+// no refusal (#1001, #947). Mutations caught: switching on a refused
+// start; refusing on an address change.
 func TestPlanLotteryUseNew(t *testing.T) {
 	t.Parallel()
 	local := chainprofile.Gnosis()
@@ -298,66 +295,73 @@ func TestPlanLotteryUseNew(t *testing.T) {
 	newAddr := common.HexToAddress("0x8000000000000000000000000000000000000009")
 	persisted := storageincentives.ChainState{RoundLength: 152, ChainID: 12345, RedistributionAddress: local.Contracts.Redistribution}
 
-	p := planLottery(lotteryInputs{profile: local, chainID: 12345, persisted: persisted, havePersisted: true, owedRound: 9, owed: true, useNew: newAddr})
-	if p.refusal != nil || !p.startEarlyReveal {
-		t.Fatalf("refusal %v, early reveal %v", p.refusal, p.startEarlyReveal)
-	}
-	if p.contract != newAddr || p.persist.RedistributionAddress != newAddr {
-		t.Fatalf("contract %s, persist %s; want the new contract", p.contract, p.persist.RedistributionAddress)
+	p := planLottery(lotteryInputs{profile: local, chainID: 12345, owedRound: 9, owed: true, useNew: newAddr})
+	if p.refusal != nil || !p.startEarlyReveal || p.useNew != newAddr || p.persist.RedistributionAddress != newAddr {
+		t.Fatalf("refusal %v, early reveal %v, use new %s, persist %s", p.refusal, p.startEarlyReveal, p.useNew, p.persist.RedistributionAddress)
 	}
 
 	refused := planLottery(lotteryInputs{pending: errors.New("bogus"), profile: local, chainID: 12345, persisted: persisted, havePersisted: true, owedRound: 9, owed: true, useNew: newAddr})
-	if refused.contract != local.Contracts.Redistribution || !refused.startEarlyReveal {
-		t.Fatalf("refused start: contract %s, early reveal %v; want the persisted contract", refused.contract, refused.startEarlyReveal)
+	if refused.useNew != (common.Address{}) || !refused.startEarlyReveal || refused.persist.RedistributionAddress != local.Contracts.Redistribution {
+		t.Fatalf("refused start: use new %s, early reveal %v, persist %s", refused.useNew, refused.startEarlyReveal, refused.persist.RedistributionAddress)
 	}
 
-	// back to off with the record on the new contract: the configured
-	// contract is played, and the record differs, so the earlier-contract
-	// routing is set up in NewBee (earlierRecord)
 	back := storageincentives.ChainState{RoundLength: 152, ChainID: 12345, RedistributionAddress: newAddr}
 	off := planLottery(lotteryInputs{profile: local, chainID: 12345, persisted: back, havePersisted: true, owedRound: 9, owed: true})
-	if off.refusal != nil || !off.startEarlyReveal || off.contract != local.Contracts.Redistribution {
-		t.Fatalf("off again: refusal %v, early reveal %v, contract %s", off.refusal, off.startEarlyReveal, off.contract)
-	}
-	if r := earlierRecord(back.RedistributionAddress, true, local.Contracts.Redistribution); r != newAddr {
-		t.Fatalf("earlier record %s, want the persisted new contract", r)
-	}
-	if r := earlierRecord(common.Address{}, false, local.Contracts.Redistribution); r != local.Contracts.Redistribution {
-		t.Fatalf("nothing persisted: earlier record %s, want the configured contract", r)
+	if off.refusal != nil || !off.startEarlyReveal || off.useNew != (common.Address{}) {
+		t.Fatalf("off again: refusal %v, early reveal %v, use new %s", off.refusal, off.startEarlyReveal, off.useNew)
 	}
 }
 
-// TestRouteEarlierRounds: the routing is set up exactly when the record
-// names another contract than the one played, in either direction, so a
-// node that never changes the setting runs as before (#1001). Mutations
-// caught: never routing; always routing.
-func TestRouteEarlierRounds(t *testing.T) {
+// TestPlayedContracts: redistribution-use-new-contract plays the new
+// contract from round 0 while the switch round is ahead, changes nothing
+// once the last block seen is at or past it, and pins an unlisted test
+// chain address; off, the list's own selection plays (#947). Mutations
+// caught: ignoring the setting; keeping the floor after the switch.
+func TestPlayedContracts(t *testing.T) {
 	t.Parallel()
-	oldAddr, newAddr := common.HexToAddress("0x01"), common.HexToAddress("0x02")
-	state, err := storageincentives.NewRedistributionState(log.Noop, common.Address{}, mock.NewStateStore(), erc20mock.New(), transactionmock.New())
+	oldAddr, newAddr, other := common.HexToAddress("0x01"), common.HexToAddress("0x02"), common.HexToAddress("0x03")
+	abiJSON := config.Mainnet.RedistributionVersions[0].ABI
+	versions := []config.ContractVersion{{Address: oldAddr, ABI: abiJSON}, {Address: newAddr, ABI: abiJSON, FromRound: 100}}
+	built := map[common.Address]redistribution.Contract{}
+	v, err := redistribution.NewVersioned(versions, func(a common.Address, _ abi.ABI) redistribution.Contract {
+		c := &namedContract{addr: a}
+		built[a] = c
+		return c
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := state.SetCommitKey(7, []byte{1}); err != nil {
-		t.Fatal(err)
+	at := func(block uint64) func() (uint64, time.Time) {
+		return func() (uint64, time.Time) { return block, time.Time{} }
 	}
-	build := func(common.Address) redistribution.Contract { return nil }
 	for _, tc := range []struct {
-		name             string
-		contract, record common.Address
-		want             bool
+		name   string
+		useNew common.Address
+		block  uint64
+		at50   common.Address
+		at100  common.Address
 	}{
-		{"unchanged", oldAddr, oldAddr, false},
-		{"turned on", newAddr, oldAddr, true},
-		{"turned off", oldAddr, newAddr, true},
+		{"off", common.Address{}, 0, oldAddr, newAddr},
+		{"on before the switch", newAddr, 99 * 152, newAddr, newAddr},
+		{"on, no block seen", newAddr, 0, newAddr, newAddr},
+		{"on after the switch: nothing to do", newAddr, 100 * 152, oldAddr, newAddr},
+		{"unlisted test chain address", other, 0, other, other},
 	} {
-		rv := storageincentives.NewRevealer(state, nil, transactionmock.New(), backendmock.New(), func() time.Duration { return time.Second }, 152, log.Noop)
-		if got := routeEarlierRounds(rv, tc.contract, tc.record, build); got != tc.want {
-			t.Fatalf("%s: routed %v, want %v", tc.name, got, tc.want)
+		cs := playedContracts(log.Noop, v, tc.useNew, at(tc.block), 152)
+		if got := cs.AddressForRound(50); got != tc.at50 {
+			t.Errorf("%s: round 50 plays %s, want %s", tc.name, got, tc.at50)
 		}
-		if _, elsewhere := rv.Elsewhere(7); elsewhere != tc.want {
-			t.Fatalf("%s: elsewhere %v", tc.name, elsewhere)
+		if got := cs.AddressForRound(100); got != tc.at100 {
+			t.Errorf("%s: round 100 plays %s, want %s", tc.name, got, tc.at100)
 		}
-		_ = rv.Close()
+		if got := cs.ForRound(50).(*namedContract).addr; got != tc.at50 {
+			t.Errorf("%s: round 50 contract %s, want %s", tc.name, got, tc.at50)
+		}
 	}
+}
+
+// namedContract is a redistribution contract that knows its address.
+type namedContract struct {
+	redistribution.Contract
+	addr common.Address
 }

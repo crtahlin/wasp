@@ -244,7 +244,7 @@ func claimHarness(t *testing.T, h *lotteryHarness) {
 	sample := storer.RandSample(t, anchor)
 	h.state.SetSampleData(0, SampleData{Anchor1: anchor, ReserveSampleItems: sample.Items, ReserveSampleHash: swarm.NewAddress(make([]byte, swarm.HashSize)), StorageRadius: 1}, 0)
 	h.state.SetHasRevealed(1)
-	h.agent.contract = claimingContract{Contract: h.agent.contract, anchor: anchor}
+	h.agent.contracts = redistribution.Single(claimingContract{Contract: h.agent.contracts.ForRound(1), anchor: anchor})
 	h.agent.batchExpirer = contractmock.New(contractmock.WithExpiresBatchesFunc(func(context.Context) error { return nil }))
 }
 
@@ -344,7 +344,7 @@ func TestEstimateRevertAskedAgain(t *testing.T) {
 				if tc.method == commit.String() {
 					err = h.agent.handleCommit(roundCtx(t), 1)
 				} else {
-					_, err = h.agent.claim(roundCtx(t), 1, redistribution.ChunkInclusionProofs{})
+					_, err = h.agent.claim(roundCtx(t), h.agent.contracts.ForRound(1), 1, redistribution.ChunkInclusionProofs{})
 				}
 				if err != nil {
 					t.Fatalf("%s: %v", tc.method, err)

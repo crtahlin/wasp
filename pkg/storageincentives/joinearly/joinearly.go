@@ -46,20 +46,15 @@ var (
 	RedistributionABIv095 = mainnetNew.ABI
 )
 
-// legacyMainnetUntilRound is the round the lane stopped at before #946:
-// the switch round of Bee v2.8.4 and v2.8.5.
-const legacyMainnetUntilRound = 329983
-
 // MainPlaySwitchRound is the first mainnet round in which the main play
-// sends to the new contract. The lane plays until that round and no
-// longer, so the two never leave a round in which the node plays neither
-// contract. With #946 alone the main play keeps version 0 of the list in
-// every round, so it never switches by itself, and the lane keeps the end
-// round it had before #946, 329983, whatever the list's version 1 round.
-// #947, which makes the main play select by round, returns the list's
-// switch round here.
+// sends to the new contract: version 1's FromRound of the mainnet list,
+// the one constant both the main play's selection by round and the lane
+// read (#947). The lane plays until that round and no longer, so the two
+// never leave a round in which the node plays neither contract. Before
+// #947 the main play kept version 0 in every round and the lane ended at
+// a fixed 329983.
 func MainPlaySwitchRound() uint64 {
-	return legacyMainnetUntilRound
+	return mainnetNew.FromRound
 }
 
 // CommittedTopic is the topic of Committed(uint256,bytes32,uint8).

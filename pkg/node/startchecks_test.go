@@ -61,19 +61,20 @@ func TestRunStartChecksAddresses(t *testing.T) {
 
 	cfg := config.Mainnet
 	cfg.PostageStampAddress = common.HexToAddress("0xa1")
-	cfg.RedistributionAddress = common.HexToAddress("0xa2")
-	cfg.StakingAddress = common.HexToAddress("0xa3")
+	redistAddr, stakingAddr := common.HexToAddress("0xa2"), common.HexToAddress("0xa3")
+	cfg.RedistributionVersions = []config.ContractVersion{{Address: redistAddr, ABI: config.Mainnet.RedistributionVersions[0].ABI}}
+	cfg.StakingVersions = []config.ContractVersion{{Address: stakingAddr, ABI: config.Mainnet.StakingVersions[0].ABI}}
 	for _, tc := range []struct {
 		lottery bool
 		want    []common.Address
 		names   []string
 	}{
-		{false, []common.Address{cfg.PostageStampAddress, cfg.StakingAddress}, []string{"postage-stamp-address", "staking-address"}},
-		{true, []common.Address{cfg.PostageStampAddress, cfg.RedistributionAddress, cfg.StakingAddress}, []string{"postage-stamp-address", "redistribution-address", "staking-address"}},
+		{false, []common.Address{cfg.PostageStampAddress, stakingAddr}, []string{"postage-stamp-address", "staking-address"}},
+		{true, []common.Address{cfg.PostageStampAddress, redistAddr, stakingAddr}, []string{"postage-stamp-address", "redistribution-address", "staking-address"}},
 	} {
 		b := &codeRecorder{}
 		fails := chaincheck.NewFailures()
-		_, err := runStartChecks(t.Context(), log.Noop, b, cfg, chainprofile.Gnosis(), 0, false, tc.lottery, fails)
+		_, err := runStartChecks(t.Context(), log.Noop, b, cfg, chainprofile.Gnosis(), 0, false, tc.lottery, 152, fails)
 		if len(b.asked) != len(tc.want) {
 			t.Fatalf("lottery %v: code asked at %v, want %v", tc.lottery, b.asked, tc.want)
 		}
@@ -91,6 +92,88 @@ func TestRunStartChecksAddresses(t *testing.T) {
 			t.Fatalf("lottery %v: failures{check=contracts} = %v", tc.lottery, got)
 		}
 	}
+}
+
+// TestStartChecksOtherVersionWarnsOnly: with two Redistribution versions,
+// the version of the head's round is checked as before and refuses; the
+// other is checked too, but only warns, and a pinned
+// contracts.bytecode-hashes.redistribution applies to version 0 only
+// (#947, the #945 spec, section 7). Mutations caught: checking only
+// version 0; refusing on the other version; applying the pin to the
+// active version.
+func TestStartChecksOtherVersionWarnsOnly(t *testing.T) {
+	t.Parallel()
+	oldAddr, newAddr := common.HexToAddress("0xb1"), common.HexToAddress("0xb2")
+	cfg := config.Mainnet
+	ver := config.Mainnet.RedistributionVersions
+	// the head is block 1000; with 1-block rounds its round is 1000
+	for _, tc := range []struct {
+		name        string
+		from        uint64
+		active      common.Address
+		other       common.Address
+		otherWarned bool
+	}{
+		{"head in version 1's rounds", 500, newAddr, oldAddr, true},
+		{"head in version 0's rounds", 5000, oldAddr, newAddr, true},
+	} {
+		cfg.RedistributionVersions = []config.ContractVersion{{Address: oldAddr, ABI: ver[0].ABI}, {Address: newAddr, ABI: ver[1].ABI, FromRound: tc.from}}
+		b := &codeRecorder{}
+		res, err := runStartChecks(t.Context(), log.Noop, b, cfg, chainprofile.Gnosis(), 0, false, true, 1, chaincheck.NewFailures())
+		if err == nil || !strings.Contains(err.Error(), tc.active.Hex()) {
+			t.Fatalf("%s: refusal %v does not name the active version %s", tc.name, err, tc.active)
+		}
+		if strings.Contains(err.Error(), tc.other.Hex()) {
+			t.Fatalf("%s: the other version %s refused the start: %v", tc.name, tc.other, err)
+		}
+		warned := false
+		for _, w := range res.Warnings {
+			if strings.Contains(w, tc.other.Hex()) {
+				warned = true
+			}
+		}
+		if warned != tc.otherWarned {
+			t.Fatalf("%s: warnings %v, want one naming %s", tc.name, res.Warnings, tc.other)
+		}
+	}
+}
+
+// TestPinnedHashAppliesToVersionZero: a pin of the old contract's code
+// hash keeps refusing nothing new after the switch: with the head in
+// version 1's rounds, version 1 is checked without the pin (#947, R13).
+// Mutation caught: applying the pinned hash to the active version.
+func TestPinnedHashAppliesToVersionZero(t *testing.T) {
+	t.Parallel()
+	oldAddr, newAddr := common.HexToAddress("0xb1"), common.HexToAddress("0xb2")
+	ver := config.Mainnet.RedistributionVersions
+	cfg := config.Mainnet
+	cfg.RedistributionVersions = []config.ContractVersion{{Address: oldAddr, ABI: ver[0].ABI}, {Address: newAddr, ABI: ver[1].ABI, FromRound: 500}}
+	profile := chainprofile.Gnosis()
+	profile.Contracts.BytecodeHashes = map[string][32]byte{chaincheck.ContractRedistribution: {1}}
+	b := &codedRecorder{code: map[common.Address][]byte{newAddr: {0x60, 0x80}, oldAddr: {0x60, 0x81}}}
+	res, err := runStartChecks(t.Context(), log.Noop, b, cfg, profile, 0, false, true, 1, chaincheck.NewFailures())
+	if err != nil && strings.Contains(err.Error(), "bytecode-hashes.redistribution") {
+		t.Fatalf("the pin refused the active version 1: %v", err)
+	}
+	pinWarned := false
+	for _, w := range res.Warnings {
+		if strings.Contains(w, oldAddr.Hex()) && strings.Contains(w, "bytecode-hashes.redistribution") {
+			pinWarned = true
+		}
+	}
+	if !pinWarned {
+		t.Fatalf("version 0 was not checked against the pin: %v", res.Warnings)
+	}
+}
+
+// codedRecorder answers code per address, and no call.
+type codedRecorder struct {
+	codeRecorder
+	code map[common.Address][]byte
+}
+
+func (c *codedRecorder) CodeAt(_ context.Context, a common.Address, _ *big.Int) ([]byte, error) {
+	return c.code[a], nil
 }
 
 // The reveal wait of a refused start uses the largest of the configured
@@ -121,7 +204,7 @@ func (o *overlayReads) CallContract(context.Context, ethereum.CallMsg, *big.Int)
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.n++
-	return abiutil.MustParseABI(config.Mainnet.StakingABI).Methods["overlayOfAddress"].Outputs.Pack(o.value)
+	return abiutil.MustParseABI(config.Mainnet.StakingVersions[0].ABI).Methods["overlayOfAddress"].Outputs.Pack(o.value)
 }
 
 func (o *overlayReads) count() int {
@@ -156,7 +239,7 @@ func TestOverlayCheckedStaking(t *testing.T) {
 		}),
 	)
 	reads := &overlayReads{value: overlay}
-	check := chaincheck.NewOverlayCheck(reads, common.HexToAddress("0x5"), abiutil.MustParseABI(config.Mainnet.StakingABI), common.HexToAddress("0x6"), overlay.Bytes(), log.Noop, nil)
+	check := chaincheck.NewOverlayCheck(reads, common.HexToAddress("0x5"), abiutil.MustParseABI(config.Mainnet.StakingVersions[0].ABI), common.HexToAddress("0x6"), overlay.Bytes(), log.Noop, nil)
 	s := &overlayCheckedStaking{Contract: inner, check: check}
 	ctx := t.Context()
 
@@ -313,7 +396,7 @@ func TestNewBeeWiresChainChecks(t *testing.T) {
 		"profile.Contracts.StoragePriceOracle), checkFailures)",
 		"Failures: checkFailures,",
 		"listener.WithCheckFailures(checkFailures)",
-		"runStartChecks(cctx, logger, chainBackend, chainCfg, *profile, o.BlockTime, o.BlockTimeSet, runsLottery, checkFailures)",
+		"runStartChecks(cctx, logger, chainBackend, chainCfg, *profile, o.BlockTime, o.BlockTimeSet, runsLottery, startCheckRoundLength(roundTracker, persistedChain, havePersistedChain), checkFailures)",
 		"if errors.Is(err, ErrWrongNetwork) || chainRefusal != nil { checkFailures.Fail(chaincheck.ChainID) }",
 		"agent.SetSampleBudgetWarning(profile.StorageIncentives.SampleBudgetWarning)",
 	} {
@@ -419,7 +502,7 @@ func TestRunStartChecksOnSyncingEndpoint(t *testing.T) {
 	t.Parallel()
 
 	b := &codeRecorder{headAge: 2 * maxDelay}
-	res, err := runStartChecks(t.Context(), log.Noop, b, config.Mainnet, chainprofile.Gnosis(), 0, false, true, chaincheck.NewFailures())
+	res, err := runStartChecks(t.Context(), log.Noop, b, config.Mainnet, chainprofile.Gnosis(), 0, false, true, 152, chaincheck.NewFailures())
 	if err != nil {
 		t.Fatalf("a syncing endpoint refused the start: %v", err)
 	}

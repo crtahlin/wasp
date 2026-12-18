@@ -19,6 +19,7 @@ import (
 	contractMock "github.com/ethersphere/bee/v2/pkg/postage/postagecontract/mock"
 	statestore "github.com/ethersphere/bee/v2/pkg/statestore/mock"
 	"github.com/ethersphere/bee/v2/pkg/storageincentives"
+	"github.com/ethersphere/bee/v2/pkg/storageincentives/redistribution"
 	stakingmock "github.com/ethersphere/bee/v2/pkg/storageincentives/staking/mock"
 	"github.com/ethersphere/bee/v2/pkg/storer"
 	resMock "github.com/ethersphere/bee/v2/pkg/storer/mock"
@@ -132,7 +133,7 @@ func runPlayCheckAgent(t *testing.T, answer func(call int) (bool, error)) playCh
 		}
 		agent, err := storageincentives.New(
 			swarm.RandAddress(t),
-			backend, contract, postageContract, stakingContract, reserve,
+			backend, redistribution.Single(contract), postageContract, stakingContract, reserve,
 			func() bool { return true },
 			blockTime,
 			storageincentives.StatedRoundTracker(blocksPerRound, nil),

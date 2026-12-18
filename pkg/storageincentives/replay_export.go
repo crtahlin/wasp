@@ -26,17 +26,17 @@ import (
 // simulated chain does not look at it.
 var replaySample = SampleData{ReserveSampleHash: swarm.MustParseHexAddress("aa"), StorageRadius: 8}
 
-// NewReplayAgent builds an agent that commits and claims through contract
-// and revealer, with nothing else set: only ReplayCommit and ReplayClaim
-// may be called on it.
-func NewReplayAgent(contract redistribution.Contract, revealer *Revealer, overlay swarm.Address) *Agent {
+// NewReplayAgent builds an agent that commits and claims through
+// contracts and revealer, with nothing else set: only ReplayCommit and
+// ReplayClaim may be called on it.
+func NewReplayAgent(contracts redistribution.Contracts, revealer *Revealer, overlay swarm.Address) *Agent {
 	return &Agent{
-		logger:   log.Noop,
-		metrics:  newMetrics(),
-		contract: contract,
-		revealer: revealer,
-		state:    revealer.state,
-		overlay:  overlay,
+		logger:    log.Noop,
+		metrics:   newMetrics(),
+		contracts: contracts,
+		revealer:  revealer,
+		state:     revealer.state,
+		overlay:   overlay,
 	}
 }
 
@@ -49,7 +49,7 @@ func (a *Agent) ReplayCommit(ctx context.Context, round uint64) error {
 // ReplayClaim runs the agent's claim of round, with empty proofs, and its
 // replacements within the claim phase.
 func (a *Agent) ReplayClaim(ctx context.Context, round uint64) (common.Hash, error) {
-	return a.claim(ctx, round, redistribution.ChunkInclusionProofs{})
+	return a.claim(ctx, a.contracts.ForRound(round), round, redistribution.ChunkInclusionProofs{})
 }
 
 // ReplayReveal stores a commit key for round and the sample of the round

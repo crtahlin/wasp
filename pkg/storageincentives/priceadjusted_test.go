@@ -11,6 +11,7 @@ import (
 	"testing/synctest"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethersphere/bee/v2/pkg/storageincentives/redistribution"
 )
 
 // errPriceAlreadyAdjusted is the shared PriceOracle's answer once a claim on
@@ -131,7 +132,7 @@ func TestPriceAlreadyAdjustedWhileOraclePaused(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h, logs := estimating(t, ptClaimStart, func(string, int) error { return errPriceAlreadyAdjusted })
 		claimHarness(t, h)
-		h.agent.contract = pausableClaimer{claimingContract: h.agent.contract.(claimingContract), paused: true}
+		h.agent.contracts = redistribution.Single(pausableClaimer{claimingContract: h.agent.contracts.ForRound(1).(claimingContract), paused: true})
 
 		if err := h.agent.handleClaim(roundCtx(t), 1); err != nil {
 			t.Fatalf("handleClaim: %v", err)
@@ -161,7 +162,7 @@ func TestPriceAlreadyAdjustedPauseUnreadable(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h, logs := estimating(t, ptClaimStart, func(string, int) error { return errPriceAlreadyAdjusted })
 		claimHarness(t, h)
-		h.agent.contract = failingPauseReader{claimingContract: h.agent.contract.(claimingContract)}
+		h.agent.contracts = redistribution.Single(failingPauseReader{claimingContract: h.agent.contracts.ForRound(1).(claimingContract)})
 		if err := h.agent.handleClaim(roundCtx(t), 1); err != nil {
 			t.Fatalf("handleClaim: %v", err)
 		}

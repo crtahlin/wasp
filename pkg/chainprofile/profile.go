@@ -12,6 +12,8 @@
 package chainprofile
 
 import (
+	"fmt"
+	"strings"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -99,6 +101,12 @@ type Contracts struct {
 	SwapPriceOracle          common.Address
 	ChequebookBytecodeHashes [][32]byte
 	BytecodeHashes           map[string][32]byte
+	// RedistributionVersions and StakingVersions are the contract version
+	// lists (#947). Empty means the lists config.GetByChainID gives for the
+	// endpoint's chain. Redistribution and Staking, when set, replace the
+	// address of version 0 only, as in Bee.
+	RedistributionVersions []config.ContractVersion
+	StakingVersions        []config.ContractVersion
 }
 
 // StorageIncentives holds the round settings (#903). BlocksPerRound is a
@@ -181,8 +189,8 @@ func (p Profile) ChainConfig(chainID int64) (config.ChainConfig, bool) {
 	if c.PostageStamp != (common.Address{}) {
 		cfg.PostageStampStartBlock = c.PostageStampDeployBlock
 	}
-	setAddr(&cfg.RedistributionAddress, c.Redistribution)
-	setAddr(&cfg.StakingAddress, c.Staking)
+	cfg.RedistributionVersions = resolveVersions(cfg.RedistributionVersions, known, c.RedistributionVersions, c.Redistribution)
+	cfg.StakingVersions = resolveVersions(cfg.StakingVersions, known, c.StakingVersions, c.Staking)
 	setAddr(&cfg.CurrentFactoryAddress, c.SwapFactory)
 	setAddr(&cfg.SwapPriceOracleAddress, c.SwapPriceOracle)
 	setAddr(&cfg.TokenContractAddress, p.Tokens.SwarmAddress)
@@ -238,3 +246,68 @@ func NetworkBlockTime(networkID uint64) time.Duration {
 const DefaultFlagBlockTime = 5 * time.Second
 
 const stagingNetworkID = 5
+
+// resolveVersions is the version list the node plays with (#947, the
+// #945 spec, section 9): the compiled-in list of the endpoint's chain,
+// unless the profile carries a list with a non-zero address. On a chain
+// config.GetByChainID knows, a profile list of the compiled-in length has
+// each zero address filled from the compiled-in entry at the same index.
+// Then a single address, from a flag or a profile file, replaces the
+// address of version 0 only; later versions stay. The result is a copy.
+func resolveVersions(compiled []config.ContractVersion, known bool, profile []config.ContractVersion, single common.Address) []config.ContractVersion {
+	out := append([]config.ContractVersion(nil), compiled...)
+	if hasAddress(profile) {
+		out = append([]config.ContractVersion(nil), profile...)
+		if known && len(profile) == len(compiled) {
+			for i := range out {
+				if out[i].Address == (common.Address{}) {
+					out[i].Address = compiled[i].Address
+				}
+			}
+		}
+	}
+	if single != (common.Address{}) {
+		if len(out) == 0 {
+			out = append(out, config.ContractVersion{})
+		}
+		out[0].Address = single
+	}
+	return out
+}
+
+func hasAddress(vs []config.ContractVersion) bool {
+	for _, v := range vs {
+		if v.Address != (common.Address{}) {
+			return true
+		}
+	}
+	return false
+}
+
+// VersionNotice is a line the node logs once at start about the contract
+// version lists.
+type VersionNotice struct {
+	Msg           string
+	KeysAndValues []any
+}
+
+// VersionNotices lists what the node logs once at start about how the
+// profile's single redistribution address applies to the version list
+// (#947): it replaces version 0 only, and later versions stay. It is
+// separate from ChainConfig, which runs several times per start.
+func (p Profile) VersionNotices(chainID int64) []VersionNotice {
+	compiled, known := config.GetByChainID(chainID)
+	base := resolveVersions(compiled.RedistributionVersions, known, p.Contracts.RedistributionVersions, common.Address{})
+	single := p.Contracts.Redistribution
+	if single == (common.Address{}) || len(base) < 2 || base[0].Address == single {
+		return nil
+	}
+	later := make([]string, 0, len(base)-1)
+	for _, v := range base[1:] {
+		later = append(later, fmt.Sprintf("%s from round %d", v.Address, v.FromRound))
+	}
+	return []VersionNotice{{
+		Msg:           "redistribution-address replaces version 0 of the redistribution contract list; later versions stay",
+		KeysAndValues: []any{"old", base[0].Address, "new", single, "later", strings.Join(later, ", ")},
+	}}
+}

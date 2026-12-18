@@ -298,7 +298,7 @@ func newLaneHarness(t *testing.T, block uint64, o laneOpts) *laneHarness {
 	state.SetFullySynced(true)
 	state.SetHealthy(true)
 	h.state = state
-	rv := NewRevealer(state, h.main, h.txs, h.chain, func() time.Duration { return testBlockTime }, ljL, log.Noop)
+	rv := NewRevealer(state, redistribution.Single(h.main), h.txs, h.chain, func() time.Duration { return testBlockTime }, ljL, log.Noop)
 	if o.chain != nil {
 		rv.SetChain(*o.chain)
 	}
@@ -332,7 +332,7 @@ func newLaneHarness(t *testing.T, block uint64, o laneOpts) *laneHarness {
 	reserve := resmock.NewReserve(append([]resmock.Option{resmock.WithRadius(1), resmock.WithSample(storer.RandSample(t, nil))}, o.reserve...)...)
 	h.agent = &Agent{
 		logger: log.Noop, metrics: newMetrics(), backend: agentChain{fakeChain: h.chain, balance: o.balance},
-		blockTime: func() time.Duration { return testBlockTime }, contract: h.main,
+		blockTime: func() time.Duration { return testBlockTime }, contracts: redistribution.Single(h.main),
 		revealer: rv, state: state, overlay: overlay, rounds: StatedRoundTracker(ljL, nil),
 		store: reserve, chainStateGetter: &postage.NoOpBatchStore{}, lane: je, quit: make(chan struct{}),
 	}
@@ -1227,10 +1227,10 @@ func TestLaneStopsAtSwitch(t *testing.T) {
 	}
 	mainnet := joinearly.Lane{Address: joinearly.MainnetAddress, UntilRound: joinearly.MainnetUntilRound}
 	l := &JoinEarly{play: true, lane: mainnet}
-	// #946 alone: the main play does not switch, so the lane keeps
-	// playing until 329983
-	if !l.active(327969) || !l.active(329982) || l.active(329983) {
-		t.Fatal("mainnet lane must play up to 329982 and not 329983")
+	// the lane ends where the main play switches, version 1's round
+	// 329983 (#947)
+	if !l.active(329982) || l.active(329983) {
+		t.Fatal("mainnet lane must play 329982 and not 329983")
 	}
 }
 

@@ -66,7 +66,7 @@ func (h *lotteryHarness) sendCommit(ctx context.Context) (common.Hash, error) {
 	r := h.agent.revealer
 	return r.sendInPhase(ctx, commit.String(), 1, r.revealStart(1),
 		func(ctx context.Context, hook transaction.BeforeBroadcastFunc) (common.Hash, error) {
-			return h.agent.contract.Commit(ctx, make([]byte, swarm.HashSize), 1, hook)
+			return h.agent.contracts.ForRound(1).Commit(ctx, make([]byte, swarm.HashSize), 1, hook)
 		}, nil, nil)
 }
 

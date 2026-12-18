@@ -11,6 +11,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/ethersphere/bee/v2/pkg/storageincentives/redistribution"
 	"github.com/ethersphere/bee/v2/pkg/storer"
 	mockstorer "github.com/ethersphere/bee/v2/pkg/storer/mock"
 )
@@ -43,7 +44,7 @@ func TestOverlayCheckStopsPlayNotTheReveal(t *testing.T) {
 				gate := &fixedGate{play: play}
 				f.agent.UseOverlayCheck(gate)
 				winner := &winnerCounter{fakeContract: f.contract}
-				f.agent.contract = winner
+				f.agent.contracts = redistribution.Single(winner)
 				ctx := t.Context()
 
 				if err := f.agent.handleReveal(ctx, 1); err != nil {

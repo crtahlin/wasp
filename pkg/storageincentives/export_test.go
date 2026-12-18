@@ -8,7 +8,7 @@ import "context"
 
 // IsPlaying runs the agent's play check with its retries (#773).
 func (a *Agent) IsPlaying(ctx context.Context, depth uint8) (bool, error) {
-	return a.isPlaying(ctx, depth)
+	return a.isPlaying(ctx, 0, depth)
 }
 
 var (

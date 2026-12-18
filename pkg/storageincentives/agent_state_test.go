@@ -18,6 +18,7 @@ import (
 	erc20mock "github.com/ethersphere/bee/v2/pkg/settlement/swap/erc20/mock"
 	statestore "github.com/ethersphere/bee/v2/pkg/statestore/mock"
 	"github.com/ethersphere/bee/v2/pkg/storageincentives"
+	"github.com/ethersphere/bee/v2/pkg/storageincentives/redistribution"
 	"github.com/ethersphere/bee/v2/pkg/storageincentives/staking/mock"
 	"github.com/ethersphere/bee/v2/pkg/storer"
 	resMock "github.com/ethersphere/bee/v2/pkg/storer/mock"
@@ -68,7 +69,7 @@ func createServiceWithRevealer(t *testing.T, backend storageincentives.ChainBack
 	return storageincentives.New(
 		swarm.RandAddress(t),
 		backend,
-		contract,
+		redistribution.Single(contract),
 		contractMock.New(contractMock.WithExpiresBatchesFunc(func(context.Context) error { return nil })),
 		mock.New(mock.WithIsFrozen(func(context.Context, uint64) (bool, error) { return false, nil })),
 		resMock.NewReserve(resMock.WithSample(storer.RandSample(t, nil))),

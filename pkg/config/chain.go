@@ -93,22 +93,17 @@ type ChainConfig struct {
 	SwarmTokenSymbol       string
 
 	// Addresses.
-	StakingAddress         common.Address
 	PostageStampAddress    common.Address
-	RedistributionAddress  common.Address
 	SwapPriceOracleAddress common.Address // Swap swear and swindle (S3) Contracts
 	CurrentFactoryAddress  common.Address
 	TokenContractAddress   common.Address
 
 	// ABIs.
-	StakingABI        string
-	PostageStampABI   string
-	RedistributionABI string
+	PostageStampABI string
 
 	// Versioned contracts, as in Bee v2.8.4. Each list is ordered by
-	// FromRound, starts at round 0 and holds at least one entry. The single
-	// fields above are version 0 of each list (wasp #946); every reader
-	// moves to the lists in #947.
+	// FromRound, starts at round 0 and holds at least one entry. The
+	// redistribution contract of a round is ForRound(list, round) (#947).
 	StakingVersions        []ContractVersion
 	RedistributionVersions []ContractVersion
 
@@ -158,16 +153,12 @@ var (
 		NativeTokenSymbol:      "ETH",
 		SwarmTokenSymbol:       "sBZZ",
 
-		StakingAddress:         testnetStakingVersions[0].Address,
 		PostageStampAddress:    common.HexToAddress(abi.TestnetPostageStampAddress),
-		RedistributionAddress:  testnetRedistributionVersions[0].Address,
 		SwapPriceOracleAddress: common.HexToAddress("0x1814e9b3951Df0CB8e12b2bB99c5594514588936"),
 		CurrentFactoryAddress:  common.HexToAddress("0x0fF044F6bB4F684a5A149B46D7eC03ea659F98A1"),
 		TokenContractAddress:   common.HexToAddress(abi.TestnetBzzTokenAddress),
 
-		StakingABI:        testnetStakingVersions[0].ABI,
-		PostageStampABI:   abi.TestnetPostageStampABI,
-		RedistributionABI: testnetRedistributionVersions[0].ABI,
+		PostageStampABI: abi.TestnetPostageStampABI,
 
 		StakingVersions:        testnetStakingVersions,
 		RedistributionVersions: testnetRedistributionVersions,
@@ -184,16 +175,12 @@ var (
 		NativeTokenSymbol:      "xDAI",
 		SwarmTokenSymbol:       "xBZZ",
 
-		StakingAddress:         mainnetStakingVersions[0].Address,
 		PostageStampAddress:    common.HexToAddress(abi.MainnetPostageStampAddress),
-		RedistributionAddress:  mainnetRedistributionVersions[0].Address,
 		SwapPriceOracleAddress: common.HexToAddress("0xA57A50a831B31c904A770edBCb706E03afCdbd94"),
 		CurrentFactoryAddress:  common.HexToAddress("0xc2d5a532cf69aa9a1378737d8ccdef884b6e7420"),
 		TokenContractAddress:   common.HexToAddress(abi.MainnetBzzTokenAddress),
 
-		StakingABI:        mainnetStakingVersions[0].ABI,
-		PostageStampABI:   abi.MainnetPostageStampABI,
-		RedistributionABI: mainnetRedistributionVersions[0].ABI,
+		PostageStampABI: abi.MainnetPostageStampABI,
 
 		StakingVersions:        mainnetStakingVersions,
 		RedistributionVersions: mainnetRedistributionVersions,
@@ -216,9 +203,7 @@ func GetByChainID(chainID int64) (ChainConfig, bool) {
 		return ChainConfig{
 			NativeTokenSymbol:      Testnet.NativeTokenSymbol,
 			SwarmTokenSymbol:       Testnet.SwarmTokenSymbol,
-			StakingABI:             abi.TestnetStakingABI,
 			PostageStampABI:        abi.TestnetPostageStampABI,
-			RedistributionABI:      abitest.RedistributionABIv0_9_3_rc5,
 			StakingVersions:        []ContractVersion{{ABI: abi.TestnetStakingABI}},
 			RedistributionVersions: []ContractVersion{{ABI: abitest.RedistributionABIv0_9_3_rc5}},
 		}, false

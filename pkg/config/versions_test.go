@@ -80,19 +80,6 @@ func TestMainnetBeforeSwitchIsRC1(t *testing.T) {
 		})
 	}
 
-	// the single fields #946 keeps are version 0, what rc.1 plays
-	if config.Mainnet.RedistributionAddress != mainnetV094 || !hasOutOfDepth(t, config.Mainnet.RedistributionABI) {
-		t.Fatalf("mainnet single field %s, want version 0", config.Mainnet.RedistributionAddress)
-	}
-	if config.Testnet.RedistributionAddress != testnetRC5 || !hasOutOfDepth(t, config.Testnet.RedistributionABI) {
-		t.Fatalf("testnet single field %s, want version 0", config.Testnet.RedistributionAddress)
-	}
-	if config.Mainnet.StakingAddress != config.Mainnet.StakingVersions[0].Address || config.Mainnet.StakingABI != config.Mainnet.StakingVersions[0].ABI {
-		t.Fatal("mainnet staking single fields differ from version 0")
-	}
-	if config.Testnet.StakingAddress != config.Testnet.StakingVersions[0].Address || config.Testnet.StakingABI != config.Testnet.StakingVersions[0].ABI {
-		t.Fatal("testnet staking single fields differ from version 0")
-	}
 	if len(config.Mainnet.StakingVersions) != 1 || len(config.Testnet.StakingVersions) != 1 {
 		t.Fatal("staking does not switch: one entry per network")
 	}
@@ -114,7 +101,7 @@ func TestCompiledListsValidate(t *testing.T) {
 	if len(unknown.RedistributionVersions) != 1 || unknown.RedistributionVersions[0].Address != (common.Address{}) {
 		t.Fatalf("unknown chain list %+v", unknown.RedistributionVersions)
 	}
-	if !hasOutOfDepth(t, unknown.RedistributionVersions[0].ABI) || unknown.RedistributionABI != unknown.RedistributionVersions[0].ABI {
+	if !hasOutOfDepth(t, unknown.RedistributionVersions[0].ABI) {
 		t.Fatal("unknown chain: want the v0.9.3-rc5 (v0.9.4) ABI, as before the module bump")
 	}
 }

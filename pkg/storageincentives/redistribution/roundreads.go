@@ -64,13 +64,28 @@ type RoundReader interface {
 // identical (spec section 5.2).
 var priceOracleABI = abiutil.MustParseABI(sio.MainnetPriceOracleABI)
 
-type roundReader struct {
-	txService      transaction.Service
-	redistribution common.Address
-	redistABI      abi.ABI
+// RoundReaderVersion is one version of the Redistribution contract the
+// round reads go to (#947).
+type RoundReaderVersion struct {
+	Address   common.Address
+	ABI       abi.ABI
+	FromRound uint64
+}
 
-	mu     sync.Mutex
-	oracle *common.Address
+type roundReader struct {
+	txService transaction.Service
+	versions  []RoundReaderVersion
+	// roundOf is the round of a block: block / L with the round length in
+	// use; nil with one version.
+	roundOf func(block uint64) uint64
+	// configured is contracts.storage-price-oracle, nil when not set.
+	configured *common.Address
+
+	mu sync.Mutex
+	// oracles caches each version's OracleContract() answer, by version
+	// index, so a read of a round of version i goes to version i's own
+	// oracle (#947).
+	oracles map[int]common.Address
 }
 
 // NewRoundReader reads from the Redistribution contract at address, with
@@ -78,7 +93,31 @@ type roundReader struct {
 // reads it once from Redistribution.OracleContract() when it is first
 // needed, and again after a failed read.
 func NewRoundReader(txService transaction.Service, address common.Address, redistributionABI abi.ABI, oracle *common.Address) RoundReader {
-	return &roundReader{txService: txService, redistribution: address, redistABI: redistributionABI, oracle: oracle}
+	return NewVersionedRoundReader(txService, []RoundReaderVersion{{Address: address, ABI: redistributionABI}}, nil, oracle)
+}
+
+// NewVersionedRoundReader reads, at a block, from the version of the
+// round roundOf gives for that block (#947, the #945 spec, section 2,
+// "Round-structure reads"). versions are ordered by FromRound, starting
+// at 0. The PriceOracle is the configured oracle, or the one the
+// version's OracleContract() names, cached per version.
+func NewVersionedRoundReader(txService transaction.Service, versions []RoundReaderVersion, roundOf func(block uint64) uint64, oracle *common.Address) RoundReader {
+	return &roundReader{txService: txService, versions: versions, roundOf: roundOf, configured: oracle, oracles: make(map[int]common.Address)}
+}
+
+// at is the index of the version that plays the round of block.
+func (r *roundReader) at(block uint64) int {
+	if len(r.versions) == 1 || r.roundOf == nil {
+		return 0
+	}
+	round := r.roundOf(block)
+	i := 0
+	for j := 1; j < len(r.versions); j++ {
+		if r.versions[j].FromRound <= round {
+			i = j
+		}
+	}
+	return i
 }
 
 func (r *roundReader) call(ctx context.Context, to common.Address, data []byte, block uint64, elsewhere bool) ([]byte, error) {
@@ -90,11 +129,12 @@ func (r *roundReader) call(ctx context.Context, to common.Address, data []byte, 
 }
 
 func (r *roundReader) RoundAt(ctx context.Context, block uint64, elsewhere bool) (uint64, error) {
-	return roundAt(ctx, r, r.redistABI, r.redistribution, block, elsewhere)
+	v := r.versions[r.at(block)]
+	return roundAt(ctx, r, v.ABI, v.Address, block, elsewhere)
 }
 
 func (r *roundReader) OracleRoundAt(ctx context.Context, block uint64, elsewhere bool) (uint64, error) {
-	oracle, err := r.oracleAddress(ctx)
+	oracle, err := r.oracleAddress(ctx, r.at(block))
 	if err != nil {
 		return 0, err
 	}
@@ -122,42 +162,50 @@ func roundAt(ctx context.Context, r *roundReader, a abi.ABI, to common.Address, 
 }
 
 func (r *roundReader) PhaseAt(ctx context.Context, phase Phase, block uint64, elsewhere bool) (bool, error) {
-	data, err := r.redistABI.Pack(phase.method())
+	v := r.versions[r.at(block)]
+	redistABI := v.ABI
+	data, err := redistABI.Pack(phase.method())
 	if err != nil {
 		return false, err
 	}
-	res, err := r.call(ctx, r.redistribution, data, block, elsewhere)
+	res, err := r.call(ctx, v.Address, data, block, elsewhere)
 	if err != nil {
 		return false, fmt.Errorf("%s at block %d: %w", phase, block, err)
 	}
-	out, err := r.redistABI.Unpack(phase.method(), res)
+	out, err := redistABI.Unpack(phase.method(), res)
 	if err != nil {
 		return false, fmt.Errorf("%s at block %d: %w", phase, block, err)
 	}
-	v, ok := out[0].(bool)
+	answer, ok := out[0].(bool)
 	if !ok {
 		return false, fmt.Errorf("%s at block %d: unexpected result type %T", phase, block, out[0])
 	}
-	return v, nil
+	return answer, nil
 }
 
 // oracleAddress is the configured PriceOracle address, or the one
-// Redistribution.OracleContract() names, read at the latest block.
-func (r *roundReader) oracleAddress(ctx context.Context) (common.Address, error) {
+// version i's Redistribution.OracleContract() names, read at the latest
+// block and cached for that version.
+func (r *roundReader) oracleAddress(ctx context.Context, i int) (common.Address, error) {
+	if r.configured != nil {
+		return *r.configured, nil
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.oracle != nil {
-		return *r.oracle, nil
+	if addr, ok := r.oracles[i]; ok {
+		return addr, nil
 	}
-	data, err := r.redistABI.Pack("OracleContract")
+	v := r.versions[i]
+	redistABI := v.ABI
+	data, err := redistABI.Pack("OracleContract")
 	if err != nil {
 		return common.Address{}, err
 	}
-	res, err := r.txService.Call(ctx, &transaction.TxRequest{To: &r.redistribution, Data: data})
+	res, err := r.txService.Call(ctx, &transaction.TxRequest{To: &v.Address, Data: data})
 	if err != nil {
 		return common.Address{}, fmt.Errorf("OracleContract(): %w", err)
 	}
-	out, err := r.redistABI.Unpack("OracleContract", res)
+	out, err := redistABI.Unpack("OracleContract", res)
 	if err != nil {
 		return common.Address{}, fmt.Errorf("OracleContract(): %w", err)
 	}
@@ -165,6 +213,6 @@ func (r *roundReader) oracleAddress(ctx context.Context) (common.Address, error)
 	if !ok || addr == (common.Address{}) {
 		return common.Address{}, fmt.Errorf("OracleContract(): unexpected result %v", out[0])
 	}
-	r.oracle = &addr
+	r.oracles[i] = addr
 	return addr, nil
 }

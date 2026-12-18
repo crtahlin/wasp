@@ -273,7 +273,7 @@ func TestAgentConstructionLeavesTheRevealerAlone(t *testing.T) {
 		}
 	}()
 
-	agent, err := storageincentives.New(swarm.RandAddress(t), backend, contract,
+	agent, err := storageincentives.New(swarm.RandAddress(t), backend, redistribution.Single(contract),
 		contractMock.New(contractMock.WithExpiresBatchesFunc(func(context.Context) error { return nil })),
 		mock.New(mock.WithIsFrozen(func(context.Context, uint64) (bool, error) { return false, nil })),
 		resMock.NewReserve(resMock.WithSample(storer.RandSample(t, nil))),

@@ -13,6 +13,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethersphere/bee/v2/pkg/statestore/mock"
+	"github.com/ethersphere/bee/v2/pkg/storageincentives/redistribution"
 	mockstorer "github.com/ethersphere/bee/v2/pkg/storer/mock"
 )
 
@@ -62,7 +63,7 @@ func TestOwedRevealSurvivesNotPlaying(t *testing.T) {
 					tr := newTracker(contracts, RoundTrackerOptions{Length: testBlocksPerRound})
 					f.agent.rounds = tr
 					winner := &winnerCounter{fakeContract: f.contract}
-					f.agent.contract = winner
+					f.agent.contracts = redistribution.Single(winner)
 					ctx := t.Context()
 
 					switch check {
@@ -194,7 +195,7 @@ func TestPinAndTheCommitOfItsRound(t *testing.T) {
 				tr := newTracker(contracts, RoundTrackerOptions{Length: testBlocksPerRound})
 				f.agent.rounds = tr
 				winner := &winnerCounter{fakeContract: f.contract}
-				f.agent.contract = winner
+				f.agent.contracts = redistribution.Single(winner)
 				ctx := t.Context()
 
 				pinned := make(chan struct{})

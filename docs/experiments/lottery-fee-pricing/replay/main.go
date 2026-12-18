@@ -626,7 +626,7 @@ func replayInBubble(t *testing.T, d *feeData, j job) outcome {
 		_ = svc.Close()
 		_ = monitor.Close()
 	}()
-	svc.SetLotteryContract(redistAddress)
+	svc.SetLotteryContracts(redistAddress)
 	txs := svc
 	if j.build == buildMain {
 		txs = mainService{svc}
@@ -637,7 +637,7 @@ func replayInBubble(t *testing.T, d *feeData, j job) outcome {
 	if err != nil {
 		t.Fatal(err)
 	}
-	revealer := storageincentives.NewRevealer(state, contract, txs, be, func() time.Duration { return blockTime }, blocksPerRound, log.Noop)
+	revealer := storageincentives.NewRevealer(state, redistribution.SingleAt(redistAddress, contract), txs, be, func() time.Duration { return blockTime }, blocksPerRound, log.Noop)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -693,9 +693,9 @@ func runJob(ctx context.Context, j job, contract redistribution.Contract, reveal
 		_, err := contract.Claim(ctx, redistribution.ChunkInclusionProofs{}, nil)
 		return err
 	case j.kind == kindCommit:
-		return storageincentives.NewReplayAgent(contract, revealer, overlay).ReplayCommit(ctx, j.round)
+		return storageincentives.NewReplayAgent(redistribution.SingleAt(redistAddress, contract), revealer, overlay).ReplayCommit(ctx, j.round)
 	case j.kind == kindClaim:
-		_, err := storageincentives.NewReplayAgent(contract, revealer, overlay).ReplayClaim(ctx, j.round)
+		_, err := storageincentives.NewReplayAgent(redistribution.SingleAt(redistAddress, contract), revealer, overlay).ReplayClaim(ctx, j.round)
 		return err
 	case j.kind == kindReveal:
 		revealed, err := revealer.ReplayReveal(ctx, j.round)

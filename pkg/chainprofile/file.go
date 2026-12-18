@@ -198,6 +198,13 @@ func fromFile(path string) (Profile, []error) {
 		p.Status = *raw.Status
 	}
 	if raw.ChainID != nil {
+		// a base preset used on another chain does not bring its version
+		// lists: that chain's compiled-in lists, or one zero entry on an
+		// unknown chain, apply instead (#947, the #945 spec, section 9)
+		if raw.Base != nil && *raw.ChainID != p.ChainID {
+			p.Contracts.RedistributionVersions = nil
+			p.Contracts.StakingVersions = nil
+		}
 		p.ChainID = *raw.ChainID
 	}
 
