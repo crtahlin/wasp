@@ -115,6 +115,17 @@ func (b *Bee) startJoinEarly(in joinEarlyInputs) (*storageincentives.JoinEarly, 
 	}
 	// an owed lane reveal is sent only on the chain of its commit, as the
 	// main play's (planLottery)
+	kept := live[:0]
+	for _, r := range live {
+		if r.ChainID != nil && *r.ChainID != in.chainID && r.Revealed {
+			// a revealed round committed on another chain: its claim is
+			// skipped, without a refusal
+			in.logger.Warning("join-early: not claiming a lane round committed on another chain", "round", r.Round, "committed_on_chain", *r.ChainID, "chain", in.chainID)
+			continue
+		}
+		kept = append(kept, r)
+	}
+	live = kept
 	for _, r := range live {
 		if r.Revealed || r.ChainID == nil || *r.ChainID == in.chainID {
 			continue

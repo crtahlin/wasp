@@ -95,9 +95,8 @@ func TestJoinEarlyStateSeparateKey(t *testing.T) {
 	if err := main.stateStore.Get(redistributionStatusKey, &mainRaw); err == nil && bytes.Contains(mainRaw, []byte("Contract")) {
 		t.Fatalf("main key written by the lane: %s", mainRaw)
 	}
-	owed, err := HasJoinEarlyOwed(main.stateStore)
-	if err != nil || !owed {
-		t.Fatalf("HasJoinEarlyOwed = %v, %v; want true", owed, err)
+	if live, err := JoinEarlyLiveRounds(main.stateStore, 0, 0); err != nil || len(live) != 1 || live[0].Revealed {
+		t.Fatalf("live lane rounds %+v, %v; want round 30 owed", live, err)
 	}
 	reopened, err := NewJoinEarlyState(main, laneAddr, 100)
 	if err != nil {
@@ -138,7 +137,11 @@ func TestJoinEarlyStateSeparateKey(t *testing.T) {
 		t.Fatal("round 30 purged")
 	}
 	lane.SetHasRevealed(30)
-	if owed, _ := HasJoinEarlyOwed(main.stateStore); owed {
-		t.Fatal("revealed round still owed")
+	// revealed: live only until its claim phase ends, at block 31*152
+	if live, _ := JoinEarlyLiveRounds(main.stateStore, 30*152+100, 152); len(live) != 1 || !live[0].Revealed {
+		t.Fatalf("revealed round 30 not claimable in its claim phase: %+v", live)
+	}
+	if live, _ := JoinEarlyLiveRounds(main.stateStore, 31*152, 152); len(live) != 0 {
+		t.Fatalf("revealed round 30 still live after its claim phase: %+v", live)
 	}
 }

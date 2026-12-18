@@ -345,24 +345,6 @@ func JoinEarlyLiveRounds(store storage.StateStorer, block, l uint64) ([]JoinEarl
 	return out, nil
 }
 
-// HasJoinEarlyOwed reports whether the join-early lane's key holds a round
-// with a commit key and no reveal, whatever its deadline (#1001).
-func HasJoinEarlyOwed(store storage.StateStorer) (bool, error) {
-	status := NewStatus()
-	if err := store.Get(joinEarlyStatusKey, status); err != nil {
-		if errors.Is(err, storage.ErrNotFound) {
-			return false, nil
-		}
-		return false, err
-	}
-	for _, rd := range status.RoundData {
-		if rd.CommitKey != nil && !rd.HasRevealed {
-			return true, nil
-		}
-	}
-	return false, nil
-}
-
 // LastBlock returns the last block read and when it was read.
 func (r *RedistributionState) LastBlock() (uint64, time.Time) {
 	return r.lastBlock()

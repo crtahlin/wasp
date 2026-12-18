@@ -34,6 +34,13 @@ const owedLaneRound = 329000
 // (0: not known).
 func joinEarlySetup(t *testing.T, owed bool, lastBlock uint64) (*storageincentives.Revealer, storage.StateStorer) {
 	t.Helper()
+	return joinEarlySetupRevealed(t, owed, false, 100, lastBlock)
+}
+
+// joinEarlySetupRevealed is joinEarlySetup with the lane round revealed
+// when revealed is set, committed on chain committedOn.
+func joinEarlySetupRevealed(t *testing.T, owed, revealed bool, committedOn int64, lastBlock uint64) (*storageincentives.Revealer, storage.StateStorer) {
+	t.Helper()
 	store := mock.NewStateStore()
 	txs := transactionmock.New()
 	state, err := storageincentives.NewRedistributionState(log.Noop, common.Address{}, store, erc20mock.New(), txs)
@@ -41,12 +48,15 @@ func joinEarlySetup(t *testing.T, owed bool, lastBlock uint64) (*storageincentiv
 		t.Fatal(err)
 	}
 	if owed {
-		lane, err := storageincentives.NewJoinEarlyState(state, joinearly.MainnetAddress, 100)
+		lane, err := storageincentives.NewJoinEarlyState(state, joinearly.MainnetAddress, committedOn)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if err := lane.SetCommitKey(owedLaneRound, []byte{1}); err != nil {
 			t.Fatal(err)
+		}
+		if revealed {
+			lane.SetHasRevealed(owedLaneRound)
 		}
 	}
 	if lastBlock != 0 {
@@ -166,5 +176,48 @@ func TestSettingOffNoLane(t *testing.T) {
 		if b.revealGuard != revealGuard(main) || logs.n != 0 {
 			t.Fatalf("chain %d: guard changed or %d log reads", chainID, logs.n)
 		}
+	}
+}
+
+// TestJoinEarlyClaimOnlyAfterRestart: a revealed lane round inside its
+// claim phase, with the setting off, builds the lane for its claim only;
+// after its claim phase, or when it was committed on another chain, no
+// lane is built and nothing is refused (code review round 1, W3).
+// Mutation caught: dropping revealed rounds from the live rounds.
+func TestJoinEarlyClaimOnlyAfterRestart(t *testing.T) {
+	t.Parallel()
+	off := JoinEarlyOptions{PrecedenceRounds: 4}
+	for _, tc := range []struct {
+		name        string
+		committedOn int64
+		block       uint64
+		lane        bool
+	}{
+		{"in its claim phase", 100, owedLaneRound*152 + 100, true},
+		{"after its claim phase", 100, (owedLaneRound + 1) * 152, false},
+		{"committed on another chain", 11155111, owedLaneRound*152 + 100, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			main, store := joinEarlySetupRevealed(t, true, true, tc.committedOn, tc.block)
+			b := &Bee{revealGuard: main}
+			lane, refusal, err := b.startJoinEarly(joinEarlyInputs{
+				opts: off, chainID: 100, mainAddr: oldMainnetAddr, main: main,
+				txService: transactionmock.New(), logs: backendmock.New(), store: store,
+				overlay: swarm.RandAddress(t), logger: log.Noop, roundLength: 152, blockTime: func() time.Duration { return time.Second },
+			})
+			if err != nil || refusal != nil {
+				t.Fatalf("err %v refusal %v", err, refusal)
+			}
+			if (lane != nil) != tc.lane {
+				t.Fatalf("lane built %v, want %v", lane != nil, tc.lane)
+			}
+			if lane != nil {
+				t.Cleanup(func() { _ = b.revealGuard.Close() })
+				if lane.Plays() {
+					t.Fatal("a claim-only lane plays")
+				}
+			}
+		})
 	}
 }
