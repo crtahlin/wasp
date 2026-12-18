@@ -11,6 +11,7 @@
 #   status           processes, head, node state
 #   fault KIND ...   reorg DEPTH | snapshot | revert ID | save NAME |
 #                    stepback NAME | lag NODE N | nocall NODE [silent] |
+#                    nologs NODE |
 #                    pass NODE | blocktime SECONDS
 #   wait-round R     return once the contract round is at least R
 #   wait-block B     return once the head is at least B
@@ -44,6 +45,13 @@
 #   LC_UPLOAD_KB     data uploaded so the nodes have a reserve (default 10240)
 #   LC_RESERVE       reserve-capacity in chunks (default 4096, the minimum)
 #   LC_MIN_FREE_MB   refuse to start below this much free memory (default 4096)
+#   LC_SECOND_REDISTRIBUTION
+#                    v0.9.5 also deploys a second Redistribution contract at
+#                    storage-incentives v0.9.5 (wasp #1001), see deploy.sh
+#   LC_JOIN_EARLY_N<i>
+#                    true turns on the join-early lane of node i, pointed at
+#                    that contract; LC_JOIN_EARLY_UNTIL_ROUND sets its end
+#                    round (default 1000000)
 #
 # Nothing is written into the repository. Keys are created by `bee init` in
 # each node's data directory under the run directory and never printed.
@@ -222,6 +230,10 @@ m["source_commit"] = b.get("source_commit")
 m["bytecode_matches_image"] = {k: v for k, v in b.items() if k.startswith("same_bytecode")}
 m["image"] = open(r + "/contracts/image.txt").read().strip()
 m["contract_diff"] = "contracts/diff.patch"
+try:
+    m["second_contract"] = dict(l.split(" ", 1) for l in open(r + "/contracts/second.txt").read().splitlines())
+except FileNotFoundError:
+    pass
 json.dump(m, open(r + "/run.json", "w"), indent=2)
 EOF
 	bg "$R/chain/roundcheck.pid" "$R/chain/roundcheck.log" "$PY" "$HERE/chainctl.py" roundcheck "$URL" "$R" "$L" "$R/STOP"
@@ -271,6 +283,17 @@ resolver-options: []
 bootnode: [$boot]
 verbosity: info
 EOF
+	# the join-early lane (wasp #1001) on the second contract, for the
+	# nodes LC_JOIN_EARLY_N<i>=true names; the overrides are the only way
+	# to point the lane at a test chain
+	local je="LC_JOIN_EARLY_N$i"
+	if [ "${!je:-false}" = true ]; then
+		cat >>"$nd/bee.yaml" <<EOF
+redistribution-join-early-contract: true
+redistribution-join-early-contract-address: "$(addr redistribution_v095 address)"
+redistribution-join-early-until-round: ${LC_JOIN_EARLY_UNTIL_ROUND:-1000000}
+EOF
+	fi
 	echo "$nbt"
 }
 
@@ -530,6 +553,7 @@ cmd_fault() {
 			set_proxy "$R" "${1:?node}" '{"mode": "nocall-error"}'
 		fi
 		;;
+	nologs) set_proxy "$R" "${1:?node}" '{"mode": "nologs-error"}' ;;
 	pass) set_proxy "$R" "${1:?node}" '{"mode": "pass"}' ;;
 	blocktime) "$PY" "$HERE/chainctl.py" blocktime "$URL" "${1:?seconds}" | tee -a "$R/faults.log" ;;
 	*) die "unknown fault $kind" ;;

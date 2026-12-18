@@ -1,10 +1,13 @@
 #!/bin/sh
 # Runs inside the ethersphere/bee-localchain image (busybox sh), started by
-# deploy.sh. Usage: deploy-inner.sh ROUND_LENGTH RPC_URL NETWORK_ID
+# deploy.sh. Usage: deploy-inner.sh ROUND_LENGTH RPC_URL NETWORK_ID [SECOND]
+# SECOND v0.9.5 also builds and deploys the storage-incentives v0.9.5
+# Redistribution mounted at /si-v095 (wasp #1001).
 set -eu
 L=$1
 URL=$2
 NETWORK_ID=$3
+SECOND=${4:-}
 H=/lc/deploy-helpers.js
 cd /app
 
@@ -61,3 +64,31 @@ if ! npx hardhat deploy --network localhost >/out/deploy.log 2>&1; then
 	exit 6
 fi
 node "$H" summarise localhost_deployed.json >/out/deployed.json
+
+# A second Redistribution contract at storage-incentives v0.9.5 (wasp
+# #1001): its own working folder with the image's node_modules, the same
+# ROUND_LENGTH edit, its own bytecode check against the ABI module v0.9.5
+# bin at L = 152, then deployed and granted its roles.
+if [ "$SECOND" = v0.9.5 ]; then
+	W=/tmp/si-v095
+	rm -rf "$W"
+	cp -R /si-v095 "$W"
+	ln -s /app/node_modules "$W/node_modules"
+	cp /si-v095/src/Redistribution.sol /tmp/orig-v095.sol
+	edit "$W/src/Redistribution.sol" "uint256 private constant ROUND_LENGTH = 152;" "uint256 private constant ROUND_LENGTH = $L;"
+	diff -u /tmp/orig-v095.sol "$W/src/Redistribution.sol" >>/out/diff.patch || true
+	if ! (cd "$W" && npx hardhat compile --force) >/out/compile-v095.log 2>&1; then
+		tail -20 /out/compile-v095.log >&2
+		exit 7
+	fi
+	ART=$W/artifacts/src/Redistribution.sol/Redistribution.json
+	node "$H" compare-bin "$ART" 80c1d9bad26847f5d33cf28e188876550be23356d47ad4c7e5871de907882ea0 >>/out/build.txt
+	if [ "$L" = 152 ] && grep -q '^same_bytecode_as_abi_module_Redistribution_v095 false$' /out/build.txt; then
+		echo "storage-incentives v0.9.5 did not reproduce the ABI module v0.9.5 bytecode" >&2
+		exit 8
+	fi
+	if ! node "$H" deploy-second "$URL" "$ART" /out/deployed.json >/out/deploy-v095.log 2>&1; then
+		tail -20 /out/deploy-v095.log >&2
+		exit 9
+	fi
+fi
