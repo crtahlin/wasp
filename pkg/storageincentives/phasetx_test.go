@@ -43,6 +43,11 @@ const (
 	ptClaimBlocks    = ptRoundEnd - ptClaimStart
 )
 
+// lotteryABI is version 0 of the Sepolia list, the v0.9.3-rc5 ABI. The
+// lottery tests here hold for every listed version: the functions wasp
+// calls are the same in all of them (TestLotteryCallsSameInEveryVersion
+// in the redistribution package), and the errors these tests revert with
+// are in all of them, which contractRevert checks per name (#949).
 var lotteryABI = abiutil.MustParseABI(chaincfg.Testnet.RedistributionVersions[0].ABI)
 
 // roundCtx bounds a test's commit, reveal or claim to the rest of the
