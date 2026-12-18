@@ -779,6 +779,15 @@ Every setting defaults to off: with `redistribution-join-early-contract` false, 
 
 None of the settings is write-once. Each is read at start.
 
+**Table: cost of `redistribution-use-new-contract` (default false)**
+
+| Value | What it costs this node | What it costs other nodes |
+|---|---|---|
+| true | The main play plays the new contract from this start (the compiled-in address on chain 100, the join-early test override on a test chain), driven with the pinned v0.9.5 ABI; the lane does not play. Before round 329983 the node then plays only against overlays already on the new contract, and stops playing the old one. The first round after the switch can be lost to #984's anchor check (a sample taken against the old contract's anchor), with no freeze. A reveal owed from before the start goes to the contract its commit went to, and that round's claim is skipped, so a win owed from the old contract is not claimed. Refused, after the early reveals, on any chain other than 100 and a test chain with the overrides | none beyond an ordinary player on the new contract |
+| false | as today | nothing |
+
+The setting is read at start only, so the switch happens by a restart. The main Revealer routes a round committed before the start to the contract its commit went to: the stored commit transaction's target, else the contract the persisted chain record (`redistribution_chain`) named at start, which still names the old contract until the first commit after the start rewrites it. The chain-mismatch refusal compares chain IDs only, so the address change never refuses a start or skips an owed reveal. Turning the setting off again uses the same routing in reverse. A rollback to a build without the setting while a reveal is owed to the new contract sends that reveal to the old contract, so roll back only after that round's reveal phase. The setting is removed when the per-round switch (#947) lands.
+
 ## Work split
 
 This is one issue, one spec and one code pull request, with no dependency on #946 to #949. That pull request implements:
