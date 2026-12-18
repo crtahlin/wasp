@@ -613,7 +613,7 @@ func (a *Agent) laneClaim(ctx context.Context, round uint64) {
 	txHash, err := rv.sendInPhase(ctx, "claim", round, rv.claimEnd(round),
 		func(ctx context.Context, hook transaction.BeforeBroadcastFunc) (common.Hash, error) {
 			return contract.Claim(ctx, proofs, hook)
-		}, nil, nil)
+		}, nil, nil, withOraclePause(contract))
 	switch {
 	case errors.Is(err, errClaimedByOther):
 		a.logger.Info("join-early: round already claimed on the early-live contract; the reward goes to the winner whoever sent the claim", "round", round)

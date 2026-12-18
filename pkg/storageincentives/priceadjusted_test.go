@@ -5,8 +5,11 @@
 package storageincentives
 
 import (
+	"context"
 	"testing"
 	"testing/synctest"
+
+	"github.com/ethereum/go-ethereum/common"
 )
 
 // errPriceAlreadyAdjusted is the shared PriceOracle's answer once a claim on
@@ -72,6 +75,71 @@ func TestPriceAlreadyAdjustedOnceThenClaims(t *testing.T) {
 		}
 		if n := lines(logs, levelInfo, priceAdjustedLine); n != 0 {
 			t.Fatalf("price-adjusted line logged %d times", n)
+		}
+	})
+}
+
+// TestRevealPriceAlreadyAdjustedRetried: a reveal whose estimate answers
+// the selector 0x08a5cb4c is asked again, as any revert that is not the
+// reveal's own: only the claim path ends on PriceAlreadyAdjusted() (spec
+// section 7). Mutation caught: ending every phase on the class.
+func TestRevealPriceAlreadyAdjustedRetried(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		h, _ := estimating(t, ptRevealStart, func(_ string, n int) error {
+			if n <= 2 {
+				return errPriceAlreadyAdjusted
+			}
+			return nil
+		})
+		h.chain.mineOnSign = func(int) bool { return true }
+		if err := h.state.SetCommitKey(1, []byte("key")); err != nil {
+			t.Fatal(err)
+		}
+		commit := common.Hash{0xc0}
+		h.chain.mu.Lock()
+		h.chain.mined[commit] = true
+		h.chain.mu.Unlock()
+		if err := h.state.SetCommitTx(1, commit); err != nil {
+			t.Fatal(err)
+		}
+		if !h.agent.revealer.revealUntil(roundCtx(t), 1) {
+			t.Fatal("not revealed after the PriceAlreadyAdjusted() answers")
+		}
+		if n := len(h.chain.signedTxs()); n != 1 {
+			t.Fatalf("signed %d reveals, want 1", n)
+		}
+	})
+}
+
+// pausableClaimer is a claiming contract that reports the oracle paused.
+type pausableClaimer struct {
+	claimingContract
+	paused bool
+}
+
+func (c pausableClaimer) OraclePaused(context.Context) (bool, error) { return c.paused, nil }
+
+// TestPriceAlreadyAdjustedWhileOraclePaused: while the oracle reports
+// paused, PriceAlreadyAdjusted() does not end the claim; it is asked again
+// (spec section 7). Mutation caught: ignoring the pause.
+func TestPriceAlreadyAdjustedWhileOraclePaused(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		h, logs := estimating(t, ptClaimStart, func(string, int) error { return errPriceAlreadyAdjusted })
+		claimHarness(t, h)
+		h.agent.contract = pausableClaimer{claimingContract: h.agent.contract.(claimingContract), paused: true}
+
+		if err := h.agent.handleClaim(roundCtx(t), 1); err != nil {
+			t.Fatalf("handleClaim: %v", err)
+		}
+		if n := lines(logs, levelInfo, priceAdjustedLine); n != 0 {
+			t.Fatalf("claim ended on PriceAlreadyAdjusted() while the oracle is paused\n%s", logs)
+		}
+		if h.chain.estimateCalls <= 2 {
+			t.Fatalf("%d estimates, want the claim asked again through the phase", h.chain.estimateCalls)
 		}
 	})
 }

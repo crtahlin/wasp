@@ -1012,7 +1012,7 @@ func (a *Agent) claim(ctx context.Context, round uint64, proofs redistribution.C
 	return r.sendInPhase(ctx, "claim", round, r.claimEnd(round),
 		func(ctx context.Context, hook transaction.BeforeBroadcastFunc) (common.Hash, error) {
 			return a.contract.Claim(ctx, proofs, hook)
-		}, nil, nil)
+		}, nil, nil, withOraclePause(a.contract))
 }
 
 // isWinner asks the contract whether the node won the round. An error that
