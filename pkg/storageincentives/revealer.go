@@ -317,9 +317,9 @@ func (r *Revealer) roundAddress(round uint64) common.Address {
 	return r.contracts.Version0()
 }
 
-// revealContract is the contract the round's reveal goes to: the lane's
-// routing when set, otherwise the contract of the round's commit
-// (roundAddress).
+// revealContract is the contract the round's reveal goes to: the
+// join-early drain's routing when set (#1008), otherwise the contract of
+// the round's commit (roundAddress).
 func (r *Revealer) revealContract(round uint64) redistribution.Contract {
 	if r.revealTarget != nil {
 		return r.revealTarget(round)
