@@ -194,6 +194,11 @@ type StoredTransaction struct {
 	// CancelledForReveal is set on a transaction the node cancelled to
 	// protect a reveal.
 	CancelledForReveal bool
+	// DroppedAtReset is set on a transaction that
+	// transaction-reset-nonce-floor found at or above the first free nonce:
+	// the node never sends, replaces or cancels it again (#985). An earlier
+	// build ignores the field.
+	DroppedAtReset bool `json:"droppedAtReset,omitempty"`
 }
 
 // CancelReasonReveal is the CancelReason of a cancellation sent to protect
@@ -367,6 +372,16 @@ type transactionService struct {
 	// are guarded by lock.
 	floorGap      bool
 	floorWarnedAt time.Time
+	// gapWarned and gapWarnedAt throttle the warning about a pending entry
+	// above a gap (#985); they are guarded by lock.
+	gapWarned   bool
+	gapWarnedAt time.Time
+
+	// resetMu guards resetTransfers, the replacement transfers sent by
+	// transaction-reset-nonce-floor whose nonce the chain has not passed
+	// (#985).
+	resetMu        sync.Mutex
+	resetTransfers []resetTransfer
 }
 
 // Option configures a transaction service.
@@ -423,6 +438,19 @@ func NewService(logger log.Logger, overlayEthAddress common.Address, backend Bac
 
 	if err = t.prepareFloor(t.ctx); err != nil {
 		return nil, err
+	}
+
+	if err = t.loadResetTransfers(); err != nil {
+		return nil, err
+	}
+
+	if t.resetNonceFloor {
+		// before any receipt wait or watchdog check, so a removed entry
+		// is never waited for or sent again (#985)
+		if err = t.resetPendingAboveGap(t.ctx); err != nil {
+			return nil, err
+		}
+		t.logger.Warning("transaction-reset-nonce-floor is set: this start removed and replaced the transactions listed above; remove the setting now, because at a start with a lagging endpoint it can remove and replace live transactions, owed reveals included")
 	}
 
 	if err = t.waitForAllPendingTx(); err != nil {
@@ -497,17 +525,28 @@ type storeMeta struct {
 	cancelReason   string
 	// minBaseFeeMultiple is StoredTransaction.MinBaseFeeMultiple.
 	minBaseFeeMultiple uint64
+	// droppedAtReset is StoredTransaction.DroppedAtReset.
+	droppedAtReset bool
 }
 
 // storeTransaction stores the signed transaction, its bytes included, and
 // registers it as pending, so that its nonce counts before it is sent. It
 // must be called with t.lock held.
 func (t *transactionService) storeTransaction(signedTx *types.Transaction, meta storeMeta, pending pendingTransaction) error {
+	if err := t.storeRecord(signedTx, meta); err != nil {
+		return err
+	}
+	return t.putPending(signedTx.Hash(), pending)
+}
+
+// storeRecord stores the signed transaction, its bytes included, without
+// a pending entry.
+func (t *transactionService) storeRecord(signedTx *types.Transaction, meta storeMeta) error {
 	raw, err := signedTx.MarshalBinary()
 	if err != nil {
 		return err
 	}
-	err = t.store.Put(storedTransactionKey(signedTx.Hash()), StoredTransaction{
+	return t.store.Put(storedTransactionKey(signedTx.Hash()), StoredTransaction{
 		To:             signedTx.To(),
 		Data:           signedTx.Data(),
 		GasPrice:       signedTx.GasPrice(),
@@ -526,11 +565,8 @@ func (t *transactionService) storeTransaction(signedTx *types.Transaction, meta 
 		CancelReason:   meta.cancelReason,
 		// missing, and so 0, on a transaction stored by an older build
 		MinBaseFeeMultiple: meta.minBaseFeeMultiple,
+		DroppedAtReset:     meta.droppedAtReset,
 	})
-	if err != nil {
-		return err
-	}
-	return t.putPending(signedTx.Hash(), pending)
 }
 
 // storeAndBroadcast stores the signed transaction, calls beforeBroadcast and
@@ -732,6 +768,9 @@ func (t *transactionService) prepareTransaction(ctx context.Context, request *Tx
 	if request.GasPrice == nil && request.MinBaseFeeMultiple > 0 {
 		gasFeeCap = t.raiseFeeCap(ctx, gasFeeCap, gasTipCap, request.MinBaseFeeMultiple)
 	}
+	// above a replacement transfer of transaction-reset-nonce-floor at
+	// this nonce, which another pool may still hold (#985)
+	gasFeeCap, gasTipCap = t.aboveResetTransfer(nonce, gasFeeCap, gasTipCap)
 
 	t.logger.Debug("prepared transaction",
 		"to", request.To,
@@ -805,6 +844,7 @@ func (t *transactionService) nextNonce(ctx context.Context) (uint64, error) {
 	}
 
 	t.noteBelowFloor(onchainNonce, floor, onchainNonce < floor)
+	t.noteGap(onchainNonce, floor, pending)
 	t.logger.Debug("next nonce", "pending_nonce", onchainNonce, "floor", floor, "kept_pending", len(pending), "nonce", next)
 
 	return next, nil
@@ -871,6 +911,9 @@ func (t *transactionService) RebroadcastTransaction(ctx context.Context, txHash 
 	if err != nil {
 		return err
 	}
+	if stored.DroppedAtReset {
+		return ErrDroppedAtReset
+	}
 	if len(stored.Raw) == 0 {
 		return ErrNoRawTransaction
 	}
@@ -892,6 +935,9 @@ func (t *transactionService) ReplaceTransaction(ctx context.Context, txHash comm
 	stored, err := t.StoredTransaction(txHash)
 	if err != nil {
 		return common.Hash{}, notBroadcast(err)
+	}
+	if stored.DroppedAtReset {
+		return common.Hash{}, notBroadcast(ErrDroppedAtReset)
 	}
 
 	gasPrice := sctx.GetGasPrice(ctx)
@@ -964,6 +1010,13 @@ func (t *transactionService) TransactionStatus(ctx context.Context, txHash commo
 		return 0, err
 	}
 
+	// A transaction transaction-reset-nonce-floor marked is never sent or
+	// replaced again; without a receipt it counts as cancelled, whatever
+	// a pool holds (#985).
+	if stored, err := t.StoredTransaction(txHash); err == nil && stored.DroppedAtReset {
+		return TxCancelled, nil
+	}
+
 	_, _, err = t.backend.TransactionByHash(ctx, txHash)
 	if err == nil {
 		// known to the backend; a mined one without its receipt yet is
@@ -1013,6 +1066,9 @@ func (t *transactionService) CancelTransaction(ctx context.Context, originalTxHa
 	storedTransaction, err := t.StoredTransaction(originalTxHash)
 	if err != nil {
 		return common.Hash{}, err
+	}
+	if storedTransaction.DroppedAtReset {
+		return common.Hash{}, ErrDroppedAtReset
 	}
 
 	gasFeeCap, gasTipCap, err := t.backend.SuggestedFeeAndTip(ctx, sctx.GetGasPrice(ctx), 0)

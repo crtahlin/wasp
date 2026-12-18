@@ -2523,7 +2523,7 @@ func postageAheadOfHeadError(blockHeight uint64, checks int, stored uint64) erro
 			"Either the RPC endpoint is now serving a different chain than it was on a previous run, or the chain's block numbers were renumbered (they restarted or stepped back). "+
 			"Confirm that blockchain-rpc-endpoint points to the correct network (compare its eth_chainId and current block height against a second, trusted endpoint). "+
 			"Once the RPC is correct, or after a renumbering, restart with --resync to rebuild the batch store from the chain as it is now; --resync also clears the highest block the storage lottery has seen, and keeps its round data. "+
-			"--resync does not reset the transaction nonce floor: after a renumbering, also start once with transaction-reset-nonce-floor, then remove that setting",
+			"--resync does not reset the transaction nonce floor: after a renumbering, also start once with transaction-reset-nonce-floor, for the floor and for pending transactions left from the old chain, then remove that setting",
 		blockHeight, checks, stored,
 	)
 }

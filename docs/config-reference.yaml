@@ -408,8 +408,23 @@
 ## does not reset the floor. Setting it costs this: if the endpoint lags at
 ## that start, the floor is seeded too low, and until the node's next
 ## transaction is mined a lagging endpoint can again make it reuse a nonce.
-## Leaving it set repeats the reset at every start; remove it after one
-## start. It costs other nodes nothing.
+##
+## The same start also removes every stored pending transaction that cannot
+## be mined because a nonce below it is used by no stored transaction (after
+## the chain's history was replaced), marks every stored transaction at or
+## above the first free nonce so the node never sends, replaces or cancels it
+## again, and sends once, for each removed nonce, a zero-value transfer to the
+## node's own address priced at least 12% above the removed transaction, so
+## that pools drop it; each is logged. A new transaction at such a transfer's
+## nonce is priced at least 12% above the transfer until the chain nonce
+## passes it. Cost: each transfer costs 21000 gas at its fee when mined, which
+## for a lottery transaction whose fee was raised several times can be many
+## times a normal transfer's. If the endpoint lags at that start, live pending
+## transactions can be removed and replaced as well, so their operations may
+## not run. Leaving it set repeats all of this at every start, lottery commits
+## and owed reveals included when the endpoint lags; every start with the
+## setting logs a warning. Remove it after one start. It costs other nodes
+## nothing beyond one ordinary transaction per removed nonce in their pools.
 # transaction-reset-nonce-floor: false
 
 ## withdrawal target addresses

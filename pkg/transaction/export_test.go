@@ -95,3 +95,7 @@ func SettleLikeWatchdog(s Service, txHash common.Hash) error {
 func NonceBelowFloorMetric(s Service) prometheus.Counter {
 	return s.(*transactionService).metrics.NonceBelowFloor
 }
+
+// ResetTransfersKey is the state store key of the remembered reset
+// transfers (#985).
+const ResetTransfersKey = resetTransfersKey

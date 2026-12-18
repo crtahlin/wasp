@@ -2378,7 +2378,10 @@ paths:
         "400":
           $ref: "SwarmCommon.yaml#/components/responses/400"
         "409":
-          description: Another transaction used the nonce; nothing was sent.
+          description: >-
+            Another transaction used the nonce, or the transaction was removed by
+            `transaction-reset-nonce-floor` (message `transaction was removed by
+            transaction-reset-nonce-floor and is not sent again`, no `usedBy`); nothing was sent.
           content:
             application/json:
               schema:
@@ -2408,6 +2411,15 @@ paths:
             application/json:
               schema:
                 $ref: "SwarmCommon.yaml#/components/schemas/TransactionResponse"
+        "409":
+          description: >-
+            The transaction was removed by `transaction-reset-nonce-floor` (message `transaction
+            was removed by transaction-reset-nonce-floor and is not sent again`); nothing was
+            signed or sent.
+          content:
+            application/json:
+              schema:
+                $ref: "SwarmCommon.yaml#/components/schemas/TransactionNonceUsedResponse"
         "404":
           $ref: "SwarmCommon.yaml#/components/responses/404"
         "500":
