@@ -15,7 +15,7 @@ wasp line numbers are at `origin/main` `21e6d234d`. Figures that the issue repor
 **The contract source.** Behaviour of the Redistribution, Staking and PriceOracle contracts is checked in the `ethersphere/storage-incentives` sources at tag v0.9.5 (commit `86242daa`) and tag v0.9.4, fetched read-only. It is cited as, for example, "Redistribution.sol v0.9.5 406". The Staking and PriceOracle sources are identical at the two tags (code: `diff`). This spec does not check that the deployed bytecode was built from that tag. The deployed contract's ABI is the ABI module v0.9.5's (code, the #945 spec). So "code" on contract behaviour means "code at the tag".
 
 **Terms used in this spec**
-- **Old contract**: the mainnet Redistribution contract wasp plays today, 0x5069cdfB3D9E56d23B1cAeE83CE6109A7E4fd62d (ABI v0.9.4). `main` compiles it in from `abi.MainnetRedistributionAddress` of ABI module v0.9.4 (`pkg/config/chain.go` 64).
+- **Old contract**: the mainnet Redistribution contract wasp plays today, 0x5069cdfB3D9E56d23B1cAeE83CE6109A7E4fd62d (ABI v0.9.4). `main` compiles it in from `abi.MainnetRedistributionAddress` of ABI module v0.9.4 (`pkg/config/chain.go` 87).
 - **New contract**: 0xf33A7b949C077b5c88534180B84876E07F8A4d06 (ABI v0.9.5). Upstream Bee v2.8.4 makes it the contract of every round from round **S** = 329983 on (the #945 spec, section "The switch").
 - **Early player**: an overlay that commits on the new contract before S. The term describes only what the overlay does on chain. It says nothing about who runs it or why: it can be one operator's node, several operators' nodes, or honest operators who moved early with nodes at the proper depth.
 - **Block-in-round**: `block mod L`. With L = 152, the commit phase is blocks 0 to 37, the reveal phase 38 to 75 and the claim phase 76 to 151 (chain profile spec, section 5.1).
@@ -44,7 +44,7 @@ The new contract's address and its v0.9.5 ABI are compiled in as wasp-owned cons
 
 ### Measured situation
 
-Table: play on the two mainnet contracts in the 24 hours to 2026-12-18 06:45 UTC (measured by the operator on 2026-12-18, from the issue)
+**Table: play on the two mainnet contracts in the 24 hours to 2026-12-18 06:45 UTC (measured by the operator on 2026-12-18, from the issue)**
 
 | Contract | Reveals | Rounds claimed | xBZZ paid from the postage pot |
 |---|---|---|---|
@@ -81,7 +81,7 @@ wasp classifies reverts with a table of Redistribution errors (`pkg/storageincen
 
 ### Facts from the contract source that the design rests on
 
-Table: contract behaviour this spec relies on (code at storage-incentives v0.9.5 unless stated)
+**Table: contract behaviour this spec relies on (code at storage-incentives v0.9.5 unless stated)**
 
 | Fact | Where |
 |---|---|
@@ -128,7 +128,10 @@ When `redistribution-join-early-contract` is true, the node keeps the main play 
 2. **Another overlay plays it in R.** The new contract has a `Committed` event that meets all of these:
    - its `roundNumber` is R;
    - its `overlay` is not this node's overlay;
-   - it was mined in a block of round R whose block-in-round is at most `redistribution-join-early-watch-blocks` (default 20).
+   - it was mined in a block of round R whose block-in-round is at most `redistribution-join-early-watch-blocks` (default 20);
+   - it is at least 2 blocks deep: the head is at least 2 blocks past the block it was mined in.
+
+   The depth rule guards against a short reorganisation of the chain that removes the commit after the lane has seen it. It delays a join by 2 blocks: a commit mined at block-in-round 2 counts from block-in-round 4. The depth is a fixed constant, not a setting. A pinned re-read of the block by hash before signing was the alternative; the depth rule is simpler and needs no extra read. The residual risk is in section 9 (J5).
 
    The condition matches **any** overlay other than the node's own. It never matches a remembered overlay or owner.
 
@@ -147,7 +150,7 @@ When both hold, the lane commits on the new contract in R with its own sample, a
 
   The fields are not indexed, so the lane decodes `roundNumber` and `overlay` from the log data. It keeps, in memory only, the set of other overlays per round for the last 64 rounds.
 - **The backfill at start.** At start the lane does the same read once over the last `max(N, 1)` rounds.
-- **The watch read.** This read runs only in a round R where the lane holds a sample for R. The lane reads `[R*L, head]` at each new head from block-in-round 0. It stops when condition 2 holds, or when the head passes the watch block. A matching log mined after the watch block does not satisfy condition 2. Such a round is a skip with reason `watch_window_over`.
+- **The watch read.** This read runs only in a round R where the lane holds a sample for R. The lane reads `[R*L, head]` at each new head from block-in-round 0. It stops when condition 2 holds, or when the head passes the watch block by 2 blocks, the depth a commit at the watch block needs. A matching log mined after the watch block does not satisfy condition 2. Such a round is a skip with reason `watch_window_over`.
 
 **Failed reads.** A failed read never blocks or delays the main play. The lane runs in its own goroutine, and the main play never waits for it, except for the bounded claim wait of section 7.
 - A failed watch read is tried again at the next head.
@@ -158,10 +161,11 @@ When both hold, the lane commits on the new contract in R with its own sample, a
 **Phase limits.** The lane commit uses the same `sendInPhase` as the main commit, which ends at `revealStart(R)` (`agent.go` 1128). The contract refuses a commit in the last commit block (`PhaseLastBlock()` at block-in-round 37; code, Redistribution.sol v0.9.5 318-320). The lane commit may therefore be sent at any block in the commit phase after both its sample and condition 2 are ready, within the limits the main commit has. If the sample is not ready before the commit phase ends, the lane does not join, and the round is a skip with reason `sample_late`.
 
 **Where the lane runs.**
-- The lane runs only on chain ID 100, with the compiled-in constants of section 5. On any other chain it runs only when both test overrides of the Configuration section are set.
-- On Sepolia it does not apply. Sepolia's switch (round 81023) is past, so its new contract is already the contract of the round, and joining it "early" has no meaning. Playing the Sepolia contract that `main` still plays is #945's work.
+- The lane runs only on chain ID 100, with the compiled-in constants of section 5. On a test chain it runs only when both test overrides of the Configuration section are set.
+- On Sepolia (chain ID 11155111) it does not apply. Sepolia's switch (round 81023) is past, so its new contract is already the contract of the round, and joining it "early" has no meaning. Playing the Sepolia contract that `main` still plays is #945's work. The test overrides are therefore refused on Sepolia as on chain 100 (section 5, "Start refusals").
 - When the main play's contract address equals the lane's address, for example through a profile override, the lane stays off with one warning. Otherwise the node would play one contract twice.
 - In every case where the lane is off, the node logs one info line at start, and the lane reads nothing.
+- **An owed lane round overrides every one of these cases.** When `redistribution_join_early_state` holds a round with a commit key and no reveal, the node builds the lane Revealer and sends that reveal, whatever the setting, the chain, the overrides, an equal main address, or a round at or past 329983. It then also claims that round if it won. No reads, samples or commits run in that case. The contract of the reveal comes from the owed-reveal routing of section 5, not from the settings. The same holds for a revealed lane round of the current round while its claim phase is still open: the lane is built for its claim only. Test `TestLaneRevealAfterRestart` covers each case.
 
 ### 2. Several overlays on the new contract, and replacement overlays
 
@@ -197,7 +201,7 @@ The sample for R is taken in R-1's claim phase, before condition 2 can be seen. 
 
 **The new contract has precedence for R** when the round log reads found a commit by another overlay on the new contract in any of the rounds R-N to R-1. N is `redistribution-join-early-precedence-rounds` (default 4). R-1's commit phase closes before R-1's claim phase, so R-1 is the latest round the evidence can cover. N = 0 means the new contract never has precedence.
 
-Table: sample order in R-1's claim phase (design)
+**Table: sample order in R-1's claim phase (design)**
 
 | Selected for R on | Precedence | Samples, in this order |
 |---|---|---|
@@ -227,7 +231,7 @@ Table: sample order in R-1's claim phase (design)
 
 **Why N = 4.** Calculated from the measured runs:
 
-Table: precedence coverage by N over rounds 327830 to 327953 (calculated from the commits measured on 2026-12-18)
+**Table: precedence coverage by N over rounds 327830 to 327953 (calculated from the commits measured on 2026-12-18)**
 
 | N | Commit rounds that had precedence | Rounds with precedence but no commit |
 |---|---|---|
@@ -297,23 +301,36 @@ The lane Revealer never calls `SetChain`, so its `recordChain` does nothing (`re
 1. to the `To` of the stored transaction `CommitTx(r)` in the lane state, when that transaction is in the transaction store;
 2. otherwise to `RoundData(r).Contract`.
 
-The target is one of these two. When the target equals the lane's contract, the reveal is sent through it. Otherwise it goes through a contract built for that address with the copied ABI. `Contract` is written in the same synced write as the commit key, so a lane round with a key always has a target. A lane reveal never goes to the old contract. Test `TestLaneOwedRevealTarget`. Mutations: reveal through the main contract; skip step 1; skip step 2.
+The target is one of these two. When the target equals the lane's contract, the reveal is sent through it. Otherwise it goes through a contract built for that address with the copied ABI. The lane Revealer resolves this per-round contract once per reveal step and uses it for every contract call of that step. Today the only such call is `Reveal` (`revealer.go` 824). Its revert is decoded by that same contract (`revertName`, `redistribution.go` 316), and the revert's class, including `AlreadyRevealed()`, comes from the selector table, which does not depend on the ABI (`revealEstimateReverted`, `revealer.go` 851; `estimaterevert.go` 108-117). `Contract` is written in the same synced write as the commit key, so a lane round with a key always has a target. A lane reveal never goes to the old contract. Test `TestLaneOwedRevealTarget`. Mutations: reveal through the main contract; skip step 1; skip step 2.
 
-**When the lane is built.** The lane is built when the setting is on and the chain qualifies (section 1). It is also built when `redistribution_join_early_state` holds a round with a commit key and no reveal, whatever the setting. In that case only the lane Revealer and its claim run: no reads, no samples and no commits. When the setting is off and no lane round is owed, nothing of the lane exists, and the node runs exactly the `main` code paths. A round already committed on the lane is revealed and, when won, claimed even after the setting is turned off, as `SetEnabled` does for the main play (`agent.go` 1219-1231). Test `TestLaneRevealAfterRestart`: the setting is off and the key holds an owed lane round, so the early reveal sends that reveal to the new contract. Mutation: build the lane only when the setting is on.
+**When the lane is built.** The lane is built when the setting is on and the chain qualifies (section 1). It is also built, whatever the setting, the chain, the overrides or the round, in two cases (section 1, "An owed lane round overrides"):
+- `redistribution_join_early_state` holds a round with a commit key and no reveal;
+- it holds a revealed round of the current round, and that round's claim phase has not ended, so a won lane round is still claimed after a restart in its claim phase with the setting off.
+
+In both cases only the lane Revealer and its claim run: no reads, no samples and no commits. Its contract for a reveal comes from the owed-reveal routing; its contract for a claim is the stored `Contract` of the round. When the setting is off and no lane round is owed, nothing of the lane exists, and the node runs exactly the `main` code paths. A round already committed on the lane is revealed and, when won, claimed even after the setting is turned off, as `SetEnabled` does for the main play (`agent.go` 1219-1231). Test `TestLaneRevealAfterRestart`: the key holds an owed lane round, and in turn the setting is off, the chain is Sepolia, an override is refused, the main address equals the lane's, and the round is past 329983; in each case the early reveal sends that reveal to the round's stored contract. A second case restarts in the claim phase of a revealed, won lane round with the setting off, and the claim is sent. Mutations: build the lane only when the setting is on; build it only on a qualifying chain.
+
+**Start refusals.** A start refusal must never come before the early reveal. Today wasp raises every start refusal after the early reveal has started: the chain profile's refusals are carried into `NewBee` as `ChainProfileRefusal` and `ChainProfileLotteryRefusal` (`cmd/bee/cmd/chainprofile.go` 87-88) and raised after `startRevealer` (`node.go` 907, 932-937 and 1036-1049). The join-early settings follow the same rule:
+- every refusal from a join-early setting is collected as a pending refusal, like `ChainProfileLotteryRefusal`. The refusals are: `redistribution-join-early-watch-blocks` 0; `redistribution-join-early-precedence-rounds` above 64; only one of the two test overrides set; a test override on chain 100 or on chain 11155111;
+- `cmd/bee` parses the five keys without checking them, so it never exits before `NewBee`;
+- the refusal is raised only after both revealers' early reveals have started and the paired guard is registered in `b.revealGuard`;
+- the pair forwards `SetMinWaitBlockTime` to both revealers, because `node.go` 934 and 1048 set it on the main Revealer only;
+- with a refusal, the lane is built only for an owed lane round (section 1), never for play.
+
+Test `TestJoinEarlyRefusalAfterLaneReveal` (`pkg/node`): watch-blocks 0 and an owed lane round in the state; the start is refused, and the owed lane reveal is sent before the refusal returns. Mutation: raise the refusal before the lane Revealer starts.
 
 **Early reveal, stop wait and API.**
 - `node.go` starts the lane Revealer's early reveal next to the main one (`startRevealer`, `node.go` 2145-2150).
-- When the lane exists, `Bee.revealGuard` (`node.go` 141-150) becomes a pair over both revealers. `Pending` reports the later deadline, `WaitBudget` the larger budget, and `Wait` waits for both concurrently. `BeginShutdown` and `Close` reach both.
+- When the lane exists, `Bee.revealGuard` (`node.go` 141-150) becomes a pair over both revealers. `Pending` reports the later deadline, `WaitBudget` the larger budget, and `Wait` waits for both concurrently. `BeginShutdown`, `SetMinWaitBlockTime` and `Close` reach both.
 - When the lane does not exist, the guard is the main Revealer, as today.
 - `GET /redistributionstate` (`pkg/api/redistribution.go` 74; `agent.go` 1192) reports `revealPending` true when either revealer is pending, with the later `safeToRestartAfterBlock`.
 
 Test `TestStopWaitsForBothReveals`. Mutation: the guard holds only the main Revealer.
 
-**The lane's anchor check.** The lane's sample is taken with the new contract's `currentRoundAnchor()` in R-1's claim phase. The lane commit for R needs that sample. When a restart comes between the sample and the commit, the sample is loaded from state, and the process did not take it itself. In that case, the lane compares the sample's `Anchor1` with the new contract's `ReserveSalt()` before it commits. If they differ, the lane drops the sample with one warning and does not commit.
+**The lane's anchor check.** The lane's sample is taken with the new contract's `currentRoundAnchor()` in R-1's claim phase. The lane commit for R needs that sample. A **marked** sample is one this process took: the lane keeps an in-memory set of the rounds whose sample it stored in this run, and a sample loaded from the state after a restart is unmarked. For an unmarked sample, the lane compares the sample's `Anchor1` with the new contract's `ReserveSalt()` before it commits. If they differ, the lane drops the sample with one warning and does not commit.
 
 The rule matches the #945 anchor check. On `main` it is the lane's own: `main` has no such check, because it plays one contract.
 
-The premise is inference: on one contract, the anchor read in R-1's claim phase equals the one read in R's commit phase. The local-chain run checks it (P3). A failed read is retried once per new head until the commit phase ends. If it never succeeds, the lane does not commit.
+The premise is code: on one contract, the anchor read in R-1's claim phase equals the one read in R's commit phase. In the claim phase `currentRoundAnchor()` answers `nextSeed()`, and in the commit phase it answers `currentSeed()`. With the current round one higher, both compute the same value from `seed` and `currentRevealRound`, which change only in `reveal()`, and no reveal phase lies between the two reads (Redistribution.sol v0.9.5 669-670, 705-731, 769-785). The local-chain run confirms it (P3). A failed read is retried once per new head until the commit phase ends. If it never succeeds, the lane does not commit.
 
 Test `TestLaneAnchorCheck`:
 - an unmarked sample with another anchor sends no commit;
@@ -326,7 +343,7 @@ Mutations: skip the comparison; commit after a failed read.
 
 The lane's only stake risks to this node are its own reveal disagreeing with the truth, and a missed lane reveal. So the lane runs every check the main play runs before a sample and before a commit. The lane reads the same node state, and every contract call goes to the new contract.
 
-Table: checks before a lane sample and a lane commit (code: the main play's checks in `agent.go`)
+**Table: checks before a lane sample and a lane commit (code: the main play's checks in `agent.go`)**
 
 | Check | Main play | Lane |
 |---|---|---|
@@ -364,22 +381,24 @@ The PriceOracle's revert data reaches the gas estimate of `claim()` unchanged, a
 
 The coverage test `TestEstimateRevert` (`estimaterevert_test.go` 35-70) iterates over the Redistribution ABI's errors only, so it stays as it is.
 
-In `phaseTx.estimateReverted` (`phasetx.go` 341-376), a claim estimate that reverts with `RevertPriceAdjusted` does three things:
+In `phaseTx.estimateReverted` (`phasetx.go` 341-376), a claim estimate that reverts with `RevertPriceAdjusted` at two different heads does three things:
 - it ends that contract's claim loop for the round, like `errClaimedByOther`, without an error-level line;
 - it logs one info line, "round's price already adjusted by a claim on another contract; not claiming here";
 - it counts `bee_storageincentives_claim_price_adjusted_total{contract="current|early"}`.
 
+The first such answer is logged at debug level and asked again at the next head. Requiring two heads costs one estimate call and covers a short reorganisation that removes the other contract's claim.
+
 A commit or reveal cannot get this revert, because only `winnerSelection` calls the oracle (code). If one does, it is `RevertRetry`, as every unknown revert is, and the reveal loop never ends on a revert (`estimaterevert.go` 64-66).
 
 **Effect on the main play, with the setting off or on.** This is the one change to the main play. Today, a won old-contract round lost to a new-contract claim retries its gas estimate at every block until the claim phase ends. That was 68 attempts in the lost rounds (measured by the operator), then "claim not sent ... execution reverted" at error level. Estimates send no transaction, so no gas is lost today (code: the claim is not broadcast while its estimate reverts). The change has these effects:
-- the loop stops at the first estimate;
-- about 67 `eth_estimateGas` calls fewer per such round, calculated from the 68 attempts;
+- the loop stops at the second estimate, on a later head;
+- about 66 `eth_estimateGas` calls fewer per such round, calculated from the 68 attempts;
 - an info line that names the cause;
 - a counter that shows how often it happens.
 
 Whether a claim is sent is unchanged. Nothing changes in rounds without this revert. The revert holds for the rest of the round (code: `currentRoundNumber <= lastAdjustedRound`), so stopping cannot miss a claim that would succeed later.
 
-Test `TestPriceAlreadyAdjustedEndsClaim`: an estimate reverting with data 0x08a5cb4c ends the claim loop with the info line and the counter, and sends no transaction. Mutation: class `RevertRetry`.
+Test `TestPriceAlreadyAdjustedEndsClaim`: estimates reverting with data 0x08a5cb4c at two heads end the claim loop with the info line and the counter, and send no transaction; a single such answer followed by a passing estimate sends the claim. Mutations: class `RevertRetry`; end on the first answer.
 
 Test `TestClaimOrderBothWon`:
 - both plays won: the lane claim is sent first;
@@ -393,7 +412,7 @@ Mutations: main claim first; main claim sent after a mined lane claim; the main 
 
 The lane plays only commit rounds R < `MainnetUntilRound` (329983). Its last possible commit is in round 329982. That commit's reveal falls in that round's reveal phase, so no lane reveal is owed at the switch.
 
-Table: lane activity around the switch (design)
+**Table: lane activity around the switch (design)**
 
 | Round | Main play (this hotfix, without #947) | Lane |
 |---|---|---|
@@ -411,7 +430,7 @@ With the setting still on from round 329983, the node logs one info line: "join-
 
 These are the paths by which the lane could freeze this node's stake, lose a reward, or change the main play. Freeze lengths use the source defaults.
 
-Table: stake risks of the join rule
+**Table: stake risks of the join rule**
 
 | # | Path | What happens | Covered by |
 |---|---|---|---|
@@ -419,7 +438,7 @@ Table: stake risks of the join rule
 | J2 | another overlay's disagreeing reveal becomes the truth | this node's reveal counts as disagreeing. It is frozen for `152 * 2^d` blocks, with d that overlay's reported depth, which is short at a low depth (code formula). The chance is that overlay's share of stake density: about 1 in 4,600 for one minimum-stake overlay against one wasp node at network depth (the issue's figure; inference), and about k times that for k such overlays (calculated) | accepted; the canary reports any freeze |
 | J3 | a lane commit without its reveal: a bug, a kill without the stop wait, or a rollback | non-reveal freeze, `2 * 152 * 2^truthDepth` blocks (code) | section 5 (owed-reveal target, early reveal, stop wait over both revealers, purge); `TestLaneOwedRevealTarget`, `TestLaneRevealAfterRestart`, `TestStopWaitsForBothReveals`, `TestLanePurgeKeepsOwed`; local-chain P3; the rollback rule |
 | J4 | a lane reveal sent to the old contract | it reverts there; the lane reveal is missed; J3 | `TestLaneOwedRevealTarget` |
-| J5 | a lane commit without condition 2 | the node itself becomes an early player; the old contract's winner can lose the round; other wasp nodes count the commit | `TestJoinNeedsOtherCommit`, `TestJoinWatchBlock`; local-chain P2 |
+| J5 | a lane commit without condition 2, including a commit that met condition 2 and was then removed by a reorganisation | the node itself becomes an early player; the old contract's winner can lose the round; other wasp nodes count the commit. The 2-block depth rule covers reorganisations up to 2 blocks; a deeper one before the lane's commit is mined is the residual risk, which needs a reorganisation deeper than Gnosis Chain normally sees (inference) | `TestJoinNeedsOtherCommit`, `TestJoinWatchBlock` (including the depth rule); local-chain P2 |
 | J6 | lane data written into `redistribution_state` | an older build drops or misreads it | separate key; `TestMainStateBytesUnchanged` |
 | J7 | the lane writes `redistribution_chain` | the main play's early reveal after a restart could use the new address | `TestLaneDoesNotWriteChainRecord` |
 | J8 | a reveal guard cancels the other play's transaction | a lost commit or claim; a blocked reveal can be missed | `TestRevealGuardSparesLaneTransactions` |
@@ -429,7 +448,7 @@ Table: stake risks of the join rule
 | J12 | the main claim waits for the lane claim | the main claim is sent later in the claim phase | only when both plays won; bounded at block-in-round 114 |
 | J13 | an overlay commits on the new contract in R from outside R's selected neighbourhood and never reveals (`commit()` does not check proximity, code) | condition 2 holds and this node joins; if no other overlay reveals there, this node's claim can be the first of the round and cost the old contract's winner the round; that overlay gets a non-reveal freeze (code) | accepted (inference); the canary reports joined rounds where this node was the only revealer |
 | J14 | a rollback to a build without this hotfix while a lane reveal is owed | the older build never reads the lane key; the reveal is missed; J3 | the rollback rule (Rollout) |
-| J15 | the `PriceAlreadyAdjusted()` row ends a main claim loop wrongly | a won claim is not sent | the revert holds for the whole round (code); `TestPriceAlreadyAdjustedEndsClaim`; local-chain P9 |
+| J15 | the `PriceAlreadyAdjusted()` row ends a main claim loop wrongly | a won claim is not sent | the revert holds for the whole round (code); it must be answered at two different heads, which covers a short reorganisation; `TestPriceAlreadyAdjustedEndsClaim`; local-chain P9 |
 
 ### 10. Logging and metrics
 
@@ -491,13 +510,13 @@ The pass rules below are fixed before the first run (rule 7). Results go to `doc
 
 **Unit tests** come with the code. Each has a mutation that it must catch. The lifecycle's mutation checks apply: a mutation must compile, and it must be shown to be applied.
 
-Table: unit tests
+**Table: unit tests**
 
 | Test | Asserts | Mutation it catches |
 |---|---|---|
 | `TestJoinNeedsOtherCommit` | no lane commit without a qualifying commit, also with precedence and a lane sample | drop condition 2 |
 | `TestJoinIgnoresOwnOverlay` | the node's own commit never satisfies condition 2 or precedence | count the own overlay |
-| `TestJoinWatchBlock` | a commit at the watch block joins; at the watch block + 1 it does not | `<` for `<=`; ignore the log's block |
+| `TestJoinWatchBlock` | a commit at the watch block joins once 2 blocks deep; at the watch block + 1 it does not; a commit not yet 2 blocks deep does not join yet | `<` for `<=`; ignore the log's block; drop the depth rule |
 | `TestJoinRPCErrorSkips` | a failing `eth_getLogs` gives no lane commit and an `rpc_error` count, and the main commit goes out at the same block as with the setting off | treat an error as a commit seen; main commit waits for the lane |
 | `TestJoinAnyOverlayAfterFreeze` | overlay A commits in rounds 1 to 3, none in 4 and 5, a new overlay B from round 6: precedence through round 7, and a join in round 6 | key the evidence to the first overlay seen |
 | `TestJoinSeveralOverlays` | two other overlays in R give one lane commit, and the overlays-seen gauge is 2 | commit once per overlay seen |
@@ -509,16 +528,17 @@ Table: unit tests
 | `TestLaneAnchorCheck` | section 5 | skip the comparison; commit after a failed read |
 | `TestMainStateBytesUnchanged` | golden bytes of `redistribution_state` | non-pointer `Contract` |
 | `TestLaneOwedRevealTarget` | the stored `CommitTx` target first, then `Contract`, never the old contract | the three mutations of section 5 |
-| `TestLaneRevealAfterRestart` | setting off with an owed lane round: the early reveal sends it to the new contract | build the lane only when the setting is on |
+| `TestLaneRevealAfterRestart` | an owed lane round is revealed with the setting off, on Sepolia, with a refused override, with an equal main address and past round 329983; a won revealed lane round is claimed after a restart in its claim phase | build the lane only when the setting is on, or only on a qualifying chain |
 | `TestStopWaitsForBothReveals` | the stop waits for an owed lane reveal | the guard holds only the main Revealer |
 | `TestLanePurgeKeepsOwed` | the lane purge keeps an owed lane round and its sample | the lane purge uses its own round |
 | `TestLaneDoesNotWriteChainRecord` | `redistribution_chain` is unchanged by a lane commit | call `SetChain` on the lane Revealer |
 | `TestRevealGuardSparesLaneTransactions` | neither guard cancels the other's lottery transaction | ignore descriptions |
 | `TestCopiedABIHash`, `TestCopiedABIEncodesLikeMain` | section 5 | edit the ABI; drop a function |
-| `TestPriceAlreadyAdjustedEndsClaim` | section 7 | class `RevertRetry` |
+| `TestPriceAlreadyAdjustedEndsClaim` | section 7 | class `RevertRetry`; end on the first answer |
 | `TestClaimOrderBothWon` | section 7 | the three mutations of section 7 |
 | `TestLaneStopsAtSwitch` | lane active for round 329982, no reads or samples for 329983 | `<=` for `<` |
-| `TestLaneOnlyOnMainnetOrOverride` | chain 100 enables the lane; chain 11155111 without overrides, and an override set on chain 100, do not | ignore the chain ID |
+| `TestLaneOnlyOnMainnetOrOverride` | chain 100 enables the lane; chain 11155111 without overrides does not; an override on chain 100 or 11155111 is refused; both overrides on a test chain enable it | ignore the chain ID |
+| `TestJoinEarlyRefusalAfterLaneReveal` | section 5, "Start refusals" | raise the refusal before the lane Revealer starts |
 | `TestSettingOffNoLane` | section 11 | build the lane whatever the setting |
 
 **One local-chain run**, with `scripts/localchain` (`docs/agent-playbooks/local-test-chain.md`). The harness gains a second Redistribution contract, built from storage-incentives v0.9.5 sources inside the same image flow. The admin grants it the roles the first one has on the Staking, PostageStamp and PriceOracle contracts. This is the deploy change that #950 Part 2 also needs, and here the hotfix makes it.
@@ -532,19 +552,19 @@ The participants:
 - **D'**: a new overlay that the script stakes after D is frozen.
 - **H**: a second node with a reserve that matches W's. It plays only the second contract (an honest early player).
 
-Table: local-chain conditions and pass rules (fixed in advance; stake-critical conditions run three times)
+**Table: local-chain conditions and pass rules (fixed in advance; stake-critical conditions run three times)**
 
 | # | Condition | Pass rule | Runs |
 |---|---|---|---|
 | P1 | D commits by the watch block in rounds where W is selected on the second contract | W joins in every such round | 1 |
 | P2 | D commits after the watch block, or not at all | W sends no commit to the second contract in any such round | 3 |
-| P3 | a lane commit followed by: a stop in the commit phase; a `kill -9` with a restart inside the reveal phase; the setting turned off across that restart | every lane reveal is mined in its reveal phase (0 missed); the anchor premise of section 5 holds on the second contract in every round read; W reveals only its own sample (0 disagreeing reveals by W) | 3 |
+| P3 | a lane commit followed by: a stop in the commit phase; a `kill -9` with a restart inside the reveal phase; the setting turned off across that restart | every lane reveal is mined in its reveal phase (0 missed); the anchor equality of section 5 is confirmed on the second contract in every round read; W reveals only its own sample (0 disagreeing reveals by W) | 3 |
 | P4 | W's old-contract play against C's over the same rounds | the same rounds committed and revealed on the old contract, apart from rounds counted in `old_skipped_total`, each one explained by a logged precedence | 3 |
 | P5 | D disagrees in a joined round | in a round where W's lane claim is the first claim mined, `StakeFrozen` is logged for D's owner and not for W's; where an old-contract claim is mined first, no freeze is applied on the second contract (finding 1) | 1 |
 | P6 | D' appears after D is frozen | W joins D' in the first round where W is selected on the second contract and D' commits by the watch block; the overlays-seen gauge rises by one | 1 |
 | P7 | H plays the second contract early with a matching reserve | no `StakeFrozen` for W or H in those rounds; exactly one successful claim per round across both contracts; W never reveals a hash that disagrees with H's | 3 |
 | P8 | `eth_getLogs` fails through the harness's RPC proxy | no lane commit; `rpc_error` counted; W's old-contract commits at the same blocks as C's | 1 |
-| P9 | the main play's claim after a second-contract claim mined first | W's and C's old-contract claim loops end at the first estimate with the info line and the counter; no transaction is sent | 1 |
+| P9 | the main play's claim after a second-contract claim mined first | W's and C's old-contract claim loops end at the second estimate, on a later head, with the info line and the counter; no transaction is sent | 1 |
 
 A negative result is any of these:
 - a lane commit without condition 2;
@@ -555,7 +575,7 @@ A negative result is any of these:
 
 Any of them blocks the release.
 
-**Sample timing.** On `bench-1`, run two lottery samples back to back through `/rchash` with two anchors, three times, outside an eviction. The pass rule: two samples take at most 50% of the window, which is 114 blocks or about 580 s at the measured 5.089 s per block (calculated). If they take more, the fit rule (section 4) is tightened before the canary.
+**Sample timing.** On `bench-1`, run two lottery samples back to back through `/rchash` with two anchors, three times, outside an eviction. The window is the fit rule's: from the claim phase start of R-1 (block-in-round 76) to block-in-round `L/4 - 4` of R (34), which is 110 blocks, about 560 s at the measured 5.089 s per block (calculated). The pass rule: two samples take at most 50% of it, 280 s. If they take more, the fit rule (section 4) is tightened before the canary.
 
 Earlier measurements put one sample at:
 - 44 to 52 s (storage-engine-eval results);
@@ -580,7 +600,7 @@ Samples during an eviction are already skipped (#649).
    - that rc.2 does not perform the switch at round 329983, which the #947 release must reach every node before.
 5. **Canary.** One mainnet node, `mainnet-canary`, runs rc.2 with the setting on for 48 hours.
 
-   A join on one node is rare. Selection on the new contract happens in about 1 in 512 rounds at the issue's figure, and another overlay played in about 68% of measured rounds. Over 48 hours, about 226 rounds, that gives about 1 - (1 - 0.68/512)^226 = 26% for at least one join (calculated). So the canary mainly checks that nothing else changed:
+   A join on one node is rare. Selection on the new contract happens in about 1 in 512 rounds at the issue's figure, and another overlay played in about 68% of measured rounds. Over 48 hours, about 223 rounds at 5.089 s per block, that gives about 1 - (1 - 0.68/512)^223 = 26% for at least one join (calculated). So the canary mainly checks that nothing else changed:
    - no read errors beyond a few per day;
    - old-contract play unchanged against the canary's own previous 48 hours, apart from counted skips;
    - the `PriceAlreadyAdjusted()` decode seen on any lost claim;
@@ -619,33 +639,33 @@ Whether stock Bee nodes lose claims in the same way before S is not checked here
 
 Every setting defaults to off: with `redistribution-join-early-contract` false, the others have no effect.
 
-Table: cost of `redistribution-join-early-contract` (default false)
+**Table: cost of `redistribution-join-early-contract` (default false)**
 
 | Value | What it costs this node | What it costs other nodes |
 |---|---|---|
 | true | One extra sample in rounds where the node is selected on the new contract: about 1 in 512 rounds per node at the issue's figure, at 44 s to 3 min of disk and CPU at the measured sample times. One extra commit, reveal and claim in joined rounds, each with gas. One `eth_getLogs` per round over 38 blocks, one at start, and at most watch-blocks + 1 watch reads in rounds with a lane sample. Stake risks J1 to J3 and J10 (section 9); J2 is the only one that does not come from this node's own error | An early player whose reveal disagrees with the truth can be frozen by the contract's own rule, but only when a new-contract claim is the first claim mined in that round (finding 1); the rule never aims at that. An early player whose reveal agrees is never frozen by a join: it competes on equal terms, and the reward goes to the winner. In a joined round, the old contract's winner is no worse off than without the join: without it, the early player's claim at block-in-round 76 decided the round in 22 of 24 measured rounds; with it, that claim can revert, and the old claim then races the new one (finding 2; inference). The reads cost the RPC endpoint about one small request per round |
 | false | The node loses every won round in which another overlay's new-contract claim is mined first. The operator measured that in 22 of 24 rounds of 327911 to 327934, and five lost wins in about a day | nothing |
 
-Table: cost of `redistribution-join-early-watch-blocks` (default 20; valid 1 to L/4 - 2, which is 35 at L = 152; 0 refuses the start; a larger value is used as L/4 - 2, with one warning)
+**Table: cost of `redistribution-join-early-watch-blocks` (default 20; valid 1 to L/4 - 3, which is 35 at L = 152, so that a commit seen at the watch block can still be answered before `PhaseLastBlock()` at L/4 - 1; 0 refuses the start; a larger value is used as L/4 - 3, with one warning)**
 
 | Change | What it costs this node | What it costs other nodes |
 |---|---|---|
 | raising it | It also joins rounds where another overlay commits later. Measured: 1 of 84 commits came at block-in-round 36, past the largest valid value. It leaves less of the commit phase for the lane commit, and makes more watch reads in rounds with a lane sample | slightly more read load on the endpoint, in rounds with a lane sample only |
 | lowering it | It misses overlays that commit later. Measured: 73 of 84 commits came at block-in-round 2, 82 by block 3, 83 by block 7. Below 3, it misses about one in eleven of the measured rounds | nothing |
 
-Table: cost of `redistribution-join-early-precedence-rounds` (N, default 4; 0 means never precedence; at most 64)
+**Table: cost of `redistribution-join-early-precedence-rounds` (N, default 4; 0 means never precedence; at most 64)**
 
 | Change | What it costs this node | What it costs other nodes |
 |---|---|---|
 | raising it | more rounds where the new sample comes first and no commit follows (measured: 15 of 124 rounds at 4, 23 at 8, 40 at 24); on a node whose two samples do not fit, each such round selected on both contracts can lose the old play (J10) | nothing |
 | lowering it | precedence is missed after short gaps (measured: 81 of 84 commit rounds covered at 4, 77 at 1); on a node selected on both whose second sample does not fit, a missed precedence loses the join, and the old claim most likely reverts in that round; below 3, it no longer bridges the two-round restake gap (section 2) | nothing |
 
-Table: the two test overrides (default unset)
+**Table: the two test overrides (default unset)**
 
 | Setting | Use | Cost |
 |---|---|---|
-| `redistribution-join-early-contract-address` | the lane's contract on a chain other than 100, for the local test chain | none while unset. Setting it on chain 100 refuses the start, so the compiled-in mainnet address cannot be replaced by mistake. On another chain, a wrong address makes the lane play a contract no one else plays; condition 2 then never holds, so it commits nothing there |
-| `redistribution-join-early-until-round` | the first round the lane does not play, on a chain other than 100 | none while unset; refused on chain 100. A wrong value on another chain only moves the lane's end round |
+| `redistribution-join-early-contract-address` | the lane's contract on a chain other than 100, for the local test chain | none while unset. Setting it on chain 100 or on chain 11155111 is a start refusal (section 5), so the compiled-in mainnet address cannot be replaced by mistake and the Sepolia case stays not applicable. On another chain, a wrong address makes the lane play a contract no one else plays; condition 2 then never holds, so it commits nothing there |
+| `redistribution-join-early-until-round` | the first round the lane does not play, on a chain other than 100 | none while unset; refused on chains 100 and 11155111. A wrong value on another chain only moves the lane's end round |
 
 None of the settings is write-once. Each is read at start.
 
@@ -653,7 +673,7 @@ None of the settings is write-once. Each is read at start.
 
 This is one issue, one spec and one code pull request, with no dependency on #946 to #949. That pull request implements:
 
-Table: what the #1001 code pull request implements
+**Table: what the #1001 code pull request implements**
 
 | Part | Section |
 |---|---|
