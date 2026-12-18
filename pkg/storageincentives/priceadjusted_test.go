@@ -6,6 +6,7 @@ package storageincentives
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"testing/synctest"
 
@@ -140,6 +141,35 @@ func TestPriceAlreadyAdjustedWhileOraclePaused(t *testing.T) {
 		}
 		if h.chain.estimateCalls <= 2 {
 			t.Fatalf("%d estimates, want the claim asked again through the phase", h.chain.estimateCalls)
+		}
+	})
+}
+
+// failingPauseReader cannot read the oracle's pause.
+type failingPauseReader struct{ claimingContract }
+
+func (failingPauseReader) OraclePaused(context.Context) (bool, error) {
+	return false, errors.New("isPaused(): connection refused")
+}
+
+// TestPriceAlreadyAdjustedPauseUnreadable: a failed read of the oracle's
+// pause keeps the claim asking again (follow-up 6). Mutation caught:
+// treating a failed read as not paused.
+func TestPriceAlreadyAdjustedPauseUnreadable(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		h, logs := estimating(t, ptClaimStart, func(string, int) error { return errPriceAlreadyAdjusted })
+		claimHarness(t, h)
+		h.agent.contract = failingPauseReader{claimingContract: h.agent.contract.(claimingContract)}
+		if err := h.agent.handleClaim(roundCtx(t), 1); err != nil {
+			t.Fatalf("handleClaim: %v", err)
+		}
+		if n := lines(logs, levelInfo, priceAdjustedLine); n != 0 {
+			t.Fatalf("claim ended although the pause could not be read\n%s", logs)
+		}
+		if h.chain.estimateCalls <= 2 {
+			t.Fatalf("%d estimates, want the claim asked again", h.chain.estimateCalls)
 		}
 	})
 }

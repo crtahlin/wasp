@@ -9,6 +9,7 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"io"
 	"time"
 
@@ -307,7 +308,12 @@ func (a *Agent) laneCommit(ctx context.Context, r uint64) {
 	if length == 0 {
 		return
 	}
-	watch, _ := l.settings.WatchBlocksFor(length)
+	watch, capped := l.settings.WatchBlocksFor(length)
+	if capped {
+		l.capLogged.Do(func() {
+			a.logger.Warning("redistribution-join-early-watch-blocks is above the largest answerable block for this round length; using it", "watch_blocks", watch, "round_length", length)
+		})
+	}
 	start := r * length
 	limit := start + watch
 
@@ -432,7 +438,7 @@ func (a *Agent) laneCommitSend(ctx context.Context, sample SampleData, r, otherB
 		failed("the early-live contract's round disagrees")
 		return
 	}
-	if a.skipBehindBlockedNonce(commit, r) {
+	if a.laneSkipBehindBlockedNonce(commit, r) {
 		return
 	}
 	plays := int64(1)
@@ -532,10 +538,36 @@ func (a *Agent) laneCommitSend(ctx context.Context, sample SampleData, r, otherB
 	a.logger.Info("join-early: committed on the early-live contract", "round", r, "contract", l.lane.Address, "other_commit_block_in_round", otherBlock, "also_selected_on_current", alsoSelected, "precedence", l.precedence(r))
 }
 
+// laneSkipBehindBlockedNonce is skipBehindBlockedNonce for a lane commit
+// or claim: logged and counted once per phase and round on its own, so a
+// lane skip in the same round as a main skip shows too.
+func (a *Agent) laneSkipBehindBlockedNonce(phase PhaseType, round uint64) bool {
+	txService := a.transactionService()
+	if txService == nil {
+		return false
+	}
+	nonce, reason, blocked := txService.BlockedNonce()
+	if !blocked {
+		return false
+	}
+	l := a.lane
+	if l.firstBlockedSkip(phase, round) {
+		l.skip(skipBlockedNonce)
+		l.countClaimBlocking(txService, nonce)
+		a.logger.Warning("join-early: skipping behind a blocked nonce", "phase", phase.String(), "round", round, "nonce", nonce, "reason", reason)
+	}
+	return true
+}
+
 // laneReveal reads the round's commit evidence when the lane plays, and
 // reveals a lane round with a commit key, whatever the setting.
 func (a *Agent) laneReveal(ctx context.Context, round uint64) {
 	l := a.lane
+	if l.play && round >= l.lane.UntilRound {
+		l.switchLogged.Do(func() {
+			a.logger.Info(fmt.Sprintf("join-early has nothing to do after round %d", l.lane.UntilRound-1), "round", round)
+		})
+	}
 	if l.active(round) {
 		a.wg.Add(1)
 		go func() {
@@ -605,6 +637,10 @@ func (a *Agent) laneClaim(ctx context.Context, round uint64) {
 	if _, ok := l.state.CommitKey(round); !ok {
 		return
 	}
+	if other, mismatch := l.roundOnOtherChain(round); mismatch {
+		a.logger.Warning("join-early: not claiming a lane round committed on another chain", "round", round, "committed_on_chain", other, "chain", l.chainID)
+		return
+	}
 	if !l.state.HasRevealed(round) && !l.revealer.listedRevealMined(ctx, round) {
 		return
 	}
@@ -623,7 +659,7 @@ func (a *Agent) laneClaim(ctx context.Context, round uint64) {
 	}
 	c.won = true
 	c.decide()
-	if a.skipBehindBlockedNonce(claim, round) {
+	if a.laneSkipBehindBlockedNonce(claim, round) {
 		return
 	}
 	if err := a.batchExpirer.ExpireBatches(ctx); err != nil {

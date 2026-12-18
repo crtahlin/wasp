@@ -61,6 +61,9 @@ const (
 	// skipClaimBlocking: a lane claim still pending holds the nonce a
 	// later commit or claim would need, so that one is skipped (#1001)
 	skipClaimBlocking = "claim_blocking"
+	// skipBlockedNonce: a lane commit or claim not signed behind a blocked
+	// nonce
+	skipBlockedNonce = "blocked_nonce"
 )
 
 // LogFilterer reads chain logs.
@@ -116,8 +119,14 @@ type JoinEarly struct {
 	// mainDone: commit rounds whose main commit handler has finished
 	mainSampling map[uint64]struct{}
 	mainDone     map[uint64]struct{}
-	claims       map[uint64]*laneClaim
-	others       map[common.Address]redistribution.Contract
+	// blockedLogged: the last round whose lane skip behind a blocked nonce
+	// was logged, by phase, apart from the main play's
+	blockedLogged map[PhaseType]uint64
+	chainID       int64
+	switchLogged  sync.Once
+	capLogged     sync.Once
+	claims        map[uint64]*laneClaim
+	others        map[common.Address]redistribution.Contract
 }
 
 // laneClaim is the outcome of a round's lane claim, for the main claim's
@@ -150,23 +159,25 @@ func NewJoinEarly(o JoinEarlyOptions) (*JoinEarly, error) {
 		return nil, fmt.Errorf("join-early state: %w", err)
 	}
 	l := &JoinEarly{
-		settings:     o.Settings,
-		lane:         o.Lane,
-		play:         o.Play && o.Contract != nil && o.Lane.Address != (common.Address{}),
-		contract:     o.Contract,
-		forAddress:   o.ForAddress,
-		state:        state,
-		logs:         o.Logs,
-		overlay:      common.BytesToHash(o.Overlay.Bytes()),
-		logger:       o.Logger.WithName("joinearly").Register(),
-		metrics:      newJoinEarlyMetrics(),
-		evidence:     make(map[uint64]map[common.Hash]struct{}),
-		pending:      make(map[uint64]struct{}),
-		committing:   make(map[uint64]struct{}),
-		mainSampling: make(map[uint64]struct{}),
-		mainDone:     make(map[uint64]struct{}),
-		claims:       make(map[uint64]*laneClaim),
-		others:       make(map[common.Address]redistribution.Contract),
+		settings:      o.Settings,
+		lane:          o.Lane,
+		play:          o.Play && o.Contract != nil && o.Lane.Address != (common.Address{}),
+		contract:      o.Contract,
+		forAddress:    o.ForAddress,
+		state:         state,
+		logs:          o.Logs,
+		overlay:       common.BytesToHash(o.Overlay.Bytes()),
+		logger:        o.Logger.WithName("joinearly").Register(),
+		metrics:       newJoinEarlyMetrics(),
+		evidence:      make(map[uint64]map[common.Hash]struct{}),
+		pending:       make(map[uint64]struct{}),
+		committing:    make(map[uint64]struct{}),
+		mainSampling:  make(map[uint64]struct{}),
+		mainDone:      make(map[uint64]struct{}),
+		blockedLogged: make(map[PhaseType]uint64),
+		chainID:       o.ChainID,
+		claims:        make(map[uint64]*laneClaim),
+		others:        make(map[common.Address]redistribution.Contract),
 	}
 	l.revealer = o.Main.NewSibling(state, o.Contract, l.logger)
 	l.revealer.SetRevealTarget(l.contractFor)
@@ -549,4 +560,27 @@ func (l *JoinEarly) countClaimBlocking(tx transaction.Service, nonce uint64) {
 		l.skip(skipClaimBlocking)
 		return
 	}
+}
+
+// firstBlockedSkip reports whether a lane skip behind a blocked nonce in
+// this phase and round is the first, for its own log line and count,
+// apart from the main play's.
+func (l *JoinEarly) firstBlockedSkip(phase PhaseType, round uint64) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	last, ok := l.blockedLogged[phase]
+	l.blockedLogged[phase] = round
+	return !ok || last != round
+}
+
+// roundOnOtherChain reports whether a lane round was committed on a chain
+// other than the lane's: its claim is not sent there.
+func (l *JoinEarly) roundOnOtherChain(round uint64) (int64, bool) {
+	l.state.mtx.Lock()
+	defer l.state.mtx.Unlock()
+	c := l.state.status.RoundData[round].ChainID
+	if c == nil || l.chainID == 0 || *c == l.chainID {
+		return 0, false
+	}
+	return *c, true
 }

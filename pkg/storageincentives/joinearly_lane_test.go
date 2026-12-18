@@ -1510,3 +1510,119 @@ func TestHandleClaimBothWon(t *testing.T) {
 		})
 	}
 }
+
+// claimReady makes round ljRound a revealed, won lane round with a sample.
+func claimReady(t *testing.T, h *laneHarness, st *RedistributionState) {
+	t.Helper()
+	h.state.SetCurrentBlock(h.chain.block())
+	h.agent.batchExpirer = noExpire{}
+	if err := st.SetCommitKey(ljRound, []byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	st.SetHasRevealed(ljRound)
+	sample := storer.RandSample(t, []byte{9})
+	st.SetSampleData(ljRound-1, SampleData{Anchor1: []byte{9}, ReserveSampleItems: sample.Items, StorageRadius: 1}, 0)
+}
+
+// TestClaimOnlyLaneClaims: a lane built for a claim only (setting off, no
+// lane address) claims a revealed, won round on the round's stored
+// contract; a round stored with another chain is not claimed (code
+// review round 1, W3 and follow-up 3). Mutation caught: no chain check.
+func TestClaimOnlyLaneClaims(t *testing.T) {
+	t.Parallel()
+	for _, chain := range []int64{100, 11155111} {
+		synctest.Test(t, func(t *testing.T) {
+			h := newLaneHarness(t, ljRound*ljL+ljL/2, laneOpts{noLane: true})
+			st, err := NewJoinEarlyState(h.state, common.HexToAddress("0x1234"), chain)
+			if err != nil {
+				t.Fatal(err)
+			}
+			claimReady(t, h, st)
+			l, err := NewJoinEarly(JoinEarlyOptions{Main: h.agent.revealer, Logs: h.logs, Overlay: swarm.RandAddress(t), Logger: log.Noop, ChainID: 100,
+				ForAddress: func(common.Address) redistribution.Contract { return h.other }})
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.other.winner = true
+			h.agent.lane = l
+			h.agent.laneClaim(context.Background(), ljRound)
+			want := 1
+			if chain != 100 {
+				want = 0
+			}
+			if n := h.log.count("claim:other"); n != want {
+				t.Fatalf("committed on chain %d: %d claims, want %d", chain, n, want)
+			}
+		})
+	}
+}
+
+// TestLaneBlockedSkipSeparate: a lane skip behind a blocked nonce in the
+// same round as a main skip is counted for the lane too (follow-up 5).
+// Mutation caught: the lane sharing the main play's dedup.
+func TestLaneBlockedSkipSeparate(t *testing.T) {
+	t.Parallel()
+	h := newLaneHarness(t, 0, laneOpts{play: true})
+	h.revealerTx(transactionmock.WithBlockedNonceFunc(func() (uint64, string, bool) { return 4, "stuck", true }))
+	if !h.agent.skipBehindBlockedNonce(commit, ljRound) || !h.agent.laneSkipBehindBlockedNonce(commit, ljRound) {
+		t.Fatal("not skipped")
+	}
+	if got := gaugeValue(t, h.agent.metrics.SkippedBlockedNonce.WithLabelValues(commit.String())); got != 1 {
+		t.Fatalf("main skips %v, want 1", got)
+	}
+	if got := skips(t, h.lane, skipBlockedNonce); got != 1 {
+		t.Fatalf("lane blocked_nonce %v, want 1", got)
+	}
+	h.agent.laneSkipBehindBlockedNonce(commit, ljRound)
+	if got := skips(t, h.lane, skipBlockedNonce); got != 1 {
+		t.Fatalf("lane blocked_nonce %v after a second skip in the round, want 1", got)
+	}
+}
+
+// TestLaneSwitchAndCapLines: the lane logs once that it has nothing to do
+// from its until round on, and warns once when the watch block is capped
+// (follow-ups 1 and 2).
+func TestLaneSwitchAndCapLines(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		logs := &lockedBuffer{}
+		h := newLaneHarness(t, 1000*ljL+ljL/4, laneOpts{play: true, watch: 40})
+		h.agent.logger = log.NewLogger(t.Name(), log.WithSink(logs), log.WithVerbosity(log.VerbosityAll)).Build()
+		ctx, cancel := context.WithTimeout(context.Background(), 2*testBlockTime)
+		defer cancel()
+		h.agent.laneReveal(ctx, 1000)
+		h.agent.laneReveal(ctx, 1001)
+		if n := lines(logs, "join-early has nothing to do after round 999"); n != 1 {
+			t.Fatalf("switch line logged %d times\n%s", n, logs)
+		}
+		h2 := newLaneHarness(t, ljRound*ljL, laneOpts{play: true, watch: 40})
+		h2.agent.logger = h.agent.logger
+		h2.storeSample(ljRound, true)
+		h2.agent.laneCommit(commitPhaseCtx(t, h2, ljRound), ljRound)
+		if n := lines(logs, "redistribution-join-early-watch-blocks is above the largest answerable block"); n != 1 {
+			t.Fatalf("cap warning logged %d times\n%s", n, logs)
+		}
+	})
+}
+
+// TestLaneCommitBlockedSkipCounted: a lane commit skipped behind a blocked
+// nonce in a round where the main commit was already skipped is counted
+// for the lane (follow-up 5). Mutation caught: the lane commit using the
+// main play's skip.
+func TestLaneCommitBlockedSkipCounted(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		h := newLaneHarness(t, ljRound*ljL, laneOpts{play: true})
+		h.revealerTx(transactionmock.WithBlockedNonceFunc(func() (uint64, string, bool) { return 4, "stuck", true }))
+		h.agent.skipBehindBlockedNonce(commit, ljRound)
+		h.storeSample(ljRound, true)
+		h.logs.add(ljRound, common.Hash{7}, ljRound*ljL+1)
+		h.agent.laneCommit(commitPhaseCtx(t, h, ljRound), ljRound)
+		if n := h.log.count("commit:lane"); n != 0 {
+			t.Fatalf("lane committed behind a blocked nonce")
+		}
+		if got := skips(t, h.lane, skipBlockedNonce); got != 1 {
+			t.Fatalf("lane blocked_nonce %v, want 1", got)
+		}
+	})
+}
