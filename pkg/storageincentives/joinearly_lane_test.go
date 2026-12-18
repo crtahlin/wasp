@@ -1148,3 +1148,31 @@ func TestLaneFundsForBothPlays(t *testing.T) {
 		})
 	}
 }
+
+// TestLanePurgeAtBuild: building the lane purges leftover rounds at once,
+// so an old round does not build the lane again at the next start (spec
+// section 5). Mutation caught: no purge at build.
+func TestLanePurgeAtBuild(t *testing.T) {
+	t.Parallel()
+	h := newLaneHarness(t, 0, laneOpts{play: true})
+	h.state.SetCurrentEvent(reveal, 40)
+	st, err := NewJoinEarlyState(h.state, ljLaneAddr, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetCommitKey(5, []byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	st.SetHasRevealed(5)
+	l, err := NewJoinEarly(JoinEarlyOptions{Main: h.agent.revealer, Logs: h.logs, Overlay: swarm.RandAddress(t), Logger: log.Noop,
+		ForAddress: func(common.Address) redistribution.Contract { return h.other }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := l.state.CommitKey(5); ok {
+		t.Fatal("old revealed lane round 5 kept at build")
+	}
+	if rounds, err := JoinEarlyLiveRounds(h.state.stateStore, 0, 0); err != nil || len(rounds) != 0 {
+		t.Fatalf("stored lane rounds after the build's purge: %+v %v", rounds, err)
+	}
+}
