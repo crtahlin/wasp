@@ -188,10 +188,12 @@ func (t *transactionService) resetPendingAboveGap(ctx context.Context) error {
 		return err
 	}
 
+	// A failed delete fails the start, as a failed mark does: the entry
+	// would keep counting for the next nonce, and its replacement and log
+	// line would be wrong. The next start with the setting removes it.
 	for _, e := range removed {
 		if err := t.deletePending(e.hash); err != nil {
-			t.logger.Error(err, "transaction-reset-nonce-floor: removing a pending transaction failed", "tx", e.hash)
-			continue
+			return fmt.Errorf("transaction-reset-nonce-floor: remove pending transaction %s: %w", e.hash, err)
 		}
 		t.watchdog.settled(t, e.hash)
 	}

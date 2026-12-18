@@ -300,16 +300,25 @@ func (f *resetFixture) putFloor(v uint64) {
 // start builds the service, with or without the reset setting.
 func (f *resetFixture) start(reset bool) {
 	f.t.Helper()
+	if err := f.startErr(reset); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+// startErr is start that returns the service's start error.
+func (f *resetFixture) startErr(reset bool) error {
+	f.t.Helper()
 	f.monitor = &watchMonitor{}
 	svc, err := transaction.NewService(f.logger, f.sender, f.b, crypto.NewDefaultSigner(f.key), f.store, resetChainID, f.monitor, 0,
 		transaction.WithBlockTime(resetBlockTime), transaction.WithClock(f.clock.Now), transaction.WithoutWatchdog(),
 		transaction.WithResetNonceFloor(reset))
 	if err != nil {
-		f.t.Fatal(err)
+		return err
 	}
 	svc.SetLotteryContract(lotteryContract)
 	f.svc, f.closed = svc, false
 	f.t.Cleanup(func() { _ = svc.Close() })
+	return nil
 }
 
 // stop closes the service; every receipt wait it started has registered
@@ -781,6 +790,25 @@ func TestGapWarningWithoutReset(t *testing.T) {
 		}
 	})
 
+	// Entries at 8 and 9 with the endpoint's pending nonce at 8, as on a
+	// node whose endpoint does not hold its two latest transactions: the
+	// walk over the kept entries gives 10, nothing sits above a gap.
+	t.Run("contiguous entries above the pending nonce", func(t *testing.T) {
+		t.Parallel()
+		f := newResetFixture(t, nil)
+		f.b.setNonces(8, 8)
+		f.putFloor(8)
+		f.put(8, "first", gwei(3), gwei(1), true)
+		f.put(9, "second", gwei(3), gwei(1), true)
+		f.start(false)
+		if got := f.peekNonce(); got != 10 {
+			t.Fatalf("next nonce %d, want 10", got)
+		}
+		if n := f.logs.count(gapWarning); n != 0 {
+			t.Fatalf("%d gap warnings, want 0", n)
+		}
+	})
+
 	t.Run("the lag case of #934", func(t *testing.T) {
 		t.Parallel()
 		f := newResetFixture(t, nil)
@@ -886,6 +914,9 @@ func TestResetTransferPricing(t *testing.T) {
 					t.Fatalf("send at %d: nonce %d fee cap %v tip %v; want the suggested fees", n, st.Nonce, st.GasFeeCap, st.GasTipCap)
 				}
 			}
+			// the chain nonce reaches the transfer's nonce, not past it:
+			// the transfer is still remembered for the send at 13
+			f.b.setNonces(13, 8)
 			at13 := f.sendOne("at the transfer's nonce")
 			if at13.Nonce != 13 {
 				t.Fatalf("nonce %d, want 13", at13.Nonce)
@@ -932,5 +963,79 @@ func TestResetStartWarning(t *testing.T) {
 	f.restart(true)
 	if n := f.logs.count(resetSetWarning); n != 2 {
 		t.Fatalf("%d warnings after a second start with the setting, want 2", n)
+	}
+}
+
+// failingDeletes fails the deletion of pending entries.
+type failingDeletes struct{ storage.StateStorer }
+
+func (s failingDeletes) Delete(key string) error {
+	if strings.HasPrefix(key, "transaction_pending_") {
+		return errors.New("delete refused by the test")
+	}
+	return s.StateStorer.Delete(key)
+}
+
+// A pending entry the reset cannot delete fails the start: no transfer is
+// sent and no removal is logged, so nothing reports a removal that did
+// not happen (review of #985).
+func TestResetFailsTheStartWhenADeleteFails(t *testing.T) {
+	t.Parallel()
+	f := newResetFixture(t, func(s storage.StateStorer) storage.StateStorer { return failingDeletes{s} })
+	f.b.setNonces(8, 8)
+	claim := f.put(13, "claim win transaction", gwei(10), gwei(5), true)
+	f.b.know(claim)
+
+	if err := f.startErr(true); err == nil {
+		t.Fatal("the start succeeded although the pending entry could not be deleted")
+	}
+	if n := len(f.b.sends()); n != 0 {
+		t.Fatalf("%d sends, want 0", n)
+	}
+	if n := f.logs.count(removedLine); n != 0 {
+		t.Fatalf("%d removal lines, want 0", n)
+	}
+}
+
+// A pending entry whose record is marked, as a stop between the mark and
+// the delete leaves it, is never sent again by the watchdog (review of
+// #985).
+func TestWatchdogSkipsAMarkedEntry(t *testing.T) {
+	t.Parallel()
+	f := newResetFixture(t, nil)
+	f.b.setNonces(8, 8)
+	claim := f.put(13, "claim win transaction", gwei(10), gwei(5), true)
+	st := f.storedRaw(claim)
+	st.DroppedAtReset = true
+	if err := f.store.Put(transaction.StoredTransactionKey(claim), st); err != nil {
+		t.Fatal(err)
+	}
+	f.start(false)
+
+	f.clock.advanceBlocks(transaction.OverdueBlocks + 1)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	transaction.CheckPending(ctx, f.svc)
+	for _, tx := range f.b.sends() {
+		t.Errorf("the watchdog sent %s at nonce %d", tx.Hash(), tx.Nonce())
+	}
+}
+
+// keptPending, which reads the chain nonce when a pending entry exists,
+// forgets a transfer whose nonce the chain passed (review of #985).
+func TestResetTransferPrunedAtTheNextSend(t *testing.T) {
+	t.Parallel()
+	f, _ := observedCase(t, true)
+	f.start(true)
+	_ = f.sendOne("a pending entry, so the next send reads the chain nonce")
+
+	var v any
+	if err := f.store.Get(transaction.ResetTransfersKey, &v); err != nil {
+		t.Fatalf("the transfers key: %v", err)
+	}
+	f.b.setNonces(14, 14)
+	_ = f.peekNonce()
+	if err := f.store.Get(transaction.ResetTransfersKey, &v); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("the transfers key after the chain nonce passed it: %v, %v", v, err)
 	}
 }

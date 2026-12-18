@@ -240,6 +240,12 @@ func (t *transactionService) blockedCount() int {
 // definite answer and none accepted, blocked; anything else, try again at
 // the next check.
 func (t *transactionService) resendOverdue(ctx context.Context, e pendingEntry, age time.Duration, baseFee *big.Int) {
+	if e.stored.DroppedAtReset {
+		// marked by transaction-reset-nonce-floor, its entry left by a
+		// stop between the mark and the delete: never sent again (#985)
+		t.logger.Debug("watchdog: not sending a transaction removed by transaction-reset-nonce-floor", "tx", e.hash)
+		return
+	}
 	tx, err := t.signedTransaction(e.hash, e.stored)
 	if err != nil {
 		t.logger.Debug("watchdog: no signed bytes to send again", "tx", e.hash, "error", err)
