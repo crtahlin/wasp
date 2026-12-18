@@ -874,6 +874,10 @@ func NewBee(
 			return nil, fmt.Errorf("storage incentives state: %w", err)
 		}
 		owedRound, owed := redistributionState.OwedRound()
+		// redistribution-use-new-contract (#1001): its refusal is raised
+		// with the others after the early reveals
+		useNewAddr, useNewRefusal := useNewContract(o.JoinEarly, chainID)
+		newAddr, _ := newContractAddress(o.JoinEarly, chainID)
 		plan := planLottery(lotteryInputs{
 			pending:       pending,
 			profile:       *profile,
@@ -883,11 +887,17 @@ func NewBee(
 			havePersisted: havePersistedChain,
 			owedRound:     owedRound,
 			owed:          owed,
+			useNew:        useNewAddr,
 		})
 		pending = plan.refusal
 		redistributionContractAddress := plan.contract
 
-		redistributionContract = redistribution.New(swarmAddress, overlayEthAddress, logger, transactionService, redistributionContractAddress, abiutil.MustParseABI(chainCfg.RedistributionABI), contractGasLimit)
+		profileRedistributionABI := abiutil.MustParseABI(chainCfg.RedistributionABI)
+		redistributionABI := redistributionABIFor(redistributionContractAddress, newAddr, profileRedistributionABI)
+		redistributionContract = redistribution.New(swarmAddress, overlayEthAddress, logger, transactionService, redistributionContractAddress, redistributionABI, contractGasLimit)
+		if useNewAddr != (common.Address{}) && redistributionContractAddress == useNewAddr {
+			logger.Info("redistribution-use-new-contract: the storage lottery plays the new redistribution contract", "contract", useNewAddr)
+		}
 		// a transaction to this contract is a lottery transaction, never
 		// cancelled automatically (#819)
 		transactionService.SetLotteryContract(redistributionContractAddress)
@@ -897,8 +907,14 @@ func NewBee(
 		revealer.SetStartupRoundLength(plan.startupLength)
 		revealer.SetChain(plan.persist)
 		revealer.SetCancelAtRemainingBlocks(profile.StorageIncentives.CancelAtRemainingBlocks)
+		// a round committed before this start to another contract than the
+		// one played now is revealed there (#1001): after a restart into or
+		// out of redistribution-use-new-contract
+		routeEarlierRounds(revealer, redistributionContractAddress, earlierRecord(persistedChain.RedistributionAddress, havePersistedChain, chainCfg.RedistributionAddress), func(a common.Address) redistribution.Contract {
+			return redistribution.New(swarmAddress, overlayEthAddress, logger, transactionService, a, redistributionABIFor(a, newAddr, profileRedistributionABI), contractGasLimit)
+		})
 		roundTracker = newRoundTracker(logger, profile.StorageIncentives, plan.roundLength, chainBackend, blockTime, o.BlockSyncInterval, revealer,
-			redistribution.NewRoundReader(transactionService, redistributionContractAddress, abiutil.MustParseABI(chainCfg.RedistributionABI), profile.Contracts.StoragePriceOracle), checkFailures)
+			redistribution.NewRoundReader(transactionService, redistributionContractAddress, redistributionABI, profile.Contracts.StoragePriceOracle), checkFailures)
 		revealer.UseRoundTracker(roundTracker)
 		revealer.UseBlockOrder(storageincentives.NewBlockOrder(storageincentives.BlockOrderOptions{
 			Store:     stateStore,
@@ -933,6 +949,7 @@ func NewBee(
 		} else {
 			revealer = nil
 		}
+		pending = errors.Join(pending, useNewRefusal)
 
 		// Checks 4 and 6 at start (spec section 5.3), after the early
 		// reveal has started, as every start refusal: a stated length must
@@ -2484,6 +2501,10 @@ type lotteryInputs struct {
 	// owed.
 	owedRound uint64
 	owed      bool
+	// useNew is the new redistribution contract the main play uses from
+	// this start (redistribution-use-new-contract, #1001); zero for the
+	// configured one.
+	useNew common.Address
 }
 
 // postageAheadOfHeadError is the start-up refusal when the stored postage
@@ -2563,6 +2584,10 @@ func planLottery(in lotteryInputs) lotteryPlan {
 
 	cfg, _ := in.profile.ChainConfig(in.chainID)
 	p.contract = revealerContractAddress(refused, cfg, in.fallback, in.chainID, in.persisted, in.havePersisted)
+	// a refused start keeps the contract an owed reveal goes to
+	if !refused && in.useNew != (common.Address{}) {
+		p.contract = in.useNew
+	}
 	p.persist = storageincentives.ChainState{
 		RoundLength:           p.roundLength,
 		ChainID:               in.chainID,

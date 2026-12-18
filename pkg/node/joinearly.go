@@ -30,6 +30,9 @@ type JoinEarlyOptions struct {
 	PrecedenceRounds uint64
 	OverrideAddress  string
 	OverrideUntil    uint64
+	// UseNewContract is redistribution-use-new-contract: the main play
+	// plays the new contract from this start.
+	UseNewContract bool
 }
 
 // joinEarlyInputs is what startJoinEarly needs from NewBee.
@@ -91,6 +94,9 @@ func (b *Bee) startJoinEarly(in joinEarlyInputs) (*storageincentives.JoinEarly, 
 
 	play := o.Enabled && refusal == nil && chainOK
 	switch {
+	case play && lane.Address == in.mainAddr && o.UseNewContract:
+		in.logger.Info("join-early: the main play plays the new contract (redistribution-use-new-contract); the lane stays off", "address", lane.Address)
+		play = false
 	case play && lane.Address == in.mainAddr:
 		in.logger.Warning("join-early: the main play's redistribution contract is the early-live contract; the lane stays off", "address", lane.Address)
 		play = false

@@ -437,6 +437,7 @@ func buildBeeNode(ctx context.Context, c *command, cmd *cobra.Command, logger lo
 		PrecedenceRounds: c.config.GetUint64(optionNameJoinEarlyPrecedenceRounds),
 		OverrideAddress:  c.config.GetString(optionNameJoinEarlyContractAddress),
 		OverrideUntil:    c.config.GetUint64(optionNameJoinEarlyUntilRound),
+		UseNewContract:   c.config.GetBool(optionNameUseNewContract),
 	}
 
 	b, err := node.NewBee(ctx, c.config.GetString(optionNameP2PAddr), signerConfig.publicKey, signerConfig.signer, networkID, logger, signerConfig.libp2pPrivateKey, signerConfig.pssPrivateKey, signerConfig.session, nodeOptions)

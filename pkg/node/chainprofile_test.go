@@ -165,7 +165,13 @@ func TestNewBeeReadsProfileKeys(t *testing.T) {
 		"storageincentives.NewRevealer(redistributionState, redistributionContract, transactionService, chainBackend, blockTime, plan.roundLength, logger)",
 		"revealer.SetCancelAtRemainingBlocks(profile.StorageIncentives.CancelAtRemainingBlocks)",
 		"roundTracker = newRoundTracker(logger, profile.StorageIncentives, plan.roundLength, chainBackend, blockTime, o.BlockSyncInterval, revealer,",
-		"redistribution.NewRoundReader(transactionService, redistributionContractAddress, abiutil.MustParseABI(chainCfg.RedistributionABI), profile.Contracts.StoragePriceOracle)",
+		"redistribution.NewRoundReader(transactionService, redistributionContractAddress, redistributionABI, profile.Contracts.StoragePriceOracle)",
+		// #1001: redistribution-use-new-contract, its refusal raised with
+		// the others, and the routing of rounds committed before the start
+		"useNewAddr, useNewRefusal := useNewContract(o.JoinEarly, chainID)",
+		"useNew: useNewAddr,",
+		"pending = errors.Join(pending, useNewRefusal)",
+		"routeEarlierRounds(revealer, redistributionContractAddress, earlierRecord(persistedChain.RedistributionAddress, havePersistedChain, chainCfg.RedistributionAddress),",
 		"revealer.UseRoundTracker(roundTracker)",
 		"if pending == nil && !profile.StorageIncentives.Auto {",
 		"pending = roundTracker.CheckAtStart(cctx)",

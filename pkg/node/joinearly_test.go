@@ -6,6 +6,8 @@ package node
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -13,12 +15,14 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethersphere/bee/v2/pkg/chainprofile"
 	"github.com/ethersphere/bee/v2/pkg/log"
 	erc20mock "github.com/ethersphere/bee/v2/pkg/settlement/swap/erc20/mock"
 	"github.com/ethersphere/bee/v2/pkg/statestore/mock"
 	"github.com/ethersphere/bee/v2/pkg/storage"
 	"github.com/ethersphere/bee/v2/pkg/storageincentives"
 	"github.com/ethersphere/bee/v2/pkg/storageincentives/joinearly"
+	"github.com/ethersphere/bee/v2/pkg/storageincentives/redistribution"
 	"github.com/ethersphere/bee/v2/pkg/swarm"
 	"github.com/ethersphere/bee/v2/pkg/transaction/backendmock"
 	transactionmock "github.com/ethersphere/bee/v2/pkg/transaction/mock"
@@ -176,6 +180,18 @@ func TestSettingOffNoLane(t *testing.T) {
 		if b.revealGuard != revealGuard(main) || logs.n != 0 {
 			t.Fatalf("chain %d: guard changed or %d log reads", chainID, logs.n)
 		}
+		// redistribution-use-new-contract off: no new contract, no
+		// refusal, and with the record on the played contract no
+		// earlier-contract routing
+		if addr, err := useNewContract(JoinEarlyOptions{PrecedenceRounds: 4}, chainID); addr != (common.Address{}) || err != nil {
+			t.Fatalf("chain %d: use-new-contract off gives %s, %v", chainID, addr, err)
+		}
+		if routeEarlierRounds(main, oldMainnetAddr, earlierRecord(oldMainnetAddr, true, oldMainnetAddr), nil) {
+			t.Fatalf("chain %d: earlier-contract routing set up with the setting off", chainID)
+		}
+		if _, elsewhere := main.Elsewhere(owedLaneRound); elsewhere {
+			t.Fatalf("chain %d: a round routed elsewhere with the setting off", chainID)
+		}
 	}
 }
 
@@ -219,5 +235,123 @@ func TestJoinEarlyClaimOnlyAfterRestart(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestUseNewContract: redistribution-use-new-contract resolves to the
+// compiled-in new contract on chain 100 and to the test override on a test
+// chain, and is refused on any other chain or with an override on chain
+// 100 (#1001). Mutations caught: accepting it on Sepolia or on a test
+// chain without the override; ignoring the override.
+func TestUseNewContract(t *testing.T) {
+	t.Parallel()
+	override := "0x2524f04d30f8B3e78927FBbF4bCd32a5ce1F6a5C"
+	for _, tc := range []struct {
+		name    string
+		o       JoinEarlyOptions
+		chainID int64
+		want    common.Address
+		refused bool
+	}{
+		{name: "off", o: JoinEarlyOptions{}, chainID: 100},
+		{name: "off on any chain", o: JoinEarlyOptions{}, chainID: 5},
+		{name: "mainnet", o: JoinEarlyOptions{UseNewContract: true}, chainID: 100, want: joinearly.MainnetAddress},
+		{name: "sepolia", o: JoinEarlyOptions{UseNewContract: true}, chainID: 11155111, refused: true},
+		{name: "test chain without override", o: JoinEarlyOptions{UseNewContract: true}, chainID: 12345, refused: true},
+		{name: "test chain with override", o: JoinEarlyOptions{UseNewContract: true, OverrideAddress: override, OverrideUntil: 50}, chainID: 12345, want: common.HexToAddress(override)},
+		{name: "override on mainnet", o: JoinEarlyOptions{UseNewContract: true, OverrideAddress: override, OverrideUntil: 50}, chainID: 100, refused: true},
+		{name: "bad override", o: JoinEarlyOptions{UseNewContract: true, OverrideAddress: "0x12", OverrideUntil: 50}, chainID: 12345, refused: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := useNewContract(tc.o, tc.chainID)
+			if (err != nil) != tc.refused {
+				t.Fatalf("refusal %v, want refused %v", err, tc.refused)
+			}
+			if err != nil && !strings.Contains(err.Error(), "redistribution-use-new-contract") {
+				t.Fatalf("refusal does not name the setting: %v", err)
+			}
+			if got != tc.want {
+				t.Fatalf("address %s, want %s", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestPlanLotteryUseNew: with the setting resolved, the main play's
+// contract and the persisted record become the new contract; a refused
+// start keeps the persisted contract, where an owed reveal goes; and a
+// persisted record that names the other contract on the same chain is no
+// refusal and keeps the early reveal (#1001). Mutations caught: switching
+// on a refused start; refusing on an address change.
+func TestPlanLotteryUseNew(t *testing.T) {
+	t.Parallel()
+	local := chainprofile.Gnosis()
+	local.ChainID = 12345
+	local.Contracts.Redistribution = common.HexToAddress("0x8000000000000000000000000000000000000001")
+	newAddr := common.HexToAddress("0x8000000000000000000000000000000000000009")
+	persisted := storageincentives.ChainState{RoundLength: 152, ChainID: 12345, RedistributionAddress: local.Contracts.Redistribution}
+
+	p := planLottery(lotteryInputs{profile: local, chainID: 12345, persisted: persisted, havePersisted: true, owedRound: 9, owed: true, useNew: newAddr})
+	if p.refusal != nil || !p.startEarlyReveal {
+		t.Fatalf("refusal %v, early reveal %v", p.refusal, p.startEarlyReveal)
+	}
+	if p.contract != newAddr || p.persist.RedistributionAddress != newAddr {
+		t.Fatalf("contract %s, persist %s; want the new contract", p.contract, p.persist.RedistributionAddress)
+	}
+
+	refused := planLottery(lotteryInputs{pending: errors.New("bogus"), profile: local, chainID: 12345, persisted: persisted, havePersisted: true, owedRound: 9, owed: true, useNew: newAddr})
+	if refused.contract != local.Contracts.Redistribution || !refused.startEarlyReveal {
+		t.Fatalf("refused start: contract %s, early reveal %v; want the persisted contract", refused.contract, refused.startEarlyReveal)
+	}
+
+	// back to off with the record on the new contract: the configured
+	// contract is played, and the record differs, so the earlier-contract
+	// routing is set up in NewBee (earlierRecord)
+	back := storageincentives.ChainState{RoundLength: 152, ChainID: 12345, RedistributionAddress: newAddr}
+	off := planLottery(lotteryInputs{profile: local, chainID: 12345, persisted: back, havePersisted: true, owedRound: 9, owed: true})
+	if off.refusal != nil || !off.startEarlyReveal || off.contract != local.Contracts.Redistribution {
+		t.Fatalf("off again: refusal %v, early reveal %v, contract %s", off.refusal, off.startEarlyReveal, off.contract)
+	}
+	if r := earlierRecord(back.RedistributionAddress, true, local.Contracts.Redistribution); r != newAddr {
+		t.Fatalf("earlier record %s, want the persisted new contract", r)
+	}
+	if r := earlierRecord(common.Address{}, false, local.Contracts.Redistribution); r != local.Contracts.Redistribution {
+		t.Fatalf("nothing persisted: earlier record %s, want the configured contract", r)
+	}
+}
+
+// TestRouteEarlierRounds: the routing is set up exactly when the record
+// names another contract than the one played, in either direction, so a
+// node that never changes the setting runs as before (#1001). Mutations
+// caught: never routing; always routing.
+func TestRouteEarlierRounds(t *testing.T) {
+	t.Parallel()
+	oldAddr, newAddr := common.HexToAddress("0x01"), common.HexToAddress("0x02")
+	state, err := storageincentives.NewRedistributionState(log.Noop, common.Address{}, mock.NewStateStore(), erc20mock.New(), transactionmock.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := state.SetCommitKey(7, []byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	build := func(common.Address) redistribution.Contract { return nil }
+	for _, tc := range []struct {
+		name             string
+		contract, record common.Address
+		want             bool
+	}{
+		{"unchanged", oldAddr, oldAddr, false},
+		{"turned on", newAddr, oldAddr, true},
+		{"turned off", oldAddr, newAddr, true},
+	} {
+		rv := storageincentives.NewRevealer(state, nil, transactionmock.New(), backendmock.New(), func() time.Duration { return time.Second }, 152, log.Noop)
+		if got := routeEarlierRounds(rv, tc.contract, tc.record, build); got != tc.want {
+			t.Fatalf("%s: routed %v, want %v", tc.name, got, tc.want)
+		}
+		if _, elsewhere := rv.Elsewhere(7); elsewhere != tc.want {
+			t.Fatalf("%s: elsewhere %v", tc.name, elsewhere)
+		}
+		_ = rv.Close()
 	}
 }

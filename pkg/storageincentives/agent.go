@@ -484,7 +484,10 @@ func (a *Agent) handleCommit(ctx context.Context, round uint64) error {
 		if !a.mayCommit(ctx, round) {
 			return nil
 		}
-		anchor, res := a.readRoundAnchor(ctx, round)
+		// read on the contract the key's commit went to, which after a
+		// restart into redistribution-use-new-contract may be the other
+		// one (#1001)
+		anchor, res := a.readRoundAnchorOn(ctx, a.revealer.revealContract(round), round)
 		if res != anchorRead {
 			return nil
 		}
@@ -892,6 +895,14 @@ func (a *Agent) handleClaim(ctx context.Context, round uint64) error {
 	hasRevealed := a.state.HasRevealed(round) || a.revealer.listedRevealMined(ctx, round)
 	if !hasRevealed {
 		// When there was no reveal in same round, phase is skipped
+		return nil
+	}
+
+	// a round committed to the other redistribution contract before a
+	// restart that switched contracts (redistribution-use-new-contract,
+	// #1001): the reveal went there, the claim is skipped
+	if addr, elsewhere := a.revealer.Elsewhere(round); elsewhere {
+		a.logger.Info("not claiming: the round was committed to the other redistribution contract before this start", "round", round, "contract", addr)
 		return nil
 	}
 

@@ -384,6 +384,16 @@
 # redistribution-join-early-contract-address: ""
 # redistribution-join-early-until-round: 0
 
+## play the storage lottery on the new Redistribution contract from this
+## start, instead of the current one (default false; #1001). Chain 100, or a
+## test chain with the two join-early overrides above; refused on any other
+## chain. A reveal owed from before the start goes to the contract its commit
+## went to (the stored commit transaction's target, else the persisted
+## chain record), and that round's claim is skipped; turning it off again
+## works the same way. Change it only by a restart. Removed when the
+## per-round contract switch (#947) lands.
+# redistribution-use-new-contract: false
+
 ## wait, on a stop, for a pending storage-lottery reveal (default true).
 ##
 ## A node that committed in a round and is stopped before it reveals is
