@@ -81,8 +81,10 @@ type laneFakeContract struct {
 	playErr  error
 	playHang bool
 	winHang  chan struct{}
-	salt     []byte
-	winner   bool
+	// anchorErr fails RoundAnchorAt and RoundAnchorAtElsewhere.
+	anchorErr error
+	salt      []byte
+	winner    bool
 	// round answers CurrentRound; nil fails it.
 	round     func() uint64
 	commitAt  []uint64 // blocks the commits were sent at
@@ -154,10 +156,16 @@ func (c *laneFakeContract) CurrentRound(context.Context) (uint64, error) {
 }
 
 func (c *laneFakeContract) RoundAnchorAt(ctx context.Context, _ uint64) ([]byte, error) {
+	if c.anchorErr != nil {
+		return nil, c.anchorErr
+	}
 	return c.ReserveSalt(ctx)
 }
 
 func (c *laneFakeContract) RoundAnchorAtElsewhere(ctx context.Context, _ uint64) ([]byte, error) {
+	if c.anchorErr != nil {
+		return nil, c.anchorErr
+	}
 	return c.ReserveSalt(ctx)
 }
 
@@ -169,10 +177,23 @@ func (c *laneFakeContract) commits() []uint64 {
 	return append([]uint64(nil), c.commitAt...)
 }
 
-// fakeLogs answers eth_getLogs with Committed events.
+// fakeEvent is a Committed event, or a Revealed one when reveal is set.
+type fakeEvent struct {
+	joinearly.CommitEvent
+	reveal bool
+}
+
+func (e fakeEvent) topic() common.Hash {
+	if e.reveal {
+		return joinearly.RevealedTopic
+	}
+	return joinearly.CommittedTopic
+}
+
+// fakeLogs answers eth_getLogs with Committed and Revealed events.
 type fakeLogs struct {
 	mu    sync.Mutex
-	evs   []joinearly.CommitEvent
+	evs   []fakeEvent
 	err   error
 	calls int
 }
@@ -180,7 +201,13 @@ type fakeLogs struct {
 func (f *fakeLogs) add(round uint64, overlay common.Hash, block uint64) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.evs = append(f.evs, joinearly.CommitEvent{Round: round, Overlay: overlay, Block: block})
+	f.evs = append(f.evs, fakeEvent{CommitEvent: joinearly.CommitEvent{Round: round, Overlay: overlay, Block: block}})
+}
+
+func (f *fakeLogs) addReveal(round uint64, overlay common.Hash, block uint64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.evs = append(f.evs, fakeEvent{CommitEvent: joinearly.CommitEvent{Round: round, Overlay: overlay, Block: block}, reveal: true})
 }
 
 func (f *fakeLogs) FilterLogs(_ context.Context, q ethereum.FilterQuery) ([]types.Log, error) {
@@ -192,13 +219,17 @@ func (f *fakeLogs) FilterLogs(_ context.Context, q ethereum.FilterQuery) ([]type
 	}
 	var out []types.Log
 	for _, ev := range f.evs {
-		if ev.Block < q.FromBlock.Uint64() || ev.Block > q.ToBlock.Uint64() {
+		if ev.Block < q.FromBlock.Uint64() || ev.Block > q.ToBlock.Uint64() || ev.topic() != q.Topics[0][0] {
 			continue
 		}
-		data := make([]byte, 96)
+		size := 96
+		if ev.reveal {
+			size = 192
+		}
+		data := make([]byte, size)
 		new(big.Int).SetUint64(ev.Round).FillBytes(data[:32])
 		copy(data[32:64], ev.Overlay[:])
-		out = append(out, types.Log{Address: q.Addresses[0], Topics: []common.Hash{joinearly.CommittedTopic}, Data: data, BlockNumber: ev.Block})
+		out = append(out, types.Log{Address: q.Addresses[0], Topics: []common.Hash{ev.topic()}, Data: data, BlockNumber: ev.Block})
 	}
 	return out, nil
 }
@@ -252,6 +283,7 @@ type laneOpts struct {
 	play       bool
 	reserve    []resmock.Option
 	watch      uint64      // the watch-blocks setting; 0 is ljWatch
+	order      *BlockOrder // a real block order check on the main Revealer
 	balance    *big.Int    // the node's balance; nil is plenty
 	noLane     bool        // the lane has no compiled-in address (Sepolia, refused)
 	chain      *ChainState // set on the main Revealer before the lane is built
@@ -291,6 +323,9 @@ func newLaneHarness(t *testing.T, block uint64, o laneOpts) *laneHarness {
 	if o.chain != nil {
 		rv.SetChain(*o.chain)
 	}
+	if o.order != nil {
+		rv.UseBlockOrder(o.order)
+	}
 	overlay := swarm.RandAddress(t)
 	h.own = common.BytesToHash(overlay.Bytes())
 	watch := o.watch
@@ -327,8 +362,9 @@ func newLaneHarness(t *testing.T, block uint64, o laneOpts) *laneHarness {
 // storeSample stores a lane sample for commit round r, marked or not.
 func (h *laneHarness) storeSample(r uint64, marked bool) {
 	h.lane.state.SetSampleData(r-1, SampleData{Anchor1: []byte{9}, ReserveSampleHash: swarm.NewAddress(make([]byte, swarm.HashSize)), StorageRadius: 1}, 0)
-	if marked {
-		h.lane.mark(r - 1)
+	if !marked {
+		// as a sample loaded from the store at start (#933's unchecked)
+		h.lane.state.markUnchecked()
 	}
 }
 
@@ -752,44 +788,101 @@ func (h *laneHarness) revealerTx(opts ...transactionmock.Option) {
 	h.lane.revealer.txService = svc
 }
 
-// TestLaneAnchorCheck: an unmarked lane sample with another anchor sends
-// no commit; a matching unmarked one commits; a marked one makes no anchor
-// read (spec section 5). Mutations caught: skipping the comparison;
-// committing after a failed read.
+// TestLaneAnchorCheck: the lane runs #984's anchor check before every
+// lane commit, on the new contract: another anchor drops the sample and
+// sends no commit; the same anchor commits; a failed read commits a sample
+// this run took, and not an unchecked one, also after a forward jump of
+// the shared block order (spec section 5). Mutations caught: skipping the
+// comparison; committing an unchecked sample whose anchor was not read; not
+// registering the lane state on the block order.
 func TestLaneAnchorCheck(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		name    string
-		marked  bool
-		salt    []byte
-		commits int
-		reads   int
+		name      string
+		unchecked bool
+		jump      bool
+		salt      []byte
+		readErr   bool
+		commits   int
+		reason    string
 	}{
-		{"unmarked, other anchor", false, []byte{8}, 0, 1},
-		{"unmarked, same anchor", false, []byte{9}, 1, 1},
-		{"marked", true, []byte{8}, 1, 0},
+		{"other anchor", false, false, []byte{8}, false, 0, skipAnchorMismatch},
+		{"same anchor", false, false, []byte{9}, false, 1, ""},
+		{"read fails, sample of this run", false, false, []byte{9}, true, 1, ""},
+		{"read fails, unchecked sample", true, false, []byte{9}, true, 0, skipAnchorUnverified},
+		{"read fails after a forward jump", false, true, []byte{9}, true, 0, skipAnchorUnverified},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
-				h := newLaneHarness(t, ljRound*ljL, laneOpts{play: true})
+				clock := newFakeClock()
+				o := laneOpts{play: true}
+				if tc.jump {
+					o.order = newTestBlockOrder(mock.NewStateStore(), clock)
+				}
+				h := newLaneHarness(t, ljRound*ljL, o)
 				h.laneC.salt = tc.salt
-				h.storeSample(ljRound, tc.marked)
+				if tc.readErr {
+					h.laneC.anchorErr = errors.New("rpc down")
+				}
+				h.storeSample(ljRound, !tc.unchecked)
+				if tc.jump {
+					o.order.Observe(1000)
+					clock.advance(5 * time.Second)
+					o.order.Observe(1000 + 10*boLength)
+					if !h.lane.state.sampleUnchecked(ljRound - 1) {
+						t.Fatal("a forward jump did not make the lane sample unchecked")
+					}
+				}
 				h.logs.add(ljRound, common.Hash{7}, ljRound*ljL+1)
 				h.agent.laneCommit(commitPhaseCtx(t, h, ljRound), ljRound)
 				if n := h.log.count("commit:lane"); n != tc.commits {
 					t.Fatalf("%d lane commits, want %d", n, tc.commits)
 				}
-				if n := h.log.count("salt:lane"); n != tc.reads {
-					t.Fatalf("%d anchor reads, want %d", n, tc.reads)
+				if tc.reason != "" {
+					if got := skips(t, h.lane, tc.reason); got != 1 {
+						t.Fatalf("%s %v, want 1", tc.reason, got)
+					}
 				}
-				if tc.commits == 0 {
-					if got := skips(t, h.lane, skipAnchorMismatch); got != 1 {
-						t.Fatalf("anchor_mismatch %v, want 1", got)
+				if tc.reason == skipAnchorMismatch {
+					if _, ok := h.lane.state.SampleData(ljRound - 1); ok {
+						t.Fatal("the stale lane sample was kept")
 					}
 				}
 			})
 		})
+	}
+}
+
+// TestLaneStepBackStartsBothReveals: a step back of the shared block order
+// starts the main and the lane Revealer's reveal across it, and makes the
+// lane's samples and keys unchecked (spec section 5). Mutation caught: the
+// lane not registered on the block order.
+func TestLaneStepBackStartsBothReveals(t *testing.T) {
+	t.Parallel()
+	clock := newFakeClock()
+	order := newTestBlockOrder(mock.NewStateStore(), clock)
+	h := newLaneHarness(t, 0, laneOpts{play: true, order: order})
+	if err := h.state.SetCommitKey(ljRound, []byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.lane.state.SetCommitKey(ljRound, []byte{2}); err != nil {
+		t.Fatal(err)
+	}
+	h.storeSample(ljRound, true)
+	observeHeads(order, clock, 10_000, 10_005, 10_010)
+	clock.advance(5 * time.Second)
+	order.Observe(10_010 - stepBackBlocks - 10)
+	running := func(r *Revealer) bool {
+		r.stepBackMu.Lock()
+		defer r.stepBackMu.Unlock()
+		return r.stepBackRunning
+	}
+	if !running(h.agent.revealer) || !running(h.lane.revealer) {
+		t.Fatalf("step-back reveals: main %v, lane %v; want both", running(h.agent.revealer), running(h.lane.revealer))
+	}
+	if !h.lane.state.sampleUnchecked(ljRound-1) || !h.lane.state.keyUnchecked(ljRound) {
+		t.Fatal("the lane's sample and key were not made unchecked by the step back")
 	}
 }
 
@@ -1013,6 +1106,8 @@ func TestClaimOrderBothWon(t *testing.T) {
 		sample := storer.RandSample(t, []byte{9})
 		h.lane.state.SetSampleData(ljRound-1, SampleData{Anchor1: []byte{9}, ReserveSampleItems: sample.Items, StorageRadius: 1}, 0)
 		h.laneC.winner = true
+		// another overlay revealed in the round, deep enough
+		h.logs.addReveal(ljRound, common.Hash{7}, ljRound*ljL+ljL/4+1)
 		return h
 	}
 	t.Run("lane claim mined", func(t *testing.T) {
@@ -1174,5 +1269,51 @@ func TestLanePurgeAtBuild(t *testing.T) {
 	}
 	if rounds, err := JoinEarlyLiveRounds(h.state.stateStore, 0, 0); err != nil || len(rounds) != 0 {
 		t.Fatalf("stored lane rounds after the build's purge: %+v %v", rounds, err)
+	}
+}
+
+// TestLaneClaimNeedsAnotherRevealer: a won lane round is claimed only when
+// another overlay revealed on the new contract in the round, 2 blocks
+// deep; alone there, the lane does not claim and the main claim is not
+// held (spec section 7). Mutations caught: claiming as the sole revealer;
+// counting the own overlay's reveal; ignoring the depth.
+func TestLaneClaimNeedsAnotherRevealer(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		reveal func(h *laneHarness)
+		claims int
+	}{
+		{"no other reveal", func(*laneHarness) {}, 0},
+		{"only the own overlay", func(h *laneHarness) { h.logs.addReveal(ljRound, h.own, ljRound*ljL+ljL/4+1) }, 0},
+		{"another overlay", func(h *laneHarness) { h.logs.addReveal(ljRound, common.Hash{7}, ljRound*ljL+ljL/4+1) }, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				h := newLaneHarness(t, ljRound*ljL+ljL/2, laneOpts{play: true})
+				h.agent.batchExpirer = noExpire{}
+				if err := h.lane.state.SetCommitKey(ljRound, []byte{1}); err != nil {
+					t.Fatal(err)
+				}
+				h.lane.state.SetHasRevealed(ljRound)
+				sample := storer.RandSample(t, []byte{9})
+				h.lane.state.SetSampleData(ljRound-1, SampleData{Anchor1: []byte{9}, ReserveSampleItems: sample.Items, StorageRadius: 1}, 0)
+				h.laneC.winner = true
+				tc.reveal(h)
+				h.agent.laneClaim(context.Background(), ljRound)
+				if n := h.log.count("claim:lane"); n != tc.claims {
+					t.Fatalf("%d lane claims, want %d", n, tc.claims)
+				}
+				if tc.claims == 0 {
+					if got := gaugeValue(t, h.lane.metrics.ClaimSkippedSoleRevealer); got != 1 {
+						t.Fatalf("claim_skipped_sole_revealer %v, want 1", got)
+					}
+					if h.agent.beforeMainClaim(context.Background(), ljRound) {
+						t.Fatal("main claim held although the lane did not claim")
+					}
+				}
+			})
+		})
 	}
 }

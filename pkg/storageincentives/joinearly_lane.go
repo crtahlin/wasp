@@ -48,14 +48,15 @@ const secondSampleMarginBlocks = 4
 
 // Skip reasons of early_contract_skips_total.
 const (
-	skipNotSelected     = "not_selected"
-	skipNoOtherCommit   = "no_other_commit"
-	skipWatchWindowOver = "watch_window_over"
-	skipRPCError        = "rpc_error"
-	skipDidNotFit       = "sample_did_not_fit"
-	skipSampleLate      = "sample_late"
-	skipCheckFailed     = "check_failed"
-	skipAnchorMismatch  = "anchor_mismatch"
+	skipNotSelected      = "not_selected"
+	skipNoOtherCommit    = "no_other_commit"
+	skipWatchWindowOver  = "watch_window_over"
+	skipRPCError         = "rpc_error"
+	skipDidNotFit        = "sample_did_not_fit"
+	skipSampleLate       = "sample_late"
+	skipCheckFailed      = "check_failed"
+	skipAnchorMismatch   = "anchor_mismatch"
+	skipAnchorUnverified = "anchor_unverified"
 )
 
 // LogFilterer reads chain logs.
@@ -105,7 +106,6 @@ type JoinEarly struct {
 	mu         sync.Mutex
 	evidence   map[uint64]map[common.Hash]struct{} // round: other overlays seen
 	backfilled bool
-	marked     map[uint64]struct{} // sample rounds this process stored
 	pending    map[uint64]struct{} // commit rounds whose lane sample may come
 	committing map[uint64]struct{} // commit rounds with a lane commit loop
 	claims     map[uint64]*laneClaim
@@ -153,7 +153,6 @@ func NewJoinEarly(o JoinEarlyOptions) (*JoinEarly, error) {
 		logger:     o.Logger.WithName("joinearly").Register(),
 		metrics:    newJoinEarlyMetrics(),
 		evidence:   make(map[uint64]map[common.Hash]struct{}),
-		marked:     make(map[uint64]struct{}),
 		pending:    make(map[uint64]struct{}),
 		committing: make(map[uint64]struct{}),
 		claims:     make(map[uint64]*laneClaim),
@@ -161,6 +160,12 @@ func NewJoinEarly(o JoinEarlyOptions) (*JoinEarly, error) {
 	}
 	l.revealer = o.Main.NewSibling(state, o.Contract, l.logger)
 	l.revealer.SetRevealTarget(l.contractFor)
+	// the shared block order: a step back starts the lane's reveal across
+	// it too, and a step back or forward jump makes the lane's samples and
+	// keys unchecked, as #984 does for the main state (spec section 5)
+	l.revealer.order.setOnStepBack(l.revealer.startStepBackReveal)
+	l.revealer.order.setOnStepBack(state.markUnchecked)
+	l.revealer.order.setOnJump(state.markUnchecked)
 	// leftover rounds no longer owed go now, so they do not build the lane
 	// again at the next start (spec section 5)
 	state.purgeStaleRoundData(l.revealer.stillOwed)
@@ -210,20 +215,6 @@ func (l *JoinEarly) contractFor(round uint64) redistribution.Contract {
 	c := l.forAddress(addr)
 	l.others[addr] = c
 	return c
-}
-
-// mark records that this process stored the sample of a round.
-func (l *JoinEarly) mark(round uint64) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.marked[round] = struct{}{}
-}
-
-func (l *JoinEarly) isMarked(round uint64) bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	_, ok := l.marked[round]
-	return ok
 }
 
 func (l *JoinEarly) setPending(r uint64, on bool) {
@@ -314,6 +305,29 @@ func (l *JoinEarly) readCommits(ctx context.Context, from, to uint64) ([]joinear
 	return evs, nil
 }
 
+// readReveals reads the new contract's Revealed events in [from, to].
+func (l *JoinEarly) readReveals(ctx context.Context, from, to uint64) ([]joinearly.CommitEvent, error) {
+	logs, err := l.logs.FilterLogs(ctx, ethereum.FilterQuery{
+		FromBlock: new(big.Int).SetUint64(from),
+		ToBlock:   new(big.Int).SetUint64(to),
+		Addresses: []common.Address{l.lane.Address},
+		Topics:    [][]common.Hash{{joinearly.RevealedTopic}},
+	})
+	if err != nil {
+		return nil, err
+	}
+	evs := make([]joinearly.CommitEvent, 0, len(logs))
+	for _, lg := range logs {
+		if lg.Removed {
+			continue
+		}
+		if ev, err := joinearly.DecodeRevealed(lg); err == nil {
+			evs = append(evs, ev)
+		}
+	}
+	return evs, nil
+}
+
 // recordEvidence stores, for each round of [fromRound, toRound], the other
 // overlays that committed in it, and updates the overlays-seen gauge.
 func (l *JoinEarly) recordEvidence(evs []joinearly.CommitEvent, fromRound, toRound uint64) {
@@ -371,6 +385,9 @@ type joinEarlyMetrics struct {
 	OldSkipped   prometheus.Counter
 	OverlaysSeen prometheus.Gauge
 	ReadErrors   *prometheus.CounterVec
+	// ClaimSkippedSoleRevealer counts won lane rounds not claimed because
+	// no other overlay revealed on the new contract in the round.
+	ClaimSkippedSoleRevealer prometheus.Counter
 }
 
 func newJoinEarlyMetrics() joinEarlyMetrics {
@@ -412,6 +429,12 @@ func newJoinEarlyMetrics() joinEarlyMetrics {
 			Name:      "early_contract_read_errors_total",
 			Help:      "Failed reads of the early-live contract's Committed events, by read (round, watch, backfill; wasp #1001).",
 		}, []string{"read"}),
+		ClaimSkippedSoleRevealer: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: m.Namespace,
+			Subsystem: subsystem,
+			Name:      "early_contract_claim_skipped_sole_revealer_total",
+			Help:      "Won rounds on the early-live contract not claimed because no other overlay revealed there in the round; the reveal was still sent (wasp #1001).",
+		}),
 	}
 }
 

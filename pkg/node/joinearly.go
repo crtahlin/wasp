@@ -102,7 +102,7 @@ func (b *Bee) startJoinEarly(in joinEarlyInputs) (*storageincentives.JoinEarly, 
 	// deadline, or revealed with the claim phase open, by the last block
 	// seen (spec sections 1 and 5)
 	block, seen := in.main.State().LastBlock()
-	if block != 0 && !seen.IsZero() && in.blockTime != nil {
+	if block != 0 && seen.Unix() > 0 && in.blockTime != nil {
 		if bt := in.blockTime(); bt > 0 {
 			if since := time.Since(seen); since > 0 {
 				block += uint64(since / bt)

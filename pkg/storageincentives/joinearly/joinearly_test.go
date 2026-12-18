@@ -182,3 +182,41 @@ func TestLaneOnlyOnMainnetOrOverride(t *testing.T) {
 		t.Fatalf("watch 20 at 152: %d %v", w, capped)
 	}
 }
+
+// TestDecodeRevealed: a Revealed log packed by the copied ABI decodes to
+// its round and overlay.
+func TestDecodeRevealed(t *testing.T) {
+	t.Parallel()
+	lane := joinearly.MustParseABI()
+	ev, ok := lane.Events["Revealed"]
+	if !ok || ev.ID != joinearly.RevealedTopic {
+		t.Fatalf("Revealed topic %v, want %v", ev.ID, joinearly.RevealedTopic)
+	}
+	ov := common.HexToHash("0x0b")
+	packed, err := ev.Inputs.Pack(big.NewInt(327900), [32]byte(ov), big.NewInt(10), big.NewInt(20), [32]byte{1}, uint8(11))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := joinearly.DecodeRevealed(types.Log{Topics: []common.Hash{joinearly.RevealedTopic}, Data: packed, BlockNumber: 7})
+	if err != nil || got.Round != 327900 || got.Overlay != ov || got.Block != 7 {
+		t.Fatalf("decoded %+v %v", got, err)
+	}
+	if _, err := joinearly.DecodeRevealed(types.Log{Topics: []common.Hash{joinearly.CommittedTopic}, Data: packed}); !errors.Is(err, joinearly.ErrNotRevealed) {
+		t.Fatalf("committed topic: %v", err)
+	}
+}
+
+func FuzzDecodeRevealed(f *testing.F) {
+	f.Add(make([]byte, 192))
+	f.Add(make([]byte, 0))
+	f.Add(make([]byte, 191))
+	f.Fuzz(func(t *testing.T, data []byte) {
+		ev, err := joinearly.DecodeRevealed(types.Log{Topics: []common.Hash{joinearly.RevealedTopic}, Data: data})
+		if err != nil {
+			return
+		}
+		if len(data) != 192 || common.BytesToHash(data[32:64]) != ev.Overlay {
+			t.Fatal("decoded inconsistent data")
+		}
+	})
+}

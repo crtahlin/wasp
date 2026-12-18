@@ -142,7 +142,8 @@ func (a *Agent) secondSampleFits(r uint64, first time.Duration) bool {
 // says have passed since.
 func (a *Agent) estimatedBlock() uint64 {
 	block, seen := a.state.lastBlock()
-	if a.blockTime == nil || seen.IsZero() {
+	// BlockSeenAt 0 (time.Unix(0, 0)) is a block never seen
+	if a.blockTime == nil || block == 0 || seen.Unix() <= 0 {
 		return block
 	}
 	if bt := a.blockTime(); bt > 0 {
@@ -244,7 +245,6 @@ func (a *Agent) laneSample(ctx context.Context, round uint64, prec, selected boo
 		return failed("storage radius increased since the depth was read")
 	}
 	l.state.SetSampleData(round, sample, dur)
-	l.mark(round)
 	a.logger.Info("join-early: produced sample for the early-live contract", "round", round+1, "hash", sample.ReserveSampleHash, "radius", depth, "precedence", prec)
 	return true, dur
 }
@@ -258,8 +258,13 @@ func (a *Agent) laneCommit(ctx context.Context, r uint64) {
 	if r == 0 || !l.expectsSample(r) {
 		return
 	}
-	if _, ok := l.state.CommitKey(r); ok {
-		return
+	if key, ok := l.state.CommitKey(r); ok {
+		// a lane key from before a restart or step back with another
+		// anchor is settled through the lane Revealer, as #984 does for
+		// the main play; otherwise the round is skipped
+		if !a.settleLaneKey(ctx, r, key) {
+			return
+		}
 	}
 	if !l.startCommit(r) {
 		return
@@ -335,6 +340,27 @@ func (a *Agent) laneCommit(ctx context.Context, r uint64) {
 	}
 }
 
+// settleLaneKey checks an unchecked lane commit key against the new
+// contract's anchor for its round and reports whether it was removed, so
+// that the round may be committed (#984's settleStaleKey, through the lane
+// Revealer).
+func (a *Agent) settleLaneKey(ctx context.Context, r uint64, key []byte) bool {
+	l := a.lane
+	keyAnchor := l.state.CommitAnchor(r)
+	if keyAnchor == nil || !l.state.keyUnchecked(r) {
+		return false
+	}
+	anchor, res := a.readRoundAnchorOn(ctx, l.contract, r)
+	if res != anchorRead {
+		return false
+	}
+	if bytes.Equal(anchor, keyAnchor) {
+		l.state.trustKey(r)
+		return false
+	}
+	return a.settleStaleKeyOn(ctx, l.revealer, r, key, keyAnchor, anchor)
+}
+
 // laneCommitSend commits the lane's sample on the new contract with the
 // main commit's checks (spec section 6), after the anchor check of a
 // sample this process did not take (spec section 5).
@@ -385,13 +411,26 @@ func (a *Agent) laneCommitSend(ctx context.Context, sample SampleData, r, otherB
 		failed("insufficient funds for both plays")
 		return
 	}
-	if !l.isMarked(r - 1) {
-		ok, read := a.laneAnchorMatches(ctx, sample)
-		if !read {
-			failed("anchor not readable")
+	// #984's check, on the new contract: the round's anchor pinned at
+	// R*L, with failover; a sample taken against another anchor is never
+	// committed, and an unchecked sample whose anchor cannot be read is
+	// not either (spec section 5)
+	anchor, res := a.readRoundAnchorOn(ctx, l.contract, r)
+	switch res {
+	case anchorCancelled:
+		return
+	case anchorUnanswered:
+		if l.state.sampleUnchecked(r - 1) {
+			l.skip(skipAnchorUnverified)
+			a.logger.Warning("join-early: not committing: the round anchor of a lane sample from before a restart or step back could not be read", "round", r)
 			return
 		}
-		if !ok {
+		a.logger.Warning("join-early: committing without checking the sample's round anchor: the read failed", "round", r)
+	case anchorRead:
+		if !bytes.Equal(sample.Anchor1, anchor) {
+			if err := l.state.clearSample(r - 1); err != nil {
+				a.logger.Error(err, "join-early: removing the stale lane sample", "round", r)
+			}
 			l.skip(skipAnchorMismatch)
 			a.logger.Warning("join-early: the stored sample's anchor differs from the early-live contract's; not committing", "round", r)
 			return
@@ -408,12 +447,27 @@ func (a *Agent) laneCommitSend(ctx context.Context, sample SampleData, r, otherB
 		a.logger.Error(err, "join-early: wrap commit")
 		return
 	}
+	// A pending lane commit cannot be cancelled by the reveal guard (it is
+	// a lottery transaction), so it must not reach into the reveal phase
+	// ahead of the main reveal's nonce: the first send is no later than
+	// block-in-round L/4 - 3, and replacements stop at L/4 - 2, the last
+	// block the contract accepts a commit in (spec section 9, J11).
+	length := a.rounds.Length()
+	if length == 0 || a.estimatedBlock() > r*length+length/4-3 {
+		l.skip(skipSampleLate)
+		a.logger.Info("join-early: not committing: too late in the commit phase", "round", r)
+		return
+	}
+	if !a.rounds.MayPlay(r) {
+		failed("round structure disagrees")
+		return
+	}
 	rv := l.revealer
 	if err := rv.beginCommit(r, key, sample.Anchor1); err != nil {
 		a.logger.Info("join-early: not committing", "round", r, "reason", err)
 		return
 	}
-	txHash, err := rv.sendInPhase(ctx, "commit", r, rv.revealStart(r),
+	txHash, err := rv.sendInPhase(ctx, "commit", r, rv.revealStart(r)-2,
 		func(ctx context.Context, hook transaction.BeforeBroadcastFunc) (common.Hash, error) {
 			return l.contract.Commit(ctx, obfuscated, r, hook)
 		},
@@ -430,23 +484,6 @@ func (a *Agent) laneCommitSend(ctx context.Context, sample SampleData, r, otherB
 	}
 	_, alsoSelected := a.state.SampleData(r - 1)
 	a.logger.Info("join-early: committed on the early-live contract", "round", r, "contract", l.lane.Address, "other_commit_block_in_round", otherBlock, "also_selected_on_current", alsoSelected, "precedence", l.precedence(r))
-}
-
-// laneAnchorMatches compares a stored sample's anchor with the new
-// contract's, read once per block until ctx ends (spec section 5). read
-// is false when no read succeeded.
-func (a *Agent) laneAnchorMatches(ctx context.Context, sample SampleData) (match, read bool) {
-	for {
-		salt, err := a.lane.contract.ReserveSalt(ctx)
-		if err == nil {
-			return bytes.Equal(salt, sample.Anchor1), true
-		}
-		select {
-		case <-ctx.Done():
-			return false, false
-		case <-time.After(a.blockTime()):
-		}
-	}
 }
 
 // laneReveal reads the round's commit evidence when the lane plays, and
@@ -538,6 +575,15 @@ func (a *Agent) laneClaim(ctx context.Context, round uint64) {
 		a.logger.Info("join-early: not a winner on the early-live contract", "round", round)
 		return
 	}
+	// Claim only when another overlay revealed on the new contract in the
+	// round, 2 blocks deep: alone there, this node's claim would take the
+	// round's single price adjustment from the old contract's winner. The
+	// reveal was sent either way (spec section 7).
+	if !a.otherRevealed(ctx, round) {
+		l.metrics.ClaimSkippedSoleRevealer.Inc()
+		a.logger.Info("join-early: not claiming on the early-live contract: no other overlay revealed there in the round", "round", round)
+		return
+	}
 	c.won = true
 	c.decide()
 	if a.skipBehindBlockedNonce(claim, round) {
@@ -583,6 +629,47 @@ func (a *Agent) laneClaim(ctx context.Context, round uint64) {
 	c.mined = true
 	a.logger.Info("join-early: claimed win on the early-live contract", "round", round)
 	l.state.AddFee(ctx, txHash)
+}
+
+// otherRevealed reports whether a Revealed event of another overlay in
+// the round, at least joinEarlyDepth blocks deep, is on the new contract.
+// It reads once per block until it has an answer or the claim phase is
+// half over; an unanswered read counts as no reveal, so the lane does not
+// claim.
+func (a *Agent) otherRevealed(ctx context.Context, round uint64) bool {
+	l := a.lane
+	length := a.rounds.Length()
+	if length == 0 {
+		return false
+	}
+	revealStart, claimStart := phaseOffsets(length)
+	from, until := round*length+revealStart, round*length+claimStart+length/4
+	for {
+		head, err := a.backend.BlockNumber(ctx)
+		if err == nil {
+			evs, rerr := l.readReveals(ctx, from, head)
+			if rerr == nil {
+				for _, ev := range evs {
+					if ev.Round == round && ev.Overlay != l.overlay && ev.Block+joinEarlyDepth <= head {
+						return true
+					}
+				}
+				if head >= round*length+claimStart+joinEarlyDepth {
+					return false
+				}
+			} else {
+				l.metrics.ReadErrors.WithLabelValues("reveals").Inc()
+			}
+			if head >= until {
+				return false
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(a.blockTime()):
+		}
+	}
 }
 
 // beforeMainClaim is asked by the main claim just before it is sent. When
