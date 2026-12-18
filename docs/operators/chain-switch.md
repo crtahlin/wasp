@@ -370,16 +370,40 @@ round`) (Code).
    from the chain and clears the storage lottery's record of the highest head
    seen. It keeps the stored round data, which holds the commit keys an owed
    reveal needs. Remove both settings after that start.
-4. If the node then keeps warning `the active endpoint's pending nonce is below
-   a nonce this node knows is used`, start once with
+4. If the node then keeps warning either `the active endpoint's pending nonce
+   is below a nonce this node knows is used`, or `a pending transaction sits
+   above a nonce no stored transaction uses`, start once with
    `transaction-reset-nonce-floor: true`, then remove that setting. `--resync`
-   does not reset the nonce floor (Code). With the contract state kept, as
-   Gnosis states, account nonces continue, so this is expected only if the
-   warning appears (Assumption, reasoned from the code). The start-up refusal
-   named above tells you to start once with `transaction-reset-nonce-floor`
-   after any renumbering; this runbook follows the setting's own
-   documentation instead, which asks for it only while the warning lasts,
-   because a reset while the endpoint lags seeds the floor too low.
+   does not reset the nonce floor (Code). The reset also removes every pending
+   transaction that sits above a nonce no stored transaction uses, marks the
+   stored transactions from the first free nonce up so the node never sends
+   them again, and sends one zero-value transfer to the node's own address at
+   each removed nonce, so that pools drop the old transaction. It logs each
+   removed transaction (`transaction-reset-nonce-floor: removed a pending
+   transaction that cannot be mined on this chain`) and the counts
+   (`transaction-reset-nonce-floor: looked for pending transactions above the
+   first free nonce`); read those lines. On a chain whose state was kept, such
+   as Gnosis by its own statement, expect none removed (Code,
+   [#985](https://github.com/crtahlin/wasp/issues/985)). With the contract
+   state kept, account nonces continue, so this is expected only if a warning
+   appears (Assumption, reasoned from the code). The start-up refusal named
+   above tells you to start once with `transaction-reset-nonce-floor` after
+   any renumbering; this runbook follows the setting's own documentation
+   instead, which asks for it only while a warning lasts, because a reset
+   while the endpoint lags seeds the floor too low and can remove and replace
+   live transactions, an owed reveal included. Every start with the setting
+   logs a warning saying to remove it.
+
+   Where you can, stop the node before the chain is replaced, so that it does
+   not send old transactions into the new chain.
+
+   A node on a build without
+   [#985](https://github.com/crtahlin/wasp/issues/985) has no recovery inside
+   the node for a pending transaction above such a gap: it keeps every later
+   transaction above it, so none is mined. The only recovery there is to send a
+   transaction from the node's key with another tool at each nonce of the gap,
+   which also lets any pool that still holds the old transactions mine them.
+   Deleting the state store instead loses the round data an owed reveal needs.
 
 **This recovery has never been run.** Steps 3 and 4 are an assumption,
 reasoned from the code, not run on any chain, and no test covers rebuilding
