@@ -99,7 +99,7 @@ func TestLotterySkipsWhileANonceIsBlocked(t *testing.T) {
 	logs := &lockedBuffer{}
 	f.agent.logger = log.NewLogger(t.Name(), log.WithSink(logs), log.WithVerbosity(log.VerbosityAll)).Build()
 	winner := &winnerContract{fakeContract: f.contract}
-	f.agent.contract = winner
+	f.agent.contracts = redistribution.Single(winner)
 	ctx := context.Background()
 
 	for round := uint64(1); round <= 3; round++ {

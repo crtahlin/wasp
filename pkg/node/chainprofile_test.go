@@ -138,17 +138,26 @@ func TestNewBeeReadsProfileKeys(t *testing.T) {
 		"listener.WithMinBlockPage(profile.Postage.LogPageMin)",
 		"o.BlockTimeSet, profile.BlockTime.DriftWarning)",
 		"profile.ChainConfig(chainID)",
+		// #946: the version lists are validated at start
+		"pending = errors.Join(pending, validateContractVersions(chainCfg))",
+		// #947: the single-address notices, logged once
+		"for _, n := range profile.VersionNotices(chainID) { logger.Info(n.Msg, n.KeysAndValues...) }",
 		"runsLottery := o.FullNodeMode && !o.BootnodeMode && o.EnableStorageIncentives",
 		"pending = withLotteryRefusal(pending, o.ChainProfileLotteryRefusal, runsLottery)",
 		"revealer.SetStartupRoundLength(plan.startupLength)",
 		"revealer.SetChain(plan.persist)",
 		"pending = plan.refusal",
-		"redistributionContractAddress := plan.contract",
+		// #947: one contract per listed version, every address recognised
+		// as a lottery transaction
+		"versionedContracts, err := redistribution.NewVersioned(plan.versions,",
+		"redistributionContracts = versionedContracts",
+		"transactionService.SetLotteryContracts(redistributionContracts.Addresses()...)",
 		"if plan.startEarlyReveal { b.startRevealer(revealer, o.StopWaitForReveal)",
-		// #1001: the lane starts after the main Revealer, and its refusal
-		// joins the pending ones raised after both early reveals
-		"lane, laneRefusal, laneErr := b.startJoinEarly(joinEarlyInputs{",
-		"pending = errors.Join(pending, laneRefusal, laneErr) } else { revealer = nil }",
+		// #1008: the join-early drain starts after the main Revealer, and
+		// its refusal joins the pending ones raised after both early
+		// reveals
+		"drain, drainRefusal, drainErr := b.startJoinEarlyDrain(storageincentives.JoinEarlyDrainInputs{",
+		"pending = errors.Join(pending, drainRefusal, drainErr) } else { revealer = nil }",
 		"pending: pending,",
 		"chainID: chainID,",
 		"persisted: persistedChain,",
@@ -160,18 +169,12 @@ func TestNewBeeReadsProfileKeys(t *testing.T) {
 		"profile: *profile,",
 		"fallback: o.ChainProfileFallback,",
 		"Persisted:     persistedChain.ChainID",
-		"setMinWaitBlockTime(revealer, joinEarlyLane, max(o.BlockTime, chainprofile.NetworkBlockTime(networkID)))",
+		"setMinWaitBlockTime(revealer, joinEarlyDrain, max(o.BlockTime, chainprofile.NetworkBlockTime(networkID)))",
 		// #903: the round tracker and its keys
-		"storageincentives.NewRevealer(redistributionState, redistributionContract, transactionService, chainBackend, blockTime, plan.roundLength, logger)",
+		"storageincentives.NewRevealer(redistributionState, redistributionContracts, transactionService, chainBackend, blockTime, plan.roundLength, logger)",
 		"revealer.SetCancelAtRemainingBlocks(profile.StorageIncentives.CancelAtRemainingBlocks)",
 		"roundTracker = newRoundTracker(logger, profile.StorageIncentives, plan.roundLength, chainBackend, blockTime, o.BlockSyncInterval, revealer,",
-		"redistribution.NewRoundReader(transactionService, redistributionContractAddress, redistributionABI, profile.Contracts.StoragePriceOracle)",
-		// #1001: redistribution-use-new-contract, its refusal raised with
-		// the others, and the routing of rounds committed before the start
-		"useNewAddr, useNewRefusal := useNewContract(o.JoinEarly, chainID)",
-		"useNew: useNewAddr,",
-		"pending = errors.Join(pending, useNewRefusal)",
-		"routeEarlierRounds(revealer, redistributionContractAddress, earlierRecord(persistedChain.RedistributionAddress, havePersistedChain, chainCfg.RedistributionAddress),",
+		"redistribution.NewVersionedRoundReader(transactionService, redistribution.RoundReaderVersionsOf(redistributionContracts), roundOf, profile.Contracts.StoragePriceOracle)",
 		"revealer.UseRoundTracker(roundTracker)",
 		"if pending == nil && !profile.StorageIncentives.Auto {",
 		"pending = roundTracker.CheckAtStart(cctx)",
@@ -183,26 +186,31 @@ func TestNewBeeReadsProfileKeys(t *testing.T) {
 	}
 }
 
-// TestRevealerContractAddress checks where a refused start sends an owed
-// reveal: to the contract the node last committed to, or, with nothing
-// persisted, the network-ID profile's (spec section 12).
-func TestRevealerContractAddress(t *testing.T) {
+// TestLotteryVersions checks which version list the lottery plays with:
+// the profile's, or on a refused start the network-ID profile's; the owed
+// reveal then follows its commit's own target (#947, spec section 12).
+// The persisted record starts from the persisted address, else version 0.
+func TestLotteryVersions(t *testing.T) {
 	t.Parallel()
 
 	profileAddr := common.HexToAddress("0x7000000000000000000000000000000000000001")
 	persistedAddr := common.HexToAddress("0x7000000000000000000000000000000000000002")
-	cfg := config.ChainConfig{RedistributionAddress: profileAddr}
+	cfg := config.ChainConfig{RedistributionVersions: []config.ContractVersion{{Address: profileAddr}}}
 	fallback := chainprofile.Gnosis()
 	persisted := storageincentives.ChainState{RoundLength: 152, ChainID: 12345, RedistributionAddress: persistedAddr}
 
-	if got := revealerContractAddress(false, cfg, &fallback, 100, persisted, true); got != profileAddr {
-		t.Errorf("not refused: %s, want the profile's", got)
+	if got := lotteryVersions(false, cfg, &fallback, 100); got[0].Address != profileAddr {
+		t.Errorf("not refused: %s, want the profile's", got[0].Address)
 	}
-	if got := revealerContractAddress(true, cfg, &fallback, 100, persisted, true); got != persistedAddr {
-		t.Errorf("refused, persisted: %s, want the persisted one", got)
+	got := lotteryVersions(true, cfg, &fallback, 100)
+	if len(got) != 2 || got[0].Address != config.Mainnet.RedistributionVersions[0].Address || got[1].Address != config.Mainnet.RedistributionVersions[1].Address {
+		t.Errorf("refused: %v, want the network-ID profile's list", got)
 	}
-	if got := revealerContractAddress(true, cfg, &fallback, 100, storageincentives.ChainState{}, false); got != config.Mainnet.RedistributionAddress {
-		t.Errorf("refused, nothing persisted: %s, want the network-ID profile's", got)
+	if s := recordSeed(cfg.RedistributionVersions, persisted, true); s != persistedAddr {
+		t.Errorf("seed with a record: %s", s)
+	}
+	if s := recordSeed(cfg.RedistributionVersions, storageincentives.ChainState{}, false); s != profileAddr {
+		t.Errorf("seed without a record: %s", s)
 	}
 }
 
@@ -261,9 +269,9 @@ func TestPlanLottery(t *testing.T) {
 			start:         true,
 		},
 		{
-			name:          "refused: the persisted contract",
+			name:          "refused: the network-ID profile's list; the owed reveal follows its commit",
 			in:            lotteryInputs{pending: refusal, profile: local, fallback: &fallback, chainID: 777, persisted: persisted, havePersisted: true, owedRound: 9, owed: true},
-			contract:      persistedAddr,
+			contract:      config.Mainnet.RedistributionVersions[0].Address,
 			startupLength: 76,
 			start:         true,
 			refusal:       []string{"bogus key"},
@@ -271,7 +279,7 @@ func TestPlanLottery(t *testing.T) {
 		{
 			name:          "refused, nothing persisted: the network-ID profile's contract and 152",
 			in:            lotteryInputs{pending: refusal, profile: local, fallback: &fallback, chainID: 100},
-			contract:      config.Mainnet.RedistributionAddress,
+			contract:      config.Mainnet.RedistributionVersions[0].Address,
 			startupLength: 152,
 			start:         true,
 			refusal:       []string{"bogus key"},
@@ -286,7 +294,7 @@ func TestPlanLottery(t *testing.T) {
 		{
 			name:          "auto with cancel-at 4 refuses: a bound that does not depend on the length",
 			in:            lotteryInputs{profile: autoNoMargin, fallback: &fallback, chainID: 12345},
-			contract:      config.Mainnet.RedistributionAddress,
+			contract:      config.Mainnet.RedistributionVersions[0].Address,
 			startupLength: 152,
 			start:         true,
 			refusal:       []string{"cancel-at-remaining-blocks 4 must be above 4"},
@@ -294,7 +302,7 @@ func TestPlanLottery(t *testing.T) {
 		{
 			name:          "auto with a phase check of 0 blocks refuses",
 			in:            lotteryInputs{profile: autoNoCheck, fallback: &fallback, chainID: 12345},
-			contract:      config.Mainnet.RedistributionAddress,
+			contract:      config.Mainnet.RedistributionVersions[0].Address,
 			startupLength: 152,
 			start:         true,
 			refusal:       []string{"phase-check-blocks must be at least 1"},
@@ -309,7 +317,7 @@ func TestPlanLottery(t *testing.T) {
 		{
 			name:          "a stated 76 with the default cancel-at refuses, naming the count, the length and the owed reveal",
 			in:            lotteryInputs{profile: short, fallback: &fallback, chainID: 777, persisted: persisted, havePersisted: true, owedRound: 9, owed: true},
-			contract:      persistedAddr,
+			contract:      config.Mainnet.RedistributionVersions[0].Address,
 			startupLength: 76,
 			start:         true,
 			refusal:       []string{"cancel-at-remaining-blocks 20", "76-block rounds", "owed for round 9", "by block 721"},
@@ -324,7 +332,7 @@ func TestPlanLottery(t *testing.T) {
 		{
 			name:          "a stated 76 with a phase check of 13 blocks refuses",
 			in:            lotteryInputs{profile: shortSlowCheck, fallback: &fallback, chainID: 12345},
-			contract:      config.Mainnet.RedistributionAddress,
+			contract:      config.Mainnet.RedistributionVersions[0].Address,
 			startupLength: 152,
 			start:         true,
 			refusal:       []string{"phase-check-blocks 13", "at most L/4-7 (12)"},
@@ -332,7 +340,7 @@ func TestPlanLottery(t *testing.T) {
 		{
 			name:          "refused, owed on another chain: no early reveal",
 			in:            lotteryInputs{pending: refusal, profile: local, fallback: &fallback, chainID: 12345, persisted: persisted, havePersisted: true, owedRound: 9, owed: true},
-			contract:      persistedAddr,
+			contract:      config.Mainnet.RedistributionVersions[0].Address,
 			startupLength: 76,
 			start:         false,
 			refusal:       []string{"bogus key", "owed on chain 777 for round 9", "block 721", "endpoint is on chain 12345"},
@@ -340,7 +348,7 @@ func TestPlanLottery(t *testing.T) {
 		{
 			name:          "refused, another chain, nothing owed: early reveal starts",
 			in:            lotteryInputs{pending: refusal, profile: local, fallback: &fallback, chainID: 12345, persisted: persisted, havePersisted: true},
-			contract:      persistedAddr,
+			contract:      config.Mainnet.RedistributionVersions[0].Address,
 			startupLength: 76,
 			start:         true,
 			refusal:       []string{"bogus key"},
@@ -356,8 +364,8 @@ func TestPlanLottery(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			p := planLottery(tc.in)
-			if p.contract != tc.contract {
-				t.Errorf("contract %s, want %s", p.contract, tc.contract)
+			if len(p.versions) == 0 || p.versions[0].Address != tc.contract {
+				t.Errorf("version 0 %v, want %s", p.versions, tc.contract)
 			}
 			if p.startupLength != tc.startupLength {
 				t.Errorf("startup length %d, want %d", p.startupLength, tc.startupLength)
@@ -366,9 +374,15 @@ func TestPlanLottery(t *testing.T) {
 				t.Errorf("early reveal starts %v, want %v", p.startEarlyReveal, tc.start)
 			}
 			// what the node persists before a commit is the endpoint's
-			// chain, the contract it sends to and the length it plays
+			// chain, the contract it sends to and the length it plays; the
+			// address starts from the persisted record, or version 0, and
+			// each commit sets its round's contract (#947)
 			length := tc.in.profile.StorageIncentives.BlocksPerRound // 0 with auto
-			want := storageincentives.ChainState{RoundLength: length, ChainID: tc.in.chainID, RedistributionAddress: tc.contract}
+			seed := tc.contract
+			if tc.in.havePersisted {
+				seed = tc.in.persisted.RedistributionAddress
+			}
+			want := storageincentives.ChainState{RoundLength: length, ChainID: tc.in.chainID, RedistributionAddress: seed}
 			if p.roundLength != length {
 				t.Errorf("round length %d, want %d", p.roundLength, length)
 			}
@@ -419,7 +433,7 @@ func TestCorruptPersistedChainState(t *testing.T) {
 
 	// a stored, readable state is returned as it is
 	store := mock.NewStateStore()
-	want := storageincentives.ChainState{RoundLength: 152, ChainID: 100, RedistributionAddress: config.Mainnet.RedistributionAddress}
+	want := storageincentives.ChainState{RoundLength: 152, ChainID: 100, RedistributionAddress: config.Mainnet.RedistributionVersions[0].Address}
 	if err := store.Put("redistribution_chain", want); err != nil {
 		t.Fatal(err)
 	}

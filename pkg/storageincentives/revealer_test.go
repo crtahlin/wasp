@@ -357,15 +357,15 @@ func (f *revealFixture) restart(t *testing.T) {
 	if f.blocksPerRound != 0 {
 		perRound = f.blocksPerRound
 	}
-	f.revealer = NewRevealer(state, f.contract, txService, f.chain, func() time.Duration { return testBlockTime }, perRound, log.Noop)
+	f.revealer = NewRevealer(state, redistribution.Single(f.contract), txService, f.chain, func() time.Duration { return testBlockTime }, perRound, log.Noop)
 	f.agent = &Agent{
-		rounds:   StatedRoundTracker(perRound, nil),
-		logger:   log.Noop,
-		metrics:  newMetrics(),
-		contract: f.contract,
-		revealer: f.revealer,
-		state:    state,
-		overlay:  swarm.RandAddress(t),
+		rounds:    StatedRoundTracker(perRound, nil),
+		logger:    log.Noop,
+		metrics:   newMetrics(),
+		contracts: redistribution.Single(f.contract),
+		revealer:  f.revealer,
+		state:     state,
+		overlay:   swarm.RandAddress(t),
 	}
 }
 
@@ -1475,7 +1475,7 @@ func TestClaimRechecksListedReveals(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := &winnerCheckContract{fakeContract: f.contract}
-	f.agent.contract = c
+	f.agent.contracts = redistribution.Single(c)
 
 	if err := f.agent.handleClaim(context.Background(), 1); err != nil {
 		t.Fatal(err)

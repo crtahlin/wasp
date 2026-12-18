@@ -61,7 +61,7 @@ func TestGnosisAndSepoliaAreTodaysValues(t *testing.T) {
 			}
 			c := p.Contracts
 			if c.PostageStamp != tc.cfg.PostageStampAddress || c.PostageStampDeployBlock != tc.cfg.PostageStampStartBlock ||
-				c.Redistribution != tc.cfg.RedistributionAddress || c.Staking != tc.cfg.StakingAddress ||
+				c.Redistribution != tc.cfg.RedistributionVersions[0].Address || c.Staking != tc.cfg.StakingVersions[0].Address ||
 				c.SwapFactory != tc.cfg.CurrentFactoryAddress || c.SwapPriceOracle != tc.cfg.SwapPriceOracleAddress ||
 				!reflect.DeepEqual(c.ChequebookBytecodeHashes, tc.cfg.AcceptedChequebookBytecodeHashes) ||
 				c.ABI != chainprofile.ABIV094 || c.StoragePriceOracle != nil || len(c.BytecodeHashes) != 0 {
@@ -493,7 +493,9 @@ func TestFlagRefusals(t *testing.T) {
 			"malformed staking", 1,
 			chainprofile.Flags{StakingAddress: "zz"},
 			"malformed staking contract address",
-			func(p chainprofile.Profile) bool { return p.Contracts.Staking == config.Mainnet.StakingAddress },
+			func(p chainprofile.Profile) bool {
+				return p.Contracts.Staking == config.Mainnet.StakingVersions[0].Address
+			},
 		},
 		{
 			"malformed bzz token", 1,
@@ -704,7 +706,7 @@ func TestMalformedRedistributionAddressOnlyForTheLottery(t *testing.T) {
 	if res.LotteryPending == nil || !strings.Contains(res.LotteryPending.Error(), "malformed redistribution contract address") {
 		t.Errorf("lottery pending %v, want the malformed address", res.LotteryPending)
 	}
-	if res.Profile.Contracts.Redistribution != config.Mainnet.RedistributionAddress {
+	if res.Profile.Contracts.Redistribution != config.Mainnet.RedistributionVersions[0].Address {
 		t.Errorf("redistribution %s, want today's", res.Profile.Contracts.Redistribution)
 	}
 

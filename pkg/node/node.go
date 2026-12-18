@@ -25,6 +25,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
 	bee "github.com/ethersphere/bee/v2"
 	"github.com/ethersphere/bee/v2/pkg/accesscontrol"
@@ -206,10 +207,7 @@ type Options struct {
 	PushsyncWaitOnOverdraft bool
 	// StopWaitForReveal makes a stop wait for a pending storage-lottery
 	// reveal, bounded by the end of its reveal phase (#725).
-	StopWaitForReveal bool
-	// JoinEarly are the join-early settings (#1001), checked after the
-	// early reveals have started.
-	JoinEarly                       JoinEarlyOptions
+	StopWaitForReveal               bool
 	BlockSyncInterval               uint64
 	BootnodeMode                    bool
 	Bootnodes                       []string
@@ -833,6 +831,14 @@ func NewBee(
 	logger.Info("using chain with network", "chain_id", chainID, "network_id", networkID)
 
 	chainCfg, knownChain := profile.ChainConfig(chainID)
+	// the contract version lists (#946); a malformed list refuses the
+	// start, after the early reveal like every start refusal
+	pending = errors.Join(pending, validateContractVersions(chainCfg))
+	// how a single redistribution address applies to the list, logged
+	// once here, not in every ChainConfig call (#947)
+	for _, n := range profile.VersionNotices(chainID) {
+		logger.Info(n.Msg, n.KeysAndValues...)
+	}
 	if chainEnabled && profile.ChainID == chainprofile.FromEndpoint && !knownChain {
 		logger.Warning("no chain profile preset describes this chain; using the built-in contract ABI set",
 			"chain_id", chainID, "abi", chainprofile.ABIV094)
@@ -858,10 +864,10 @@ func NewBee(
 	// wait, the store open and the postage catch-up, and a stop from here
 	// on waits for it (#725).
 	var (
-		redistributionContract redistribution.Contract
-		revealer               *storageincentives.Revealer
-		roundTracker           *storageincentives.RoundTracker
-		joinEarlyLane          *storageincentives.JoinEarly
+		redistributionContracts redistribution.Contracts
+		revealer                *storageincentives.Revealer
+		roundTracker            *storageincentives.RoundTracker
+		joinEarlyDrain          *storageincentives.Revealer
 	)
 	runsLottery := o.FullNodeMode && !o.BootnodeMode && o.EnableStorageIncentives
 	pending = withLotteryRefusal(pending, o.ChainProfileLotteryRefusal, runsLottery)
@@ -874,10 +880,6 @@ func NewBee(
 			return nil, fmt.Errorf("storage incentives state: %w", err)
 		}
 		owedRound, owed := redistributionState.OwedRound()
-		// redistribution-use-new-contract (#1001): its refusal is raised
-		// with the others after the early reveals
-		useNewAddr, useNewRefusal := useNewContract(o.JoinEarly, chainID)
-		newAddr, _ := newContractAddress(o.JoinEarly, chainID)
 		plan := planLottery(lotteryInputs{
 			pending:       pending,
 			profile:       *profile,
@@ -887,34 +889,40 @@ func NewBee(
 			havePersisted: havePersistedChain,
 			owedRound:     owedRound,
 			owed:          owed,
-			useNew:        useNewAddr,
 		})
 		pending = plan.refusal
-		redistributionContractAddress := plan.contract
-
-		profileRedistributionABI := abiutil.MustParseABI(chainCfg.RedistributionABI)
-		redistributionABI := redistributionABIFor(redistributionContractAddress, newAddr, profileRedistributionABI)
-		redistributionContract = redistribution.New(swarmAddress, overlayEthAddress, logger, transactionService, redistributionContractAddress, redistributionABI, contractGasLimit)
-		if useNewAddr != (common.Address{}) && redistributionContractAddress == useNewAddr {
-			logger.Info("redistribution-use-new-contract: the storage lottery plays the new redistribution contract", "contract", useNewAddr)
+		// one contract per listed version; a call goes to the contract of
+		// the round it belongs to, a reveal to the contract its commit went
+		// to (#947)
+		versionedContracts, err := redistribution.NewVersioned(plan.versions, func(addr common.Address, contractABI abi.ABI) redistribution.Contract {
+			return redistribution.New(swarmAddress, overlayEthAddress, logger, transactionService, addr, contractABI, contractGasLimit)
+		})
+		if err != nil {
+			return nil, fmt.Errorf("redistribution contracts: %w", err)
 		}
-		// a transaction to this contract is a lottery transaction, never
-		// cancelled automatically (#819)
-		transactionService.SetLotteryContract(redistributionContractAddress)
+		redistributionContracts = versionedContracts
+		// a transaction to any listed contract is a lottery transaction,
+		// never cancelled automatically (#819, #947)
+		transactionService.SetLotteryContracts(redistributionContracts.Addresses()...)
 
-		revealer = storageincentives.NewRevealer(redistributionState, redistributionContract, transactionService, chainBackend, blockTime, plan.roundLength, logger)
+		revealer = storageincentives.NewRevealer(redistributionState, redistributionContracts, transactionService, chainBackend, blockTime, plan.roundLength, logger)
 		revealer.SetStepBlockTime(stepBlockTimeFunc(chainBackend, o.BlockTime, o.BlockTimeSet))
 		revealer.SetStartupRoundLength(plan.startupLength)
 		revealer.SetChain(plan.persist)
 		revealer.SetCancelAtRemainingBlocks(profile.StorageIncentives.CancelAtRemainingBlocks)
-		// a round committed before this start to another contract than the
-		// one played now is revealed there (#1001): after a restart into or
-		// out of redistribution-use-new-contract
-		routeEarlierRounds(revealer, redistributionContractAddress, earlierRecord(persistedChain.RedistributionAddress, havePersistedChain, chainCfg.RedistributionAddress), func(a common.Address) redistribution.Contract {
-			return redistribution.New(swarmAddress, overlayEthAddress, logger, transactionService, a, redistributionABIFor(a, newAddr, profileRedistributionABI), contractGasLimit)
-		})
+		// the round reads go to the version of the round of the block
+		// read: block / L with the tracker's length, or the startup length
+		// while it is not known (#947)
+		roundOf := func(block uint64) uint64 {
+			if roundTracker != nil {
+				if l := roundTracker.Length(); l != 0 {
+					return block / l
+				}
+			}
+			return block / plan.startupLength
+		}
 		roundTracker = newRoundTracker(logger, profile.StorageIncentives, plan.roundLength, chainBackend, blockTime, o.BlockSyncInterval, revealer,
-			redistribution.NewRoundReader(transactionService, redistributionContractAddress, redistributionABI, profile.Contracts.StoragePriceOracle), checkFailures)
+			redistribution.NewVersionedRoundReader(transactionService, redistribution.RoundReaderVersionsOf(redistributionContracts), roundOf, profile.Contracts.StoragePriceOracle), checkFailures)
 		revealer.UseRoundTracker(roundTracker)
 		revealer.UseBlockOrder(storageincentives.NewBlockOrder(storageincentives.BlockOrderOptions{
 			Store:     stateStore,
@@ -925,31 +933,22 @@ func NewBee(
 		}))
 		if plan.startEarlyReveal {
 			b.startRevealer(revealer, o.StopWaitForReveal)
-			// the join-early lane (#1001): its early reveal starts here,
-			// and its settings' refusal joins the pending ones, raised
-			// below after both early reveals have started
-			lane, laneRefusal, laneErr := b.startJoinEarly(joinEarlyInputs{
-				opts:      o.JoinEarly,
-				chainID:   chainID,
-				mainAddr:  redistributionContractAddress,
-				main:      revealer,
-				txService: transactionService,
-				logs:      chainBackend,
-				store:     stateStore,
-				overlay:   swarmAddress,
-				owner:     overlayEthAddress,
-				gasLimit:  contractGasLimit,
-				logger:    logger,
-				// the lane's rounds were committed with the startup length
-				roundLength: plan.startupLength,
-				blockTime:   blockTime,
-			})
-			joinEarlyLane = lane
-			pending = errors.Join(pending, laneRefusal, laneErr)
+			// a reveal owed in the join-early state of v0.1.6-rc.2 (#1008):
+			// sent here, next to the main early reveal, before any
+			// refusal is raised; the lane's rounds were committed with
+			// the startup length
+			drain, drainRefusal, drainErr := b.startJoinEarlyDrain(storageincentives.JoinEarlyDrainInputs{
+				Main:        revealer,
+				Contracts:   redistributionContracts,
+				ChainID:     chainID,
+				RoundLength: plan.startupLength,
+				Logger:      logger,
+			}, blockTime)
+			joinEarlyDrain = drain
+			pending = errors.Join(pending, drainRefusal, drainErr)
 		} else {
 			revealer = nil
 		}
-		pending = errors.Join(pending, useNewRefusal)
 
 		// Checks 4 and 6 at start (spec section 5.3), after the early
 		// reveal has started, as every start refusal: a stated length must
@@ -973,7 +972,7 @@ func NewBee(
 	// one may be what was refused (spec section 12).
 	if pending != nil {
 		if revealer != nil {
-			setMinWaitBlockTime(revealer, joinEarlyLane, max(o.BlockTime, chainprofile.NetworkBlockTime(networkID)))
+			setMinWaitBlockTime(revealer, joinEarlyDrain, max(o.BlockTime, chainprofile.NetworkBlockTime(networkID)))
 		}
 		return nil, pending
 	}
@@ -1082,12 +1081,12 @@ func NewBee(
 	// owed reveal, bounded as above.
 	if chainEnabled {
 		cctx, cancel := context.WithTimeout(ctx, startChecksTimeout)
-		res, err := runStartChecks(cctx, logger, chainBackend, chainCfg, *profile, o.BlockTime, o.BlockTimeSet, runsLottery, checkFailures)
+		res, err := runStartChecks(cctx, logger, chainBackend, chainCfg, *profile, o.BlockTime, o.BlockTimeSet, runsLottery, startCheckRoundLength(roundTracker, persistedChain, havePersistedChain), checkFailures)
 		cancel()
 		startChecks.add(res)
 		if err != nil {
 			if revealer != nil {
-				setMinWaitBlockTime(revealer, joinEarlyLane, refusalWaitBlockTime(o.BlockTime, chainprofile.NetworkBlockTime(networkID), res.MeasuredBlockTime))
+				setMinWaitBlockTime(revealer, joinEarlyDrain, refusalWaitBlockTime(o.BlockTime, chainprofile.NetworkBlockTime(networkID), res.MeasuredBlockTime))
 			}
 			return nil, err
 		}
@@ -1796,15 +1795,17 @@ func NewBee(
 		}
 	}()
 
-	stakingContractAddress := chainCfg.StakingAddress
+	// staking does not switch: version 0 of its list (#947)
+	stakingVersion := stakingVersion0(chainCfg.StakingVersions)
+	stakingContractAddress := stakingVersion.Address
 
-	stakingContract := staking.New(overlayEthAddress, stakingContractAddress, abiutil.MustParseABI(chainCfg.StakingABI), bzzTokenAddress, transactionService, common.BytesToHash(nonce), contractGasLimit, uint8(o.ReserveCapacityDoubling))
+	stakingContract := staking.New(overlayEthAddress, stakingContractAddress, abiutil.MustParseABI(stakingVersion.ABI), bzzTokenAddress, transactionService, common.BytesToHash(nonce), contractGasLimit, uint8(o.ReserveCapacityDoubling))
 	// Check 7 (spec section 12): the overlay staked for the node's address
 	// is read after the start-up overlay update below and again after each
 	// stake change the node sends; only a node that plays asks it.
 	var overlayCheck *chaincheck.OverlayCheck
 	if chainEnabled && runsLottery {
-		overlayCheck = chaincheck.NewOverlayCheck(chainBackend, stakingContractAddress, abiutil.MustParseABI(chainCfg.StakingABI), overlayEthAddress, swarmAddress.Bytes(), logger, checkFailures)
+		overlayCheck = chaincheck.NewOverlayCheck(chainBackend, stakingContractAddress, abiutil.MustParseABI(stakingVersion.ABI), overlayEthAddress, swarmAddress.Bytes(), logger, checkFailures)
 		stakingContract = &overlayCheckedStaking{Contract: stakingContract, check: overlayCheck}
 	}
 
@@ -1816,7 +1817,7 @@ func NewBee(
 	nativeBalanceFn := func(ctx context.Context) (*big.Int, error) {
 		return chainBackend.BalanceAt(ctx, overlayEthAddress, nil)
 	}
-	legacyStakeService, err := staking.NewLegacyStakeService(overlayEthAddress, bzzTokenAddress, transactionService, contractGasLimit, config.LegacyStakingDeployments(chainID), chainCfg.StakingABI, stakingContract, stateStore, chainID, nativeBalanceFn)
+	legacyStakeService, err := staking.NewLegacyStakeService(overlayEthAddress, bzzTokenAddress, transactionService, contractGasLimit, config.LegacyStakingDeployments(chainID), stakingVersion.ABI, stakingContract, stateStore, chainID, nativeBalanceFn)
 	if err != nil {
 		return nil, fmt.Errorf("legacy stake service: %w", err)
 	}
@@ -1936,7 +1937,7 @@ func NewBee(
 			agent, err = storageincentives.New(
 				swarmAddress,
 				chainBackend,
-				redistributionContract,
+				redistributionContracts,
 				postageStampContractService,
 				stakingContract,
 				localStore,
@@ -1948,7 +1949,7 @@ func NewBee(
 				saludService,
 				logger,
 				o.ReserveProofMode,
-				joinEarlyAgentOptions(joinEarlyLane)...,
+				drainAgentOptions(joinEarlyDrain)...,
 			)
 			if err != nil {
 				return nil, fmt.Errorf("storage incentives agent: %w", err)
@@ -2455,22 +2456,31 @@ func swapAddressSetting(flag string, profileAddr common.Address, chainID int64, 
 	return profileAddr.Hex()
 }
 
-// revealerContractAddress is the redistribution contract the lottery uses.
-// On a refused start (spec section 12) it is the contract the node last
-// committed to, which is where a reveal owed from before the restart must
-// go, or, with nothing persisted, the one the network-ID profile with the
-// flags gives, which is today's configuration.
-func revealerContractAddress(refused bool, chainCfg config.ChainConfig, fallback *chainprofile.Profile, chainID int64, persisted storageincentives.ChainState, havePersisted bool) common.Address {
-	switch {
-	case !refused:
-		return chainCfg.RedistributionAddress
-	case havePersisted:
-		return persisted.RedistributionAddress
-	case fallback != nil:
+// lotteryVersions is the redistribution version list the lottery plays
+// with (#947). On a refused start (spec section 12) it is the list of the
+// network-ID profile with the flags, which is today's configuration; the
+// owed reveal then follows the commit's own target (Revealer.roundAddress).
+func lotteryVersions(refused bool, chainCfg config.ChainConfig, fallback *chainprofile.Profile, chainID int64) []config.ContractVersion {
+	if refused && fallback != nil {
 		cfg, _ := fallback.ChainConfig(chainID)
-		return cfg.RedistributionAddress
+		return cfg.RedistributionVersions
+	}
+	return chainCfg.RedistributionVersions
+}
+
+// recordSeed is the redistribution address the persisted chain record
+// starts from before the first commit of this run: the persisted one when
+// there is one, so that ConfirmChain keeps confirming it, otherwise the
+// address played before the switch. recordChain sets the address of each
+// commit's round before the commit's write (#947).
+func recordSeed(versions []config.ContractVersion, persisted storageincentives.ChainState, havePersisted bool) common.Address {
+	switch {
+	case havePersisted && persisted.RedistributionAddress != (common.Address{}):
+		return persisted.RedistributionAddress
+	case len(versions) > 0:
+		return versions[0].Address
 	default:
-		return chainCfg.RedistributionAddress
+		return common.Address{}
 	}
 }
 
@@ -2501,10 +2511,6 @@ type lotteryInputs struct {
 	// owed.
 	owedRound uint64
 	owed      bool
-	// useNew is the new redistribution contract the main play uses from
-	// this start (redistribution-use-new-contract, #1001); zero for the
-	// configured one.
-	useNew common.Address
 }
 
 // postageAheadOfHeadError is the start-up refusal when the stored postage
@@ -2540,8 +2546,10 @@ func clearHighestHeadOnResync(logger log.Logger, store storage.StateStorer, resy
 type lotteryPlan struct {
 	// roundLength is the stated round length, 0 with auto.
 	roundLength uint64
-	// contract is the redistribution contract the lottery sends to.
-	contract common.Address
+	// versions is the redistribution version list the lottery plays
+	// with: the profile's, or on a refused start the network-ID
+	// profile's (#947).
+	versions []config.ContractVersion
 	// startupLength is the round length a round committed before this
 	// start is revealed with.
 	startupLength uint64
@@ -2583,15 +2591,11 @@ func planLottery(in lotteryInputs) lotteryPlan {
 	refused := p.refusal != nil
 
 	cfg, _ := in.profile.ChainConfig(in.chainID)
-	p.contract = revealerContractAddress(refused, cfg, in.fallback, in.chainID, in.persisted, in.havePersisted)
-	// a refused start keeps the contract an owed reveal goes to
-	if !refused && in.useNew != (common.Address{}) {
-		p.contract = in.useNew
-	}
+	p.versions = lotteryVersions(refused, cfg, in.fallback, in.chainID)
 	p.persist = storageincentives.ChainState{
 		RoundLength:           p.roundLength,
 		ChainID:               in.chainID,
-		RedistributionAddress: p.contract,
+		RedistributionAddress: recordSeed(p.versions, in.persisted, in.havePersisted),
 	}
 
 	if refused && in.havePersisted && in.chainID != in.persisted.ChainID && in.owed {

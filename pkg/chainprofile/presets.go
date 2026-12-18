@@ -88,8 +88,10 @@ func fromChainConfig(name string, c config.ChainConfig, blockTime time.Duration)
 			ABI:                      ABIV094,
 			PostageStamp:             c.PostageStampAddress,
 			PostageStampDeployBlock:  c.PostageStampStartBlock,
-			Redistribution:           c.RedistributionAddress,
-			Staking:                  c.StakingAddress,
+			Redistribution:           version0(c.RedistributionVersions),
+			Staking:                  version0(c.StakingVersions),
+			RedistributionVersions:   append([]config.ContractVersion(nil), c.RedistributionVersions...),
+			StakingVersions:          append([]config.ContractVersion(nil), c.StakingVersions...),
 			SwapFactory:              c.CurrentFactoryAddress,
 			SwapPriceOracle:          c.SwapPriceOracleAddress,
 			ChequebookBytecodeHashes: append([][32]byte(nil), c.AcceptedChequebookBytecodeHashes...),
@@ -197,4 +199,12 @@ func custom(blockTime time.Duration) Profile {
 	p := fromChainConfig(NameCustom, config.ChainConfig{ChainID: FromEndpoint}, blockTime)
 	p.Tokens.SwarmDecimals = defaultSwarmDecimals
 	return p
+}
+
+// version0 is the address of a list's version 0, zero for an empty list.
+func version0(vs []config.ContractVersion) common.Address {
+	if len(vs) == 0 {
+		return common.Address{}
+	}
+	return vs[0].Address
 }

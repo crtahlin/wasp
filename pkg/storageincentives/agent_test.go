@@ -534,7 +534,7 @@ func createServiceWithTracker(
 	return storageincentives.New(
 		addr,
 		backend,
-		contract,
+		redistribution.Single(contract),
 		postageContract,
 		stakingContract,
 		reserve,
@@ -555,7 +555,7 @@ func newRevealer(store storage.StateStorer, contract redistribution.Contract, tx
 	if err != nil {
 		return nil, err
 	}
-	return storageincentives.NewRevealer(state, contract, txService, backend, blockTime, blocksPerRound, log.Noop), nil
+	return storageincentives.NewRevealer(state, redistribution.Single(contract), txService, backend, blockTime, blocksPerRound, log.Noop), nil
 }
 
 // revealBackend gives an agent test's chain backend the nonce read the

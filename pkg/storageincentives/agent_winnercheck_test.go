@@ -125,7 +125,7 @@ func runWinnerCheck(t *testing.T, ctx context.Context, answer func(call int) (bo
 	f.agent.blockTime = func() time.Duration { return testBlockTime }
 	f.agent.batchExpirer = contractMock.New(contractMock.WithExpiresBatchesFunc(func(context.Context) error { return nil }))
 	contract := &scriptedWinnerContract{fakeContract: f.contract, answer: answer, salt: testutil.RandBytes(t, 32)}
-	f.agent.contract = contract
+	f.agent.contracts = redistribution.Single(contract)
 
 	anchor1 := testutil.RandBytes(t, 32)
 	sample := storer.RandSample(t, anchor1)

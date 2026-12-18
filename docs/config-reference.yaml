@@ -339,59 +339,16 @@
 ## raised after any owed reveal has been sent.
 # storage-incentives-phase-check-blocks: 5
 
-## play the early-live redistribution contract next to the current one
-## before the mainnet switch round 329983 (default false; wasp #1001).
-##
-## Another overlay's claim on the new contract can take a round's single
-## price adjustment, after which this node's won claim on the current contract
-## reverts with PriceAlreadyAdjusted(). On, the node also commits on the new
-## contract in a round where it is selected there and another overlay already
-## committed there by the watch block, 2 blocks deep; never otherwise, because
-## it would then be an early player itself. It reveals and claims there with
-## the same checks as on the current contract. Costs, on: one extra sample in
-## the rounds where it is selected on the new contract (about 1 in 512), an
-## extra commit, reveal and claim in joined rounds, one eth_getLogs per round,
-## and the stake risk of its own reveal there. Off: a won round is lost
-## whenever another overlay's new-contract claim is mined first. A joined
-## round can freeze an early player whose reveal disagrees, by the contract's
-## own rule; an early player whose reveal agrees is never frozen. Keep it on
-## until round 329983 once enabled; after that it does nothing. An owed reveal
-## on the new contract is sent whatever this setting says. See
-## docs/experiments/join-early-contract/spec.md.
+## removed with the join-early lane and the two-contract play of
+## v0.1.6-rc.2 (#1001, #1008): no effect. The node plays the contract of each
+## round by itself (#947). Accepted for one release, each with one warning at
+## start, so that a bee.yaml naming them still starts; remove them, the next
+## release refuses them.
 # redistribution-join-early-contract: false
-
-## the last block-in-round at which another overlay's commit on the new
-## contract counts (default 0: the largest valid value for the round length,
-## L/4 - 5, which is 33 at 152-block rounds; a larger value is capped there).
-## Waiting costs nothing: the lane's sample is taken before the commit phase
-## and the main play never waits for it. Lowering it misses overlays that
-## commit later. A commit mined after L/4 - 5 can never be answered: it needs
-## 2 blocks of depth and the node's own commit 1 more block, before the
-## contract stops accepting commits at L/4 - 2 (measured on 2026-12-18: 73 of
-## 84 commits at block 2, 83 by block 7, one at 36).
 # redistribution-join-early-watch-blocks: 0
-
-## when another overlay committed on the new contract in one of the last N
-## rounds, sample for the new contract first and for the current one only if
-## that still fits (default 4; 0 never; at most 64). Raising it more often
-## skips the current contract's sample on a node whose two samples do not fit
-## in one window; lowering it misses joins after short gaps, and below 3 no
-## longer bridges the two rounds a newly staked overlay must wait.
 # redistribution-join-early-precedence-rounds: 4
-
-## test chains only: the new contract's address and the first round the lane
-## does not play, both or neither; refused on chains 100 and 11155111.
 # redistribution-join-early-contract-address: ""
 # redistribution-join-early-until-round: 0
-
-## play the storage lottery on the new Redistribution contract from this
-## start, instead of the current one (default false; #1001). Chain 100, or a
-## test chain with the two join-early overrides above; refused on any other
-## chain. A reveal owed from before the start goes to the contract its commit
-## went to (the stored commit transaction's target, else the persisted
-## chain record), and that round's claim is skipped; turning it off again
-## works the same way. Change it only by a restart. Removed when the
-## per-round contract switch (#947) lands.
 # redistribution-use-new-contract: false
 
 ## wait, on a stop, for a pending storage-lottery reveal (default true).

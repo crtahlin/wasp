@@ -1,5 +1,5 @@
-cfe294a41369288166dafc88f04eeee1d05c25b4fd7b829d5993e955d24a7c82
-go.mod github.com/ethersphere/go-storage-incentives-abi v0.9.4
+342d5abd7aa75744963a3b402dfe43558e7c9557a0d84474f1bae63b061559cf
+go.mod github.com/ethersphere/go-storage-incentives-abi v0.9.5
 pkg/config/chain.go ChainID: abi.MainnetChainID,
 pkg/config/chain.go ChainID: abi.TestnetChainID,
 pkg/config/chain.go NetworkID: abi.MainnetNetworkID,

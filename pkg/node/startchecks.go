@@ -10,11 +10,14 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethersphere/bee/v2/pkg/chaincheck"
 	"github.com/ethersphere/bee/v2/pkg/chainprofile"
 	"github.com/ethersphere/bee/v2/pkg/config"
 	"github.com/ethersphere/bee/v2/pkg/log"
+	"github.com/ethersphere/bee/v2/pkg/storageincentives"
 	"github.com/ethersphere/bee/v2/pkg/storageincentives/staking"
 	"github.com/ethersphere/bee/v2/pkg/util/abiutil"
 	sio "github.com/ethersphere/go-storage-incentives-abi/abi"
@@ -29,25 +32,64 @@ const startChecksTimeout = 30 * time.Second
 // the storage incentives checks all four contracts and makes all seven
 // address reads; any other node with a chain checks PostageStamp and
 // Staking and reads the two bzzToken() answers.
-func runStartChecks(ctx context.Context, logger log.Logger, backend chaincheck.Backend, chainCfg config.ChainConfig, profile chainprofile.Profile, explicitBlockTime time.Duration, explicit, lottery bool, failures *chaincheck.Failures) (chaincheck.Result, error) {
+//
+// With more than one Redistribution version listed (#947), the version of
+// the round of the latest head, head / roundLength, is checked as before
+// and can refuse the start; every other version is checked warn-only. A
+// pinned contracts.bytecode-hashes.redistribution applies to version 0
+// only. When the head cannot be read, version 0 is the one that can
+// refuse.
+func runStartChecks(ctx context.Context, logger log.Logger, backend chaincheck.Backend, chainCfg config.ChainConfig, profile chainprofile.Profile, explicitBlockTime time.Duration, explicit, lottery bool, roundLength uint64, failures *chaincheck.Failures) (chaincheck.Result, error) {
+	versions := chainCfg.RedistributionVersions
+	var head *types.Header
+	if len(versions) > 1 {
+		if h, err := backend.HeaderByNumber(ctx, nil); err == nil && h != nil {
+			head = h
+		}
+	}
+	active := activeVersion(versions, head, roundLength)
+	hashes := make(map[string][32]byte, len(profile.Contracts.BytecodeHashes))
+	for k, v := range profile.Contracts.BytecodeHashes {
+		if k != chaincheck.ContractRedistribution || active == 0 {
+			hashes[k] = v
+		}
+	}
+	var others []chaincheck.ContractRef
+	for i, v := range versions {
+		if i == active {
+			continue
+		}
+		ref := chaincheck.ContractRef{Address: v.Address, ABI: abiutil.MustParseABI(v.ABI)}
+		if pin, ok := profile.Contracts.BytecodeHashes[chaincheck.ContractRedistribution]; ok && i == 0 {
+			ref.BytecodeHash = &pin
+		}
+		others = append(others, ref)
+	}
+	var redistribution config.ContractVersion
+	if len(versions) > 0 {
+		redistribution = versions[active]
+	}
+	staking := stakingVersion0(chainCfg.StakingVersions)
 	return chaincheck.Start(ctx, chaincheck.StartOptions{
-		Backend: backend,
+		Backend:             backend,
+		Head:                head,
+		OtherRedistribution: others,
 		Addresses: chaincheck.Addresses{
 			PostageStamp:       chainCfg.PostageStampAddress,
-			Redistribution:     chainCfg.RedistributionAddress,
-			Staking:            chainCfg.StakingAddress,
+			Redistribution:     redistribution.Address,
+			Staking:            staking.Address,
 			Token:              chainCfg.TokenContractAddress,
 			StoragePriceOracle: profile.Contracts.StoragePriceOracle,
 		},
 		ABIs: chaincheck.ABIs{
 			PostageStamp:   abiutil.MustParseABI(chainCfg.PostageStampABI),
-			Redistribution: abiutil.MustParseABI(chainCfg.RedistributionABI),
-			Staking:        abiutil.MustParseABI(chainCfg.StakingABI),
+			Redistribution: parseABIOrEmpty(redistribution.ABI),
+			Staking:        parseABIOrEmpty(staking.ABI),
 			// pkg/config carries no PriceOracle ABI; the v0.9.4 mainnet and
 			// testnet ones are identical (spec section 5.2)
 			PriceOracle: abiutil.MustParseABI(sio.MainnetPriceOracleABI),
 		},
-		BytecodeHashes:    profile.Contracts.BytecodeHashes,
+		BytecodeHashes:    hashes,
 		Lottery:           lottery,
 		BlockTime:         explicitBlockTime,
 		BlockTimeExplicit: explicit,
@@ -71,11 +113,15 @@ func refusalWaitBlockTime(configured, network, measured time.Duration) time.Dura
 type startCheckReport struct {
 	passed  []string
 	notRead []string
+	// warnings are the disagreements of the other listed Redistribution
+	// versions, which do not refuse the start (#947)
+	warnings []string
 }
 
 func (r *startCheckReport) add(res chaincheck.Result) {
 	r.passed = append(r.passed, res.Passed...)
 	r.notRead = append(r.notRead, res.NotRead...)
+	r.warnings = append(r.warnings, res.Warnings...)
 }
 
 func (r *startCheckReport) pass(checks ...string)   { r.passed = append(r.passed, checks...) }
@@ -98,6 +144,9 @@ func (r *startCheckReport) log(logger log.Logger) {
 	kv := []any{"checks", strings.Join(chaincheck.Order(r.passed), ", ")}
 	if len(r.notRead) > 0 {
 		kv = append(kv, "not_read", strings.Join(chaincheck.Order(r.notRead), ", "))
+	}
+	if len(r.warnings) > 0 {
+		kv = append(kv, "other_redistribution_versions", strings.Join(r.warnings, "; "))
 	}
 	logger.Info("chain checks passed", kv...)
 }
@@ -147,4 +196,37 @@ func (s *overlayCheckedStaking) MigrateStake(ctx context.Context) (common.Hash, 
 	h, err := s.Contract.MigrateStake(ctx)
 	s.changed(err)
 	return h, err
+}
+
+// activeVersion is the index of the Redistribution version of the round
+// of head, with roundLength (152 when not known); 0 without a head.
+func activeVersion(versions []config.ContractVersion, head *types.Header, roundLength uint64) int {
+	if head == nil || head.Number == nil || len(versions) == 0 {
+		return 0
+	}
+	if roundLength == 0 {
+		roundLength = storageincentives.DefaultBlocksPerRound
+	}
+	return config.VersionIndex(versions, head.Number.Uint64()/roundLength)
+}
+
+// parseABIOrEmpty parses an ABI; an empty string, as on a chain without
+// compiled-in contracts, is an empty ABI, as before.
+func parseABIOrEmpty(raw string) abi.ABI {
+	if raw == "" {
+		return abi.ABI{}
+	}
+	return abiutil.MustParseABI(raw)
+}
+
+// startCheckRoundLength is the round length the start checks pick the
+// active Redistribution version with: the round tracker's when known,
+// otherwise the startup length (persisted, or 152).
+func startCheckRoundLength(t *storageincentives.RoundTracker, persisted storageincentives.ChainState, havePersisted bool) uint64 {
+	if t != nil {
+		if l := t.Length(); l != 0 {
+			return l
+		}
+	}
+	return startupRoundLength(persisted, havePersisted)
 }

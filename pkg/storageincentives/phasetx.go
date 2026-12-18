@@ -56,10 +56,7 @@ func withOraclePause(c redistribution.Contract) phaseTxOption {
 const priceAdjustedLine = "round's price already adjusted by a claim on another contract; not claiming here"
 
 // The contract label of ClaimPriceAdjusted.
-const (
-	claimContractCurrent = "current"
-	claimContractEarly   = "early"
-)
+const claimContractCurrent = "current"
 
 // stepBackend is the part of the chain backend the phase steps read.
 type stepBackend interface {

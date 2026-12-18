@@ -22,6 +22,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethersphere/bee/v2/pkg/chaincheck"
+	"github.com/ethersphere/bee/v2/pkg/config"
 	"github.com/ethersphere/bee/v2/pkg/log"
 	"github.com/ethersphere/bee/v2/pkg/util/abiutil"
 	sio "github.com/ethersphere/go-storage-incentives-abi/abi"
@@ -30,7 +31,7 @@ import (
 var (
 	abis = chaincheck.ABIs{
 		PostageStamp:   abiutil.MustParseABI(sio.MainnetPostageStampABI),
-		Redistribution: abiutil.MustParseABI(sio.MainnetRedistributionABI),
+		Redistribution: abiutil.MustParseABI(config.Mainnet.RedistributionVersions[0].ABI),
 		Staking:        abiutil.MustParseABI(sio.MainnetStakingABI),
 		PriceOracle:    abiutil.MustParseABI(sio.MainnetPriceOracleABI),
 	}

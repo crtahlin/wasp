@@ -17,6 +17,7 @@ import (
 	contractMock "github.com/ethersphere/bee/v2/pkg/postage/postagecontract/mock"
 	statestore "github.com/ethersphere/bee/v2/pkg/statestore/mock"
 	"github.com/ethersphere/bee/v2/pkg/storageincentives"
+	"github.com/ethersphere/bee/v2/pkg/storageincentives/redistribution"
 	stakingmock "github.com/ethersphere/bee/v2/pkg/storageincentives/staking/mock"
 	"github.com/ethersphere/bee/v2/pkg/storer"
 	resMock "github.com/ethersphere/bee/v2/pkg/storer/mock"
@@ -66,7 +67,7 @@ func TestAgentMarksTheLotterySample(t *testing.T) {
 		}
 		agent, err := storageincentives.New(
 			swarm.RandAddress(t),
-			backend, mc, contractMock.New(contractMock.WithExpiresBatchesFunc(func(context.Context) error { return nil })),
+			backend, redistribution.Single(mc), contractMock.New(contractMock.WithExpiresBatchesFunc(func(context.Context) error { return nil })),
 			stakingmock.New(stakingmock.WithIsFrozen(func(context.Context, uint64) (bool, error) { return false, nil })),
 			reserve,
 			func() bool { return true },
