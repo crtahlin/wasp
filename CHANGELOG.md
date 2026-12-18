@@ -4,6 +4,51 @@ Changes this fork makes to upstream Bee. Upstream's own changes are absorbed as
 single `chore(upstream)` entries — see `.upstream-base` for the release this
 build derives from, and upstream's release notes for what it contains.
 
+## [0.1.6-rc.2](https://github.com/crtahlin/wasp/releases/tag/v0.1.6-rc.2) - 2026-12-18
+
+### Bug fixes
+- handle round 0 and a break in block numbers ([#912](https://github.com/crtahlin/wasp/pull/912)) ([#935](https://github.com/crtahlin/wasp/pull/935))
+- never reuse a nonce the node saw mined ([#938](https://github.com/crtahlin/wasp/pull/938))
+- measure the block time over five minutes of headers ([#944](https://github.com/crtahlin/wasp/pull/944))
+- check the round anchor before every commit ([#984](https://github.com/crtahlin/wasp/pull/984))
+- play the early-live lottery contract next to the current one ([#1001](https://github.com/crtahlin/wasp/pull/1001)) ([#1005](https://github.com/crtahlin/wasp/pull/1005))
+
+### Documentation
+- spec placing chunks on disk by address prefix ([#886](https://github.com/crtahlin/wasp/pull/886))
+- spec for the chain profile ([#917](https://github.com/crtahlin/wasp/pull/917))
+- list #924, bee deploy passing chain ID 0 ([#926](https://github.com/crtahlin/wasp/pull/926))
+- ledger rows for #913, #902 and #903 ([#932](https://github.com/crtahlin/wasp/pull/932))
+- spec for a nonce floor against a lagging endpoint ([#937](https://github.com/crtahlin/wasp/pull/937))
+- ledger rows for #912 and #907 ([#940](https://github.com/crtahlin/wasp/pull/940))
+- ledger row for #934 ([#941](https://github.com/crtahlin/wasp/pull/941))
+- spec for smoothing the measured block time ([#942](https://github.com/crtahlin/wasp/pull/942))
+- runbook for a chain switch ([#943](https://github.com/crtahlin/wasp/pull/943))
+- ledger row for #556 ([#965](https://github.com/crtahlin/wasp/pull/965))
+- spec for stale round data after a renumbering ([#976](https://github.com/crtahlin/wasp/pull/976))
+- spec for pending transactions after a history replacement ([#989](https://github.com/crtahlin/wasp/pull/989))
+- spec for widening the peer search on want-self ([#980](https://github.com/crtahlin/wasp/pull/980))
+- spec for the bench abuse client ([#990](https://github.com/crtahlin/wasp/pull/990))
+- spec for the overdraft wait before want-self ([#987](https://github.com/crtahlin/wasp/pull/987))
+- spec for abuse counters in pushsync and pullsync ([#977](https://github.com/crtahlin/wasp/pull/977))
+- spec for the repeat fast path ([#992](https://github.com/crtahlin/wasp/pull/992))
+- ledger row for #933 ([#1004](https://github.com/crtahlin/wasp/pull/1004))
+
+### Features
+- chain profile with presets for Gnosis, Gnosis EEZ, Ethereum and Sepolia ([#902](https://github.com/crtahlin/wasp/pull/902)) ([#925](https://github.com/crtahlin/wasp/pull/925))
+- read round and phase timing from the contract ([#903](https://github.com/crtahlin/wasp/pull/903)) ([#929](https://github.com/crtahlin/wasp/pull/929))
+- start-up and runtime checks against the chain and contracts ([#939](https://github.com/crtahlin/wasp/pull/939))
+- widen the peer search on want-self behind a setting ([#981](https://github.com/crtahlin/wasp/pull/981))
+- abuse client that repeats push-sync deliveries ([#991](https://github.com/crtahlin/wasp/pull/991))
+- wait for the overdraft refresh before want-self ([#988](https://github.com/crtahlin/wasp/pull/988))
+- answer a repeat of a chunk in the reserve without the work ([#993](https://github.com/crtahlin/wasp/pull/993))
+
+### Other
+- abuse counters in pushsync and pullsync ([#978](https://github.com/crtahlin/wasp/pull/978))
+- merge the abuse counters branch with main into the repeat fast path
+
+### Testing
+- local test chain with chosen block time and round length ([#913](https://github.com/crtahlin/wasp/pull/913)) ([#921](https://github.com/crtahlin/wasp/pull/921))
+
 ## [0.1.6-rc.1](https://github.com/crtahlin/wasp/releases/tag/v0.1.6-rc.1) - 2026-11-30
 
 ### Bug fixes
