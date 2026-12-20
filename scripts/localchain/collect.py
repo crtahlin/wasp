@@ -468,12 +468,16 @@ def summarise(meta, rows, nodes, txs, header_rows, no_chain=None):
         span = ts[-1][1] - ts[0][1] if len(ts) > 1 else 0
         lines.append(f"- blocks recorded: {len(ts)}, wall time {span:.0f} s, mean {span / max(1, len(ts) - 1):.3f} s per block")
         # From #922 the deploy and the stakes are mined one block per
-        # transaction; the block time is measured on the blocks after them.
+        # transaction; the block time is measured on the blocks after them,
+        # and after the last step back, whose blocks repeat numbers already
+        # recorded (the mean above counts every recorded row).
         paused = meta.get("paused_until_block")
-        timed = [r for r in ts if paused is not None and r[0] > paused]
+        last_back = max([i for i in range(1, len(ts)) if ts[i][0] <= ts[i - 1][0]], default=0)
+        timed = [r for r in ts[last_back:] if paused is not None and r[0] > paused]
         if len(timed) > 1:
             tspan = timed[-1][1] - timed[0][1]
-            lines.append(f"- one block per transaction up to block {paused}; from block {timed[0][0]}: "
+            since = "after the last step back, " if last_back else ""
+            lines.append(f"- one block per transaction up to block {paused}; {since}from block {timed[0][0]}: "
                          f"{tspan / (timed[-1][0] - timed[0][0]):.3f} s per block")
     lines.append("")
     lines.append("| Node | First commit round | Commits in rounds 0 to 2 | Round 2 reason | Winner-check reverts (NotClaimPhase) | Winner-check retries | Round disagreements |")

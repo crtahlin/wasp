@@ -1191,6 +1191,270 @@ class RunSettingsTest(unittest.TestCase):
             self.assertNotIn("chain scan: not made", f.read())
 
 
+    def test_wait_block_without_a_run_uses_lc_port(self):
+        # as before #923: no LC_RUN and no current run, so LC_PORT decides
+        env = {"LC_ROOT": tempfile.mkdtemp(), "LC_PORT": str(self.port), "PYTHONDONTWRITEBYTECODE": "1"}
+        r = sh(env, "wait-block", "400", timeout=10)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_node_start_uses_the_runs_port(self):
+        # #923, review of #1017: `node start` waits for the API on the port
+        # of run.json, with LC_PORT naming another one
+        api = free_port()
+        self.write_run({"round_length": 152, "block_time": 1, "port": api - 98, "nodes": 1})
+        with open(os.path.join(self.run_dir, "nodes", "n1", "bee.yaml"), "w") as f:
+            f.write("api-addr: x\n")
+        args = os.path.join(self.run_dir, "args.jsonl")
+        stub = os.path.join(self.run_dir, "fakebee")
+        with open(stub, "w") as f:
+            f.write(FAKE_BEE.format(here=os.path.dirname(os.path.abspath(__file__)), out=args, port=api))
+        os.chmod(stub, 0o755)
+        env = dict(self.vars, LC_BIN_N1=stub)
+        try:
+            r = sh(env, "node", "start", "n1", timeout=180)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("n1 started", r.stdout)
+        finally:
+            sh(env, "node", "stop", "n1")
+
+
+class StubChain(BaseHTTPRequestHandler):
+    """The chain behind the stub anvil of MiningTest: it mines one block
+    per transaction from head 13, as anvil without --block-time does, and
+    appends every request to the file named by `log`."""
+    protocol_version = "HTTP/1.1"
+    log = None
+    head = 13
+    receipts = {}
+
+    def log_message(self, *a):
+        pass
+
+    def do_POST(self):
+        req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        m, p = req["method"], req.get("params") or []
+        with open(StubChain.log, "a") as f:
+            f.write(json.dumps([m, p]) + "\n")
+        res = None
+        if m == "eth_blockNumber":
+            res = hex(StubChain.head)
+        elif m == "eth_sendTransaction":
+            StubChain.head += 1
+            h = "0x" + format(StubChain.head, "064x")
+            StubChain.receipts[h] = StubChain.head
+            res = h
+        elif m == "eth_getTransactionReceipt":
+            b = StubChain.receipts.get(p[0])
+            res = {"status": "0x1", "blockNumber": hex(b), "logs": []} if b is not None else None
+        elif m == "eth_getBlockByNumber":
+            n = StubChain.head if p[0] == "latest" else int(p[0], 16)
+            res = {"number": hex(n), "timestamp": hex(1000 + n), "transactions": []} if n <= StubChain.head else None
+        elif m == "anvil_dumpState":
+            res = "0x" + b'{"blocks": []}'.hex()
+        body = json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": res}).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+class FakeNode(BaseHTTPRequestHandler):
+    """The API of a stub node for `nodes`: healthy, holding a usable batch
+    and a full reserve, so that the setup runs to its end."""
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *a):
+        pass
+
+    def answer(self, body, ctype="application/json"):
+        if not isinstance(body, bytes):
+            body = json.dumps(body, separators=(",", ":")).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        p = self.path
+        if p == "/addresses":
+            self.answer({"underlay": ["/ip4/127.0.0.1/tcp/1/p2p/x"]})
+        elif p == "/stamps":
+            self.answer({"stamps": [{"batchID": "ab" * 32}]})
+        elif p.startswith("/stamps/"):
+            self.answer({"batchID": "ab" * 32, "usable": True})
+        elif p == "/status":
+            self.answer({"reserveSize": 4096})
+        elif p == "/metrics":
+            self.answer(b"bee_salud_healthy 1\n", "text/plain")
+        else:
+            self.answer({"status": "ok"})
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        self.answer({"reference": "00" * 32})
+
+    def do_PUT(self):
+        self.answer({})
+
+
+STUB_ANVIL = '''#!/usr/bin/env python3
+# A stand-in for anvil: records its arguments and serves StubChain.
+import json, os, signal, sys
+sys.path.insert(0, {here!r})
+from http.server import ThreadingHTTPServer
+import test_localchain as t
+if "--version" in sys.argv:
+    print("anvil Version: stub")
+    sys.exit(0)
+open({args!r}, "a").write(json.dumps(sys.argv[1:]) + "\\n")
+# a background job of a non-interactive shell starts with SIGINT ignored
+signal.signal(signal.SIGINT, lambda *a: os._exit(0))
+signal.signal(signal.SIGTERM, lambda *a: os._exit(0))
+t.StubChain.log = {calls!r}
+srv = ThreadingHTTPServer(("127.0.0.1", int(sys.argv[sys.argv.index("--port") + 1])), t.StubChain)
+srv.serve_forever()
+'''
+
+STUB_NODE = '''#!/usr/bin/env python3
+# A stand-in for the wasp binary: init writes a key file, start serves
+# FakeNode on the api-addr of the configuration.
+import json, os, signal, sys
+sys.path.insert(0, {here!r})
+from http.server import ThreadingHTTPServer
+import test_localchain as t
+a = sys.argv[1:]
+if a[0] == "version":
+    print("wasp 0.0.0-stub")
+    sys.exit(0)
+conf = dict(ln.split(": ", 1) for ln in open(a[a.index("--config") + 1]).read().splitlines() if ": " in ln and not ln.startswith("#"))
+if a[0] == "init":
+    os.makedirs(conf["data-dir"] + "/keys", exist_ok=True)
+    json.dump({{"address": "11" * 20}}, open(conf["data-dir"] + "/keys/swarm.key", "w"))
+    sys.exit(0)
+signal.signal(signal.SIGTERM, lambda *a: os._exit(0))
+ThreadingHTTPServer(("127.0.0.1", int(conf["api-addr"].rsplit(":", 1)[1])), t.FakeNode).serve_forever()
+'''
+
+
+def free_base_port():
+    """A port P with P, P+98, P+99 and P+100 free: anvil and node 1."""
+    import random
+    for _ in range(200):
+        p = random.randint(20000, 60000)
+        ok = True
+        for q in (p, p + 98, p + 99, p + 100):
+            s = socket.socket()
+            try:
+                s.bind(("127.0.0.1", q))
+            except OSError:
+                ok = False
+            finally:
+                s.close()
+        if ok:
+            return p
+    raise RuntimeError("no free ports")
+
+
+class MiningTest(unittest.TestCase):
+    """The mining switch of #922 in `up`, `start` and `nodes`, against a
+    stub anvil, a stub deploy and stub nodes."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        here = os.path.dirname(os.path.abspath(__file__))
+        self.args, self.calls = os.path.join(self.tmp, "anvil-args.jsonl"), os.path.join(self.tmp, "calls.jsonl")
+        bindir = os.path.join(self.tmp, "bin")
+        os.makedirs(bindir)
+        stubs = {"anvil": STUB_ANVIL.format(here=here, args=self.args, calls=self.calls),
+                 "wasp": STUB_NODE.format(here=here),
+                 # preflight wants docker on PATH; the stub deploy never calls it
+                 "docker": "#!/bin/sh\nexit 0\n"}
+        for name, text in stubs.items():
+            with open(os.path.join(bindir, name), "w") as f:
+                f.write(text)
+            os.chmod(os.path.join(bindir, name), 0o755)
+        tpl = os.path.join(self.tmp, "contracts")
+        os.makedirs(tpl)
+        deployed = {"contracts": dict(SWITCH_DEPLOYED["contracts"], priceOracle={"address": "0x" + "bb" * 20, "block": 6})}
+        for name, text in {"deployed.json": json.dumps(deployed), "deployer.txt": "0x" + "cc" * 20 + "\n",
+                           "build.txt": "source_commit stub\n", "image.txt": "stub\n"}.items():
+            with open(os.path.join(tpl, name), "w") as f:
+                f.write(text)
+        deploy = os.path.join(self.tmp, "deploy.sh")
+        with open(deploy, "w") as f:
+            f.write(f'cp {tpl}/* "$3"/\n')
+        self.port = free_base_port()
+        self.run_dir = os.path.join(self.tmp, "run")
+        self.vars = {"ANVIL": os.path.join(bindir, "anvil"), "LC_DEPLOY_SCRIPT": deploy, "LC_MIN_FREE_MB": "0",
+                     "PATH": bindir + os.pathsep + os.environ["PATH"], "LC_ROOT": self.tmp, "LC_RUN": self.run_dir,
+                     "LC_PORT": str(self.port), "LC_NODES": "0", "LC_ROUND_LENGTH": "76", "LC_BLOCK_TIME": "5",
+                     "LC_BIN": os.path.join(bindir, "wasp"), "LC_UPLOAD_KB": "1", "PYTHONDONTWRITEBYTECODE": "1"}
+
+    def tearDown(self):
+        if os.path.exists(os.path.join(self.run_dir, "run.json")):
+            sh(self.vars, "down", timeout=120)
+
+    def run_json(self):
+        with open(os.path.join(self.run_dir, "run.json")) as f:
+            return json.load(f)
+
+    def launches(self):
+        with open(self.args) as f:
+            return [json.loads(x) for x in f.read().splitlines()]
+
+    def interval_calls(self):
+        with open(self.calls) as f:
+            return [json.loads(x)[1] for x in f.read().splitlines() if json.loads(x)[0] == "evm_setIntervalMining"]
+
+    def test_up_with_whole_seconds(self):
+        r = sh(self.vars, "up", timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        launches = self.launches()
+        self.assertEqual(len(launches), 1)
+        self.assertNotIn("--block-time", launches[0])
+        self.assertEqual(self.interval_calls(), [[5]])
+        m = self.run_json()
+        self.assertEqual((m["paused_until_block"], m["mining"], m["port"]), (13, "timed", self.port))
+
+    def test_up_with_a_fractional_block_time_restarts_anvil(self):
+        r = sh(dict(self.vars, LC_BLOCK_TIME="0.25"), "up", timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        launches = self.launches()
+        self.assertEqual(len(launches), 2)
+        self.assertNotIn("--block-time", launches[0])
+        second = launches[1]
+        self.assertEqual(second[second.index("--load-state") + 1], os.path.join(self.run_dir, "chain", "paused.json"))
+        self.assertEqual(second[second.index("--block-time") + 1], "0.25")
+        self.assertEqual(self.interval_calls(), [])
+        self.assertEqual(self.run_json()["paused_until_block"], 13)
+
+    def test_start_mines_per_transaction_until_the_stakes(self):
+        r = sh(dict(self.vars, LC_NODES="1"), "start", timeout=180)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.interval_calls(), [[5]])
+        m = self.run_json()
+        # setSampleMaxValue in 14, then transfer, approve and stake: 17
+        self.assertEqual((m["paused_until_block"], m["mining"], m["stake_blocks"]), (17, "timed", {"n1": 17}))
+
+    def test_nodes_on_a_run_from_before_922_does_not_switch(self):
+        r = sh(self.vars, "up", timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        m = self.run_json()
+        for k in ("mining", "paused_until_block"):
+            del m[k]
+        m["nodes"] = 1
+        with open(os.path.join(self.run_dir, "run.json"), "w") as f:
+            json.dump(m, f)
+        # the port and node count of the run, not of the environment
+        r = sh(dict(self.vars, LC_PORT=str(free_port()), LC_NODES="3"), "nodes", timeout=180)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.interval_calls(), [[5]])  # the one of `up`
+        m = self.run_json()
+        self.assertNotIn("paused_until_block", m)
+        self.assertEqual(m["stake_blocks"], {"n1": 17})
+
+
 def write_headers(rows):
     d = tempfile.mkdtemp()
     p = os.path.join(d, "headers.tsv")
@@ -1236,6 +1500,16 @@ class RateTest(unittest.TestCase):
         text = collect.summarise({"run": "t", "paused_until_block": 60}, {}, [], [], rows)
         self.assertIn("- one block per transaction up to block 60; from block 61: 5.000 s per block", text)
         self.assertNotIn("one block per transaction", collect.summarise({"run": "t"}, {}, [], [], rows))
+
+    def test_summary_block_time_after_a_step_back(self):
+        # review of #1017: after a step back the recorder writes block
+        # numbers again; the line measures from the last step back only
+        rows = [(b, seen) for b, _, seen in paused_then_timed()]
+        last_seen = rows[-1][1]
+        # back to block 90, then 30 blocks at 2 s (a `fault blocktime 2`)
+        rows += [(90 + i, last_seen + 10 + 2 * i) for i in range(30)]
+        text = collect.summarise({"run": "t", "paused_until_block": 60}, {}, [], [], rows)
+        self.assertIn("- one block per transaction up to block 60; after the last step back, from block 90: 2.000 s per block", text)
 
 
 if __name__ == "__main__":

@@ -63,6 +63,8 @@
 #                    chain profile file whose redistribution versions list
 #                    switches to the second contract at this round (wasp
 #                    #948); unset: no profile file, one contract
+#   LC_DEPLOY_SCRIPT for the unit tests: a script run with bash in place of
+#                    deploy.sh, with the same arguments
 #
 # Nothing is written into the repository. Keys are created by `bee init` in
 # each node's data directory under the run directory and never printed.
@@ -230,8 +232,8 @@ bg() { # pidfile logfile command...
 # timed_mining RUN: from one block per transaction to a block every BT
 # seconds (#922). The deploy and the stakes happen before it, so they no
 # longer take blocks of rounds 0 to 2. run.json records the last block
-# mined per transaction as paused_until_block; the first timed block is
-# the next one.
+# mined per transaction as paused_until_block (the first timed block is
+# the next one) and "mining" goes from "per-transaction" to "timed".
 timed_mining() {
 	local R=$1 at
 	at=$("$PY" "$HERE/chainctl.py" head "$URL")
@@ -247,7 +249,7 @@ timed_mining() {
 		stop_pid "$R/chain/anvil.pid" INT 30
 		start_anvil "$R" "$R/chain/paused.json"
 	fi
-	"$PY" -c 'import json,sys; m=json.load(open(sys.argv[1])); m["paused_until_block"]=int(sys.argv[2]); json.dump(m, open(sys.argv[1], "w"), indent=2)' "$R/run.json" "$at"
+	"$PY" -c 'import json,sys; m=json.load(open(sys.argv[1])); m["paused_until_block"]=int(sys.argv[2]); m["mining"]="timed"; json.dump(m, open(sys.argv[1], "w"), indent=2)' "$R/run.json" "$at"
 	echo "one block per transaction up to block $at; from block $((at + 1)) one block every $BT s"
 }
 
@@ -266,6 +268,7 @@ cmd_up() {
 import json, sys
 p, bt, l, n, port, anvil, run = sys.argv[1:]
 json.dump({"run": run, "block_time": float(bt), "round_length": int(l), "nodes": int(n), "port": int(port),
+           "mining": "per-transaction",
            "network_id": 4242, "chain_id": 12345, "anvil": anvil, "host": "workstation"},
           open(p, "w"), indent=2)
 EOF
@@ -274,7 +277,7 @@ EOF
 	echo "anvil up, one block per transaction; round length $L; deploying"
 	# In the background, so a signal is handled at once instead of after
 	# the deploy (bash runs traps only between foreground commands).
-	LOCALCHAIN_CONTAINER=$DEPLOY_CONTAINER bash "$HERE/deploy.sh" "$L" "$PORT" "$R/contracts" &
+	LOCALCHAIN_CONTAINER=$DEPLOY_CONTAINER bash "${LC_DEPLOY_SCRIPT:-$HERE/deploy.sh}" "$L" "$PORT" "$R/contracts" &
 	DEPLOY_PID=$!
 	wait "$DEPLOY_PID" || die "deploy failed"
 	DEPLOY_PID=
@@ -415,8 +418,11 @@ cmd_nodes() {
 	"$PY" "$HERE/chainctl.py" setup "$URL" "$R"
 	# After `start`, the chain still mines one block per transaction: the
 	# stakes are in, so timed mining starts now (#922). After `up` on its
-	# own it already runs.
-	[ -n "$(json_get_or "$R/run.json" paused_until_block "")" ] || timed_mining "$R"
+	# own it already runs ("timed"), and a run from before #922 has no
+	# "mining" and mined at the block time from block 0.
+	if [ "$(json_get_or "$R/run.json" mining "")" = per-transaction ]; then
+		timed_mining "$R"
+	fi
 
 	# No node is configured as another's bootnode; they are connected
 	# through POST /connect instead. Observed with n1 as n2's bootnode: n2
@@ -634,10 +640,12 @@ cmd_wait_round() {
 	"$PY" "$HERE/chainctl.py" wait-block "$URL" $((${1:?round} * len))
 }
 
+# wait-block also works without a run, on LC_PORT, as it did before #923.
 cmd_wait_block() {
 	local R
-	R=$(run_dir)
-	run_settings "$R"
+	if R=$(run_dir 2>/dev/null) && [ -f "$R/run.json" ]; then
+		run_settings "$R"
+	fi
 	"$PY" "$HERE/chainctl.py" wait-block "$URL" "${1:?block}"
 }
 
@@ -836,7 +844,7 @@ report) cmd_report ;;
 down) cmd_down ;;
 selftest) cmd_selftest ;;
 *)
-	sed -n '2,65p' "$0"
+	sed -n '2,67p' "$0"
 	exit 2
 	;;
 esac
