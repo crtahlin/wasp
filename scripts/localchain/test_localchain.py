@@ -23,6 +23,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import chainctl  # noqa: E402
 import collect  # noqa: E402
 import rpcproxy  # noqa: E402
+import selftest  # noqa: E402
 
 
 class PhaseTest(unittest.TestCase):
@@ -200,6 +201,14 @@ class BuildRowsTest(unittest.TestCase):
         r = self.rows([phase(457, "commit", 457, 3), phase(470, "commit", 470, 3)])
         self.assertEqual(r[("n1", 3)]["noticed_commit"], "457(+1,commit,head=457)")
 
+    def test_panic_code_is_the_one_after_the_panic_text(self):
+        # #923: the code in the parentheses that end the panic text, not a
+        # later one, and only 0x11 is named an underflow.
+        err = "execution reverted: panic: arithmetic underflow or overflow (0x11) in call (0x32)"
+        self.assertEqual(collect.revert_reason(err), "arithmetic underflow (Panic 0x11)")
+        self.assertEqual(collect.revert_reason("execution reverted: panic: assertion failed (0x01) at (0x11)"), "Panic 0x01")
+        self.assertEqual(collect.revert_reason("execution reverted: panic: array out-of-bounds access (0x32)"), "Panic 0x32")
+
     def test_revert_reason(self):
         self.assertEqual(collect.revert_reason(PLAY_UNDERFLOW), "arithmetic underflow (Panic 0x11)")
         self.assertEqual(collect.revert_reason("execution reverted: panic: division or modulo by zero (0x12)"), "Panic 0x12")
@@ -244,6 +253,17 @@ class BuildRowsTest(unittest.TestCase):
         self.assertEqual(r[("n1", 4)]["sample_seconds"], "0.75")
         self.assertEqual(r[("n1", 6)]["sample_seconds"], "0.50")
 
+    def test_a_second_duration_without_a_new_sample_keeps_the_first(self):
+        # #923: the value changes twice before the node logs another
+        # sample; the round of the last logged sample keeps the first one.
+        lines = [phase(228, "claim", 228, 1), logline(230, "produced sample", round=2), phase(304, "commit", 304, 2)]
+        polls = [
+            {"ts": T0 + 231, "node": "n1", "block": 231, "lastSampleDurationSeconds": 0.75},
+            {"ts": T0 + 240, "node": "n1", "block": 240, "lastSampleDurationSeconds": 0.5},
+        ]
+        r = self.rows(lines, polls=polls, length=76)
+        self.assertEqual(r[("n1", 4)]["sample_seconds"], "0.75")
+
     def test_transactions(self):
         txs = [
             {"block": "460", "round": "3", "phase_block": "4", "phase": "commit", "kind": "commit", "node": "n1", "status": "ok", "error": ""},
@@ -279,13 +299,19 @@ NODE = "0x" + "11" * 20
 
 class FakeLotteryChain(BaseHTTPRequestHandler):
     """Blocks 0 to 160 on a 76-block chain; three node transactions to
-    Redistribution and one from another sender."""
+    Redistribution and one from another sender, and two node transactions
+    to other contracts, one of them reverted (#923)."""
     protocol_version = "HTTP/1.1"
     TXS = {
+        70: [("0xd1", NODE, chainctl.SEL_APPROVE, 1)],
         80: [("0xc1", NODE, chainctl.SEL_COMMIT, 1)],
+        90: [("0xd2", NODE, chainctl.SEL_MANAGE_STAKE, 0)],
         100: [("0xc2", NODE, chainctl.SEL_REVEAL, 1)],
         152: [("0xc3", NODE, chainctl.SEL_CLAIM, 0), ("0xc4", "0x" + "22" * 20, chainctl.SEL_COMMIT, 1)],
     }
+    # the BZZ token and the staking contract; every other transaction
+    # goes to Redistribution
+    TO = {"0xd1": "0x" + "dd" * 20, "0xd2": "0x" + "ee" * 20}
     # the commit's input: obfuscated hash, then round 1
     INPUT = {"0xc1": chainctl.SEL_COMMIT + "ee" * 32 + chainctl.word(1)}
     # Revealed(round, overlay, stake, density, hash, depth) and
@@ -308,7 +334,7 @@ class FakeLotteryChain(BaseHTTPRequestHandler):
             res = hex(160)
         elif m == "eth_getBlockByNumber":
             b = int(p[0], 16)
-            res = {"number": p[0], "transactions": [{"hash": h, "from": f, "to": REDIS, "input": self.INPUT.get(h, sel + "00" * 4)} for h, f, sel, _ in self.TXS.get(b, [])]}
+            res = {"number": p[0], "transactions": [{"hash": h, "from": f, "to": self.TO.get(h, REDIS), "input": self.INPUT.get(h, sel + "00" * 4)} for h, f, sel, _ in self.TXS.get(b, [])]}
         elif m == "eth_getTransactionReceipt":
             for txs in self.TXS.values():
                 for h, _, _, st in txs:
@@ -470,7 +496,16 @@ class BoundaryTest(unittest.TestCase):
 
 class HeadersTest(unittest.TestCase):
     def test_a_head_below_the_last_one_is_marked_as_a_step_back(self):
-        heads = [3, 3, 1, 1]
+        rows = self.record([3, 3, 1, 1])
+        self.assertEqual(rows[:4], [["0", "1000"], ["1", "1001"], ["2", "1002"], ["3", "1003"]])
+        self.assertIn(["1", "step-back-from-3"], rows)
+
+    def test_a_step_back_of_one_block(self):
+        # #923: the smallest step back, head 3 then head 2
+        rows = self.record([3, 3, 2, 2])
+        self.assertIn(["2", "step-back-from-3"], rows)
+
+    def record(self, heads):
         calls = {"n": 0}
 
         class Chain(BaseHTTPRequestHandler):
@@ -509,9 +544,7 @@ class HeadersTest(unittest.TestCase):
             t.join(5)
             srv.shutdown()
             srv.server_close()
-        rows = [line.rstrip("\n").split("\t")[:2] for line in open(out)]
-        self.assertEqual(rows[:4], [["0", "1000"], ["1", "1001"], ["2", "1002"], ["3", "1003"]])
-        self.assertIn(["1", "step-back-from-3"], rows)
+        return [line.rstrip("\n").split("\t")[:2] for line in open(out)]
 
 
 class StreakTest(unittest.TestCase):
@@ -577,6 +610,14 @@ class LagTest(unittest.TestCase):
         self.lag("eth_getLogs", [{"fromBlock": hex(90), "toBlock": "latest"}])
         self.assertEqual(self.sent[-1]["params"][0]["toBlock"], hex(100))
         self.assertEqual(self.lag("eth_getLogs", [{"fromBlock": hex(120), "toBlock": hex(130)}])["result"], [])
+
+    def test_logs_from_the_lagged_head_itself(self):
+        # #923: fromBlock at the lagged head is there, one above it is not
+        self.lag("eth_getLogs", [{"fromBlock": hex(100), "toBlock": "latest"}])
+        self.assertEqual(self.sent[-1]["params"][0], {"fromBlock": hex(100), "toBlock": hex(100)})
+        n = len(self.sent)
+        self.assertEqual(self.lag("eth_getLogs", [{"fromBlock": hex(101), "toBlock": "latest"}])["result"], [])
+        self.assertEqual(len(self.sent), n)
 
     def test_newer_receipt_is_not_there(self):
         self.assertIsNone(self.lag("eth_getTransactionReceipt", ["0xabc"])["result"])
@@ -1062,6 +1103,139 @@ class SwitchRoundCommandTest(unittest.TestCase):
         r = sh(self.vars, "switch-round", "26")
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("redistribution_v095", r.stderr)
+
+
+class RunSettingsTest(unittest.TestCase):
+    """Later commands take the anvil port and the node count from run.json,
+    not from LC_PORT and LC_NODES (#923)."""
+
+    def setUp(self):
+        self.run_dir = make_run()
+        self.srv = serve(FakeChain)
+        self.port = self.srv.server_address[1]
+        self.write_run({"round_length": 152, "block_time": 1, "port": self.port, "nodes": 1})
+        # the environment names a port nothing listens on, and 3 nodes
+        self.vars = {"LC_RUN": self.run_dir, "LC_PORT": str(free_port()), "LC_NODES": "3", "PYTHONDONTWRITEBYTECODE": "1"}
+
+    def tearDown(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+
+    def write_run(self, m):
+        with open(os.path.join(self.run_dir, "run.json"), "w") as f:
+            json.dump(m, f)
+
+    def test_chain_commands_use_the_runs_port(self):
+        FakeChain.calls.clear()
+        r = sh(self.vars, "wait-block", "400", timeout=10)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = sh(self.vars, "wait-round", "2", timeout=10)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = sh(self.vars, "anchor", "1520")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = sh(self.vars, "status")
+        self.assertIn("block 500 round 3", r.stdout)
+        r = sh(self.vars, "fault", "blocktime", "3")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(("evm_setIntervalMining", [3]), [(c["method"], c["params"]) for c in FakeChain.calls])
+
+    def test_node_api_commands_use_the_runs_port(self):
+        api = free_port()
+        self.write_run({"round_length": 152, "block_time": 1, "port": api - 98, "nodes": 1})
+        srv = ThreadingHTTPServer(("127.0.0.1", api), FakeAPI)
+        srv.daemon_threads = True
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            FakeAPI.seen.clear()
+            r = sh(self.vars, "lottery", "n1", "off")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(("PATCH", "/redistributionstate", {"enabled": False}), FakeAPI.seen)
+
+    def test_node_count_comes_from_the_run(self):
+        with open(os.path.join(self.run_dir, "contracts", "deployed.json"), "w") as f:
+            json.dump(SWITCH_DEPLOYED, f)
+        with open(os.path.join(self.run_dir, "nodes", "n1", "bee.yaml"), "w") as f:
+            f.write("api-addr: x\n")
+        r = sh(self.vars, "switch-round", "26")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("written for 1 nodes", r.stdout)
+
+    def test_a_run_without_them_uses_the_environment(self):
+        self.write_run({"round_length": 152, "block_time": 1})
+        r = sh(dict(self.vars, LC_PORT=str(self.port)), "wait-block", "400", timeout=10)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_report_says_when_the_chain_does_not_answer(self):
+        self.write_run({"run": "t", "round_length": 152, "block_time": 1, "port": free_port(), "nodes": 1})
+        r = sh(self.vars, "report")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("did not answer; no chain scan", r.stderr)
+        with open(os.path.join(self.run_dir, "summary.md")) as f:
+            self.assertIn("**chain scan: not made**", f.read())
+
+    def test_report_scans_a_chain_that_answers(self):
+        srv = serve(FakeLotteryChain)
+        try:
+            self.write_run({"run": "t", "round_length": 76, "block_time": 1, "port": srv.server_address[1], "nodes": 1})
+            r = sh(self.vars, "report")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("did not answer", r.stderr)
+        self.assertTrue(os.path.exists(os.path.join(self.run_dir, "txs.tsv")))
+        with open(os.path.join(self.run_dir, "summary.md")) as f:
+            self.assertNotIn("chain scan: not made", f.read())
+
+
+def write_headers(rows):
+    d = tempfile.mkdtemp()
+    p = os.path.join(d, "headers.tsv")
+    with open(p, "w") as f:
+        for b, ts, seen in rows:
+            f.write(f"{b}\t{ts}\t{seen:.3f}\n")
+    return p
+
+
+def paused_then_timed(paused=60, timed=60, bt=5):
+    """Blocks 0 to paused mined one per transaction, two a second, then timed
+    blocks every bt seconds, as a run from #922 records them."""
+    rows = [(b, 1000 + b // 2, 2000 + b * 0.5) for b in range(paused + 1)]
+    t0, s0 = rows[-1][1] + 30, rows[-1][2] + 30
+    rows += [(paused + i, t0 + (i - 1) * bt, s0 + (i - 1) * bt) for i in range(1, timed + 1)]
+    return rows
+
+
+class RateTest(unittest.TestCase):
+    """The selftest's block rate check and the summary's block time use the
+    blocks after the ones mined per transaction (#922)."""
+
+    def test_rate_from_the_first_timed_block(self):
+        p = write_headers(paused_then_timed())
+        self.assertTrue(selftest.check_rate(p, 5, 60))
+        # counted from a third of the way in, the deploy's blocks and the
+        # pause before the switch are in the measurement
+        self.assertFalse(selftest.check_rate(p, 5))
+
+    def test_header_timestamps_must_match_too(self):
+        rows = paused_then_timed()
+        # seen every 5 s, but header timestamps 4 s apart
+        rows = [(b, ts if b <= 60 else 1100 + (b - 60) * 4, seen) for b, ts, seen in rows]
+        self.assertFalse(selftest.check_rate(write_headers(rows), 5, 60))
+
+    def test_timestamps_going_back_fail(self):
+        rows = paused_then_timed()
+        rows[10] = (10, 990, rows[10][2])
+        self.assertFalse(selftest.check_rate(write_headers(rows), 5, 60))
+
+    def test_summary_block_time_after_the_switch(self):
+        rows = [(b, seen) for b, _, seen in paused_then_timed()]
+        text = collect.summarise({"run": "t", "paused_until_block": 60}, {}, [], [], rows)
+        self.assertIn("- one block per transaction up to block 60; from block 61: 5.000 s per block", text)
+        self.assertNotIn("one block per transaction", collect.summarise({"run": "t"}, {}, [], [], rows))
 
 
 if __name__ == "__main__":

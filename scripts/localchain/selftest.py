@@ -3,7 +3,7 @@
 passes and prints what it observed. Python 3 standard library only.
 
   selftest.py roundcheck ROUNDCHECK_TSV MIN_BOUNDARIES WAIT_SECONDS
-  selftest.py rate HEADERS_TSV BLOCK_TIME
+  selftest.py rate HEADERS_TSV BLOCK_TIME [PAUSED_UNTIL_BLOCK]
   selftest.py stepback LOCALCHAIN_SH ANVIL_URL
   selftest.py lag LOCALCHAIN_SH ANVIL_URL PROXY_URL
   selftest.py nocall LOCALCHAIN_SH ANVIL_URL PROXY_URL
@@ -31,22 +31,38 @@ def check_roundcheck(path, minimum, wait):
     return len(rows) >= minimum and all(r[-1] == "ok" for r in rows)
 
 
-def check_rate(path, block_time):
+def check_rate(path, block_time, paused_until=None):
+    """The seconds per block of the timed blocks, by the time the recorder
+    saw them and by their header timestamps, each within 10 % of
+    block_time. With paused_until (the last block mined one per
+    transaction, #922) the timed blocks are those after it; without it,
+    the last two thirds of the blocks recorded. Header timestamps must
+    never decrease, across the switch as well."""
     rows = []
-    for line in open(path):
-        p = line.rstrip("\n").split("\t")
-        if len(p) == 3 and p[1].isdigit():
-            rows.append((int(p[0]), int(p[1]), float(p[2])))
-    # Skip the deploy, whose many quick reads can delay the recorder.
-    rows = rows[len(rows) // 3:]
+    with open(path) as f:
+        for line in f:
+            p = line.rstrip("\n").split("\t")
+            if len(p) == 3 and p[1].isdigit():
+                rows.append((int(p[0]), int(p[1]), float(p[2])))
+    backwards = [(a[0], b[0]) for a, b in zip(rows, rows[1:]) if b[0] == a[0] + 1 and b[1] < a[1]]
+    if paused_until is None:
+        # Skip the deploy, whose many quick reads can delay the recorder.
+        rows = rows[len(rows) // 3:]
+    else:
+        rows = [r for r in rows if r[0] > paused_until]
     if len(rows) < 20:
         print("too few blocks recorded")
         return False
+    blocks = rows[-1][0] - rows[0][0]
     span = rows[-1][2] - rows[0][2]
-    per_block = span / (rows[-1][0] - rows[0][0])
+    per_block = span / blocks
+    per_block_ts = (rows[-1][1] - rows[0][1]) / blocks
     steps = sorted({b[1] - a[1] for a, b in zip(rows, rows[1:])})
-    print(f"{rows[-1][0] - rows[0][0]} blocks in {span:.1f} s: {per_block:.3f} s per block; header timestamp steps seen: {steps}")
-    return abs(per_block - block_time) <= 0.1 * block_time
+    print(f"{blocks} blocks from block {rows[0][0]} in {span:.1f} s: {per_block:.3f} s per block; "
+          f"{per_block_ts:.3f} s per block by header timestamps; header timestamp steps seen: {steps}; "
+          f"timestamps going back: {backwards or 'none'}")
+    return (abs(per_block - block_time) <= 0.1 * block_time and abs(per_block_ts - block_time) <= 0.1 * block_time
+            and not backwards)
 
 
 def sh(script, *args):
@@ -130,7 +146,7 @@ def main(argv):
     cmd, a = argv[1], argv[2:]
     ok = {
         "roundcheck": lambda: check_roundcheck(a[0], int(a[1]), float(a[2])),
-        "rate": lambda: check_rate(a[0], float(a[1])),
+        "rate": lambda: check_rate(a[0], float(a[1]), int(a[2]) if len(a) > 2 else None),
         "stepback": lambda: check_stepback(a[0], a[1]),
         "lag": lambda: check_lag(a[0], a[1], a[2]),
         "nocall": lambda: check_nocall(a[0], a[1], a[2]),

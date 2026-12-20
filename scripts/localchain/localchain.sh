@@ -5,8 +5,11 @@
 #
 # Usage: localchain.sh COMMAND [ARGS]
 #
-#   start            up + nodes
-#   up               check resources, start anvil from block 0, deploy
+#   start            up + nodes; mining stays one block per transaction
+#                    until the nodes are staked (#922)
+#   up               check resources, start anvil from block 0 with one
+#                    block per transaction, deploy, then one block every
+#                    LC_BLOCK_TIME seconds
 #   nodes            create, fund, stake and start the nodes, upload data
 #   status           processes, head, node state
 #   fault KIND ...   reorg DEPTH | snapshot | revert ID | save NAME |
@@ -27,7 +30,8 @@
 #                    redistribution contract switches to the second one at
 #                    round R, through a chain profile file (wasp #948);
 #                    each node reads it at its next start
-#   report           scan the chain and write rounds.tsv and summary.md
+#   report           scan the chain and write rounds.tsv and summary.md;
+#                    says so when the chain does not answer
 #   down             stop everything this run started
 #   selftest         chain-only checks: block rate, contract round length,
 #                    faults; no wasp node
@@ -35,7 +39,8 @@
 # Settings (environment):
 #   LC_BLOCK_TIME    seconds per block, may be fractional (default 1)
 #   LC_ROUND_LENGTH  blocks per round in the deployed contracts (default 152)
-#   LC_NODES         number of nodes (default 2)
+#   LC_NODES         number of nodes (default 2), read by up and start;
+#                    later commands take it from run.json
 #   LC_BIN           wasp binary built with REACHABILITY_OVERRIDE_PUBLIC=true
 #   LC_BIN_N<i>      binary for node i (LC_BIN_N2 for n2), default LC_BIN
 #   LC_NODE_BLOCK_TIME
@@ -45,7 +50,9 @@
 #   LC_ROOT          where runs are kept (default ~/.cache/wasp-localchain)
 #   LC_RUN           run directory (default LC_ROOT/runs/<UTC time>)
 #   LC_PORT          anvil port (default 19545); node i uses
-#                    LC_PORT+10*i+88 (API), +89 (p2p) and +90 (RPC proxy)
+#                    LC_PORT+10*i+88 (API), +89 (p2p) and +90 (RPC proxy);
+#                    read by up, start and selftest; later commands take
+#                    it from run.json
 #   LC_UPLOAD_KB     data uploaded so the nodes have a reserve (default 10240)
 #   LC_RESERVE       reserve-capacity in chunks (default 4096, the minimum)
 #   LC_MIN_FREE_MB   refuse to start below this much free memory (default 4096)
@@ -123,6 +130,20 @@ json_get() { # file key
 	"$PY" -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$1" "$2"
 }
 
+json_get_or() { # file key default: the key's value, or default when absent
+	"$PY" -c 'import json,sys; print(json.load(open(sys.argv[1])).get(sys.argv[2], sys.argv[3]))' "$1" "$2" "$3"
+}
+
+# run_settings RUN: the anvil port and the node count of the run, from its
+# run.json, so that a later command reaches the run's chain and nodes
+# whatever LC_PORT and LC_NODES say now (#923). A run.json from before
+# #923 has neither; the environment then decides, as it did.
+run_settings() {
+	PORT=$(json_get_or "$1/run.json" port "$PORT")
+	URL=http://127.0.0.1:$PORT
+	N=$(json_get_or "$1/run.json" nodes "$N")
+}
+
 preflight() {
 	command -v docker >/dev/null || die "docker not found"
 	[ -x "$ANVIL" ] || die "anvil not found (install foundry)"
@@ -173,15 +194,20 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-start_anvil() { # run [load-state-file]
+start_anvil() { # run [load-state-file] [paused]
 	local R=$1
 	local extra=()
 	if [ -n "${2:-}" ]; then
 		extra=(--load-state "$2")
 	fi
+	# paused: no --block-time, so anvil mines one block for each
+	# transaction as it arrives and none otherwise (#922)
+	if [ "${3:-}" != paused ]; then
+		extra+=(--block-time "$BT")
+	fi
 	# ${extra[@]+...} keeps bash 3.2 from failing on an empty array with set -u
 	nohup "$ANVIL" --host 127.0.0.1 --port "$PORT" --chain-id 12345 \
-		--block-time "$BT" --gas-limit 17000000 --order fees --accounts 0 \
+		--gas-limit 17000000 --order fees --accounts 0 \
 		${extra[@]+"${extra[@]}"} >>"$R/chain/anvil.log" 2>&1 </dev/null &
 	echo $! >"$R/chain/anvil.pid"
 	disown $! 2>/dev/null || true
@@ -201,7 +227,34 @@ bg() { # pidfile logfile command...
 	disown $! 2>/dev/null || true
 }
 
+# timed_mining RUN: from one block per transaction to a block every BT
+# seconds (#922). The deploy and the stakes happen before it, so they no
+# longer take blocks of rounds 0 to 2. run.json records the last block
+# mined per transaction as paused_until_block; the first timed block is
+# the next one.
+timed_mining() {
+	local R=$1 at
+	at=$("$PY" "$HERE/chainctl.py" head "$URL")
+	at=${at#block }
+	if "$PY" -c 'import sys; sys.exit(0 if float(sys.argv[1]).is_integer() else 1)' "$BT"; then
+		"$PY" "$HERE/chainctl.py" blocktime "$URL" "$("$PY" -c 'import sys; print(int(float(sys.argv[1])))' "$BT")" >/dev/null ||
+			die "could not start timed mining"
+	else
+		# evm_setIntervalMining takes whole seconds; a fractional block
+		# time needs anvil started again from the state, as a step back
+		# does, with --block-time.
+		"$PY" "$HERE/chainctl.py" save "$URL" "$R/chain/paused.json" >/dev/null || die "could not save the state"
+		stop_pid "$R/chain/anvil.pid" INT 30
+		start_anvil "$R" "$R/chain/paused.json"
+	fi
+	"$PY" -c 'import json,sys; m=json.load(open(sys.argv[1])); m["paused_until_block"]=int(sys.argv[2]); json.dump(m, open(sys.argv[1], "w"), indent=2)' "$R/run.json" "$at"
+	echo "one block per transaction up to block $at; from block $((at + 1)) one block every $BT s"
+}
+
+# cmd_up [hold]: with hold, mining stays one block per transaction after
+# the deploy, so that `start` can stake the nodes before timed mining.
 cmd_up() {
+	local hold=${1:-}
 	preflight
 	local R=${LC_RUN:-$ROOT/runs/$(date -u +%Y%m%dT%H%M%SZ)}
 	mkdir -p "$R/chain" "$R/contracts" "$R/nodes" "$R/proxy"
@@ -209,16 +262,16 @@ cmd_up() {
 	echo "$R" >"$CURRENT.tmp" && mv "$CURRENT.tmp" "$CURRENT"
 	rm -f "$R/STOP"
 	STARTED=$R
-	"$PY" - "$R/run.json" "$BT" "$L" "$N" "$("$ANVIL" --version | head -1)" "$(basename "$R")" <<'EOF'
+	"$PY" - "$R/run.json" "$BT" "$L" "$N" "$PORT" "$("$ANVIL" --version | head -1)" "$(basename "$R")" <<'EOF'
 import json, sys
-p, bt, l, n, anvil, run = sys.argv[1:]
-json.dump({"run": run, "block_time": float(bt), "round_length": int(l), "nodes": int(n),
+p, bt, l, n, port, anvil, run = sys.argv[1:]
+json.dump({"run": run, "block_time": float(bt), "round_length": int(l), "nodes": int(n), "port": int(port),
            "network_id": 4242, "chain_id": 12345, "anvil": anvil, "host": "workstation"},
           open(p, "w"), indent=2)
 EOF
-	start_anvil "$R"
+	start_anvil "$R" "" paused
 	bg "$R/chain/headers.pid" "$R/chain/headers.log" "$PY" "$HERE/chainctl.py" headers "$URL" "$R/headers.tsv" "$R/STOP"
-	echo "anvil up at $BT s per block, round length $L; deploying"
+	echo "anvil up, one block per transaction; round length $L; deploying"
 	# In the background, so a signal is handled at once instead of after
 	# the deploy (bash runs traps only between foreground commands).
 	LOCALCHAIN_CONTAINER=$DEPLOY_CONTAINER bash "$HERE/deploy.sh" "$L" "$PORT" "$R/contracts" &
@@ -240,6 +293,7 @@ except FileNotFoundError:
     pass
 json.dump(m, open(r + "/run.json", "w"), indent=2)
 EOF
+	[ "$hold" = hold ] || timed_mining "$R"
 	bg "$R/chain/roundcheck.pid" "$R/chain/roundcheck.log" "$PY" "$HERE/chainctl.py" roundcheck "$URL" "$R" "$L" "$R/STOP"
 	"$PY" "$HERE/chainctl.py" head "$URL" "$L"
 }
@@ -334,6 +388,7 @@ start_node() { # run index
 cmd_nodes() {
 	local R
 	R=$(run_dir)
+	run_settings "$R"
 	STARTED=$R
 	# The chain's settings come from the run, not from this shell's
 	# environment, so `nodes` run on its own matches the chain `up` made.
@@ -358,6 +413,10 @@ cmd_nodes() {
 		bg "$R/proxy/n$i.pid" "$R/proxy/n$i.out" "$PY" "$HERE/rpcproxy.py" "$(proxy_port "$i")" "$URL" "$R/proxy/n$i.json" "$R/proxy/n$i.log"
 	done
 	"$PY" "$HERE/chainctl.py" setup "$URL" "$R"
+	# After `start`, the chain still mines one block per transaction: the
+	# stakes are in, so timed mining starts now (#922). After `up` on its
+	# own it already runs.
+	[ -n "$(json_get_or "$R/run.json" paused_until_block "")" ] || timed_mining "$R"
 
 	# No node is configured as another's bootnode; they are connected
 	# through POST /connect instead. Observed with n1 as n2's bootnode: n2
@@ -514,6 +573,7 @@ cmd_down() {
 cmd_status() {
 	local R f
 	R=$(run_dir)
+	run_settings "$R"
 	echo "run $R"
 	for f in "$R"/chain/*.pid "$R"/proxy/*.pid "$R"/nodes/*/bee.pid; do
 		[ -e "$f" ] || continue
@@ -530,6 +590,7 @@ set_proxy() { # run node json
 cmd_fault() {
 	local R kind len
 	R=$(run_dir)
+	run_settings "$R"
 	kind=${1:?fault kind}
 	shift
 	case $kind in
@@ -568,11 +629,15 @@ cmd_fault() {
 cmd_wait_round() {
 	local R len
 	R=$(run_dir)
+	run_settings "$R"
 	len=$(json_get "$R/run.json" round_length)
 	"$PY" "$HERE/chainctl.py" wait-block "$URL" $((${1:?round} * len))
 }
 
 cmd_wait_block() {
+	local R
+	R=$(run_dir)
+	run_settings "$R"
 	"$PY" "$HERE/chainctl.py" wait-block "$URL" "${1:?block}"
 }
 
@@ -590,6 +655,7 @@ run_node_bin() {
 cmd_node() {
 	local R act node i nd flags=() f
 	R=$(run_dir)
+	run_settings "$R"
 	act=${1:?stop or start}
 	node=${2:?node}
 	i=${node#n}
@@ -637,6 +703,7 @@ cmd_node() {
 cmd_switch_round() {
 	local R round i
 	R=$(run_dir)
+	run_settings "$R"
 	round=${1:-}
 	case $round in '' | *[!0-9]*) die "switch-round: give a round number" ;; esac
 	BT=$(json_get "$R/run.json" block_time)
@@ -654,12 +721,14 @@ cmd_switch_round() {
 cmd_anchor() {
 	local R
 	R=$(run_dir)
+	run_settings "$R"
 	"$PY" "$HERE/chainctl.py" anchor "$URL" "$R" ${1:+"$1"} | tee -a "$R/faults.log"
 }
 
 cmd_lottery() {
 	local R node i v
 	R=$(run_dir)
+	run_settings "$R"
 	node=${1:?node}
 	i=${node#n}
 	case ${2:?off or on} in
@@ -674,11 +743,17 @@ cmd_lottery() {
 cmd_report() {
 	local R len
 	R=$(run_dir)
+	run_settings "$R"
 	len=$(json_get "$R/run.json" round_length)
 	if "$PY" "$HERE/chainctl.py" head "$URL" >/dev/null 2>&1; then
 		"$PY" "$HERE/chainctl.py" txscan "$URL" "$R" "$len"
+		"$PY" "$HERE/collect.py" report "$R"
+	else
+		# Say so, here and in summary.md: without the scan the summary
+		# has only the transactions of an earlier txs.tsv, or none.
+		echo "localchain: the chain at $URL did not answer; no chain scan, txs.tsv not updated" >&2
+		"$PY" "$HERE/collect.py" report "$R" "$URL"
 	fi
-	"$PY" "$HERE/collect.py" report "$R"
 }
 
 cmd_selftest() {
@@ -713,7 +788,8 @@ cmd_selftest() {
 		local other=$((len == 152 ? 76 : 152))
 		check "L=$len: the boundary check fails when asked for L=$other" \
 			mismatch "$PY" "$HERE/chainctl.py" boundary "$URL" "$LC_RUN" "$other" auto
-		check "L=$len: block rate at $BT s" "$PY" "$HERE/selftest.py" rate "$LC_RUN/headers.tsv" "$BT"
+		# From the first timed block on, after the blocks of the deploy
+		check "L=$len: block rate at $BT s" "$PY" "$HERE/selftest.py" rate "$LC_RUN/headers.tsv" "$BT" "$(json_get "$LC_RUN/run.json" paused_until_block)"
 		if [ "$len" = "${lens%% *}" ]; then
 			# Faults, once, on the first chain.
 			echo '{"mode": "pass"}' >"$LC_RUN/proxy/n1.json"
@@ -737,7 +813,7 @@ cmd_selftest() {
 
 case ${1:-} in
 start)
-	cmd_up
+	cmd_up hold
 	cmd_nodes
 	;;
 up) cmd_up ;;
@@ -760,7 +836,7 @@ report) cmd_report ;;
 down) cmd_down ;;
 selftest) cmd_selftest ;;
 *)
-	sed -n '2,56p' "$0"
+	sed -n '2,65p' "$0"
 	exit 2
 	;;
 esac

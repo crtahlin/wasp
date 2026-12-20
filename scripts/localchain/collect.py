@@ -6,10 +6,12 @@ library only.
 
   collect.py poll RUNDIR STOPFILE   poll each node's API until STOPFILE exists:
                                     RUNDIR/poll.jsonl
-  collect.py report RUNDIR          join node logs, RUNDIR/txs.tsv,
+  collect.py report RUNDIR [URL]    join node logs, RUNDIR/txs.tsv,
                                     RUNDIR/headers.tsv, RUNDIR/poll.jsonl and
                                     RUNDIR/roundcheck.tsv into
-                                    RUNDIR/rounds.tsv and RUNDIR/summary.md
+                                    RUNDIR/rounds.tsv and RUNDIR/summary.md;
+                                    URL: the chain that did not answer, so
+                                    summary.md says the scan was not made
 
 Rounds are the contract's rounds (block // L, with L the deployed length),
 not the node's: on a chain whose length differs from the node's compiled-in
@@ -451,15 +453,28 @@ COLUMNS = ["node", "round", "noticed_commit", "noticed_reveal", "noticed_claim",
            "samples", "revealed", "truth", "commit_sent", "blocked_skip", "stale", "stale_counter"]
 
 
-def summarise(meta, rows, nodes, txs, header_rows):
+def summarise(meta, rows, nodes, txs, header_rows, no_chain=None):
+    """no_chain: the chain URL when report could not reach it, so that the
+    summary says its transactions are from an earlier scan, or missing."""
     lines = [f"# Local test chain run {meta.get('run', '')}", ""]
     for k in ("block_time", "round_length", "node_block_time", "wasp_commit", "wasp_sha256", "image", "source_commit", "anvil"):
         lines.append(f"- {k}: {meta.get(k, '')}")
     lines.append("")
+    if no_chain:
+        lines.append(f"- **chain scan: not made**, the chain at {no_chain} did not answer; "
+                     + (f"transactions from an earlier txs.tsv ({len(txs)} rows)" if txs else "no transactions"))
     if header_rows:
         ts = [r for r in header_rows]
         span = ts[-1][1] - ts[0][1] if len(ts) > 1 else 0
         lines.append(f"- blocks recorded: {len(ts)}, wall time {span:.0f} s, mean {span / max(1, len(ts) - 1):.3f} s per block")
+        # From #922 the deploy and the stakes are mined one block per
+        # transaction; the block time is measured on the blocks after them.
+        paused = meta.get("paused_until_block")
+        timed = [r for r in ts if paused is not None and r[0] > paused]
+        if len(timed) > 1:
+            tspan = timed[-1][1] - timed[0][1]
+            lines.append(f"- one block per transaction up to block {paused}; from block {timed[0][0]}: "
+                         f"{tspan / (timed[-1][0] - timed[0][0]):.3f} s per block")
     lines.append("")
     lines.append("| Node | First commit round | Commits in rounds 0 to 2 | Round 2 reason | Winner-check reverts (NotClaimPhase) | Winner-check retries | Round disagreements |")
     lines.append("|---|---|---|---|---|---|---|")
@@ -482,7 +497,7 @@ def summarise(meta, rows, nodes, txs, header_rows):
     return "\n".join(lines) + "\n"
 
 
-def report(rundir):
+def report(rundir, no_chain=None):
     with open(os.path.join(rundir, "run.json")) as f:
         meta = json.load(f)
     length = int(meta["round_length"])
@@ -518,7 +533,7 @@ def report(rundir):
         f.write("\t".join(COLUMNS) + "\n")
         for key in sorted(rows):
             f.write("\t".join(str(rows[key][c]) for c in COLUMNS) + "\n")
-    s = summarise(meta, rows, nodes, txs, header_rows)
+    s = summarise(meta, rows, nodes, txs, header_rows, no_chain)
     with open(os.path.join(rundir, "summary.md"), "w") as f:
         f.write(s)
     print(s)
@@ -565,7 +580,7 @@ def poll(rundir, stopfile):
 
 def main(argv):
     if len(argv) >= 3 and argv[1] == "report":
-        report(argv[2])
+        report(argv[2], argv[3] if len(argv) > 3 else None)
     elif len(argv) >= 4 and argv[1] == "poll":
         poll(argv[2], argv[3])
     else:
