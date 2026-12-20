@@ -174,7 +174,7 @@ blocks:
   skips the check, as `start` does.
 
 Runs made before this change (without `paused_until_block` in `run.json`,
-before the merge of #922) mined at the block time from block 0, and their
+before `1aed5c806` (the merge of #922)) mined at the block time from block 0, and their
 deploy took about 220 blocks at 0.25 s and about 55 at 1 s of round 0. The
 default (1 s, 152) is unchanged otherwise, so their round results remain
 comparable: in both, the nodes are staked in round 0.
