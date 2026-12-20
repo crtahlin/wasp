@@ -120,7 +120,7 @@ docker run --rm --name "$NAME" --network "$NET" \
 	-v "$OUT:/out" \
 	-v "$HERE/deploy-inner.sh:/lc/deploy-inner.sh:ro" \
 	-v "$HERE/deploy-helpers.js:/lc/deploy-helpers.js:ro" \
-	"${SECOND_MOUNT[@]}" \
+	${SECOND_MOUNT[@]+"${SECOND_MOUNT[@]}"} \
 	--entrypoint sh "$IMG" /lc/deploy-inner.sh "$L" "$URL" "$NETWORK_ID" "$SECOND"
 
 if [ "$URL" = dry ]; then

@@ -23,6 +23,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import chainctl  # noqa: E402
 import collect  # noqa: E402
 import rpcproxy  # noqa: E402
+import selftest  # noqa: E402
 
 
 class PhaseTest(unittest.TestCase):
@@ -200,6 +201,14 @@ class BuildRowsTest(unittest.TestCase):
         r = self.rows([phase(457, "commit", 457, 3), phase(470, "commit", 470, 3)])
         self.assertEqual(r[("n1", 3)]["noticed_commit"], "457(+1,commit,head=457)")
 
+    def test_panic_code_is_the_one_after_the_panic_text(self):
+        # #923: the code in the parentheses that end the panic text, not a
+        # later one, and only 0x11 is named an underflow.
+        err = "execution reverted: panic: arithmetic underflow or overflow (0x11) in call (0x32)"
+        self.assertEqual(collect.revert_reason(err), "arithmetic underflow (Panic 0x11)")
+        self.assertEqual(collect.revert_reason("execution reverted: panic: assertion failed (0x01) at (0x11)"), "Panic 0x01")
+        self.assertEqual(collect.revert_reason("execution reverted: panic: array out-of-bounds access (0x32)"), "Panic 0x32")
+
     def test_revert_reason(self):
         self.assertEqual(collect.revert_reason(PLAY_UNDERFLOW), "arithmetic underflow (Panic 0x11)")
         self.assertEqual(collect.revert_reason("execution reverted: panic: division or modulo by zero (0x12)"), "Panic 0x12")
@@ -244,6 +253,17 @@ class BuildRowsTest(unittest.TestCase):
         self.assertEqual(r[("n1", 4)]["sample_seconds"], "0.75")
         self.assertEqual(r[("n1", 6)]["sample_seconds"], "0.50")
 
+    def test_a_second_duration_without_a_new_sample_keeps_the_first(self):
+        # #923: the value changes twice before the node logs another
+        # sample; the round of the last logged sample keeps the first one.
+        lines = [phase(228, "claim", 228, 1), logline(230, "produced sample", round=2), phase(304, "commit", 304, 2)]
+        polls = [
+            {"ts": T0 + 231, "node": "n1", "block": 231, "lastSampleDurationSeconds": 0.75},
+            {"ts": T0 + 240, "node": "n1", "block": 240, "lastSampleDurationSeconds": 0.5},
+        ]
+        r = self.rows(lines, polls=polls, length=76)
+        self.assertEqual(r[("n1", 4)]["sample_seconds"], "0.75")
+
     def test_transactions(self):
         txs = [
             {"block": "460", "round": "3", "phase_block": "4", "phase": "commit", "kind": "commit", "node": "n1", "status": "ok", "error": ""},
@@ -279,13 +299,19 @@ NODE = "0x" + "11" * 20
 
 class FakeLotteryChain(BaseHTTPRequestHandler):
     """Blocks 0 to 160 on a 76-block chain; three node transactions to
-    Redistribution and one from another sender."""
+    Redistribution and one from another sender, and two node transactions
+    to other contracts, one of them reverted (#923)."""
     protocol_version = "HTTP/1.1"
     TXS = {
+        70: [("0xd1", NODE, chainctl.SEL_APPROVE, 1)],
         80: [("0xc1", NODE, chainctl.SEL_COMMIT, 1)],
+        90: [("0xd2", NODE, chainctl.SEL_MANAGE_STAKE, 0)],
         100: [("0xc2", NODE, chainctl.SEL_REVEAL, 1)],
         152: [("0xc3", NODE, chainctl.SEL_CLAIM, 0), ("0xc4", "0x" + "22" * 20, chainctl.SEL_COMMIT, 1)],
     }
+    # the BZZ token and the staking contract; every other transaction
+    # goes to Redistribution
+    TO = {"0xd1": "0x" + "dd" * 20, "0xd2": "0x" + "ee" * 20}
     # the commit's input: obfuscated hash, then round 1
     INPUT = {"0xc1": chainctl.SEL_COMMIT + "ee" * 32 + chainctl.word(1)}
     # Revealed(round, overlay, stake, density, hash, depth) and
@@ -308,7 +334,7 @@ class FakeLotteryChain(BaseHTTPRequestHandler):
             res = hex(160)
         elif m == "eth_getBlockByNumber":
             b = int(p[0], 16)
-            res = {"number": p[0], "transactions": [{"hash": h, "from": f, "to": REDIS, "input": self.INPUT.get(h, sel + "00" * 4)} for h, f, sel, _ in self.TXS.get(b, [])]}
+            res = {"number": p[0], "transactions": [{"hash": h, "from": f, "to": self.TO.get(h, REDIS), "input": self.INPUT.get(h, sel + "00" * 4)} for h, f, sel, _ in self.TXS.get(b, [])]}
         elif m == "eth_getTransactionReceipt":
             for txs in self.TXS.values():
                 for h, _, _, st in txs:
@@ -470,7 +496,16 @@ class BoundaryTest(unittest.TestCase):
 
 class HeadersTest(unittest.TestCase):
     def test_a_head_below_the_last_one_is_marked_as_a_step_back(self):
-        heads = [3, 3, 1, 1]
+        rows = self.record([3, 3, 1, 1])
+        self.assertEqual(rows[:4], [["0", "1000"], ["1", "1001"], ["2", "1002"], ["3", "1003"]])
+        self.assertIn(["1", "step-back-from-3"], rows)
+
+    def test_a_step_back_of_one_block(self):
+        # #923: the smallest step back, head 3 then head 2
+        rows = self.record([3, 3, 2, 2])
+        self.assertIn(["2", "step-back-from-3"], rows)
+
+    def record(self, heads):
         calls = {"n": 0}
 
         class Chain(BaseHTTPRequestHandler):
@@ -509,9 +544,7 @@ class HeadersTest(unittest.TestCase):
             t.join(5)
             srv.shutdown()
             srv.server_close()
-        rows = [line.rstrip("\n").split("\t")[:2] for line in open(out)]
-        self.assertEqual(rows[:4], [["0", "1000"], ["1", "1001"], ["2", "1002"], ["3", "1003"]])
-        self.assertIn(["1", "step-back-from-3"], rows)
+        return [line.rstrip("\n").split("\t")[:2] for line in open(out)]
 
 
 class StreakTest(unittest.TestCase):
@@ -577,6 +610,14 @@ class LagTest(unittest.TestCase):
         self.lag("eth_getLogs", [{"fromBlock": hex(90), "toBlock": "latest"}])
         self.assertEqual(self.sent[-1]["params"][0]["toBlock"], hex(100))
         self.assertEqual(self.lag("eth_getLogs", [{"fromBlock": hex(120), "toBlock": hex(130)}])["result"], [])
+
+    def test_logs_from_the_lagged_head_itself(self):
+        # #923: fromBlock at the lagged head is there, one above it is not
+        self.lag("eth_getLogs", [{"fromBlock": hex(100), "toBlock": "latest"}])
+        self.assertEqual(self.sent[-1]["params"][0], {"fromBlock": hex(100), "toBlock": hex(100)})
+        n = len(self.sent)
+        self.assertEqual(self.lag("eth_getLogs", [{"fromBlock": hex(101), "toBlock": "latest"}])["result"], [])
+        self.assertEqual(len(self.sent), n)
 
     def test_newer_receipt_is_not_there(self):
         self.assertIsNone(self.lag("eth_getTransactionReceipt", ["0xabc"])["result"])
@@ -1062,6 +1103,413 @@ class SwitchRoundCommandTest(unittest.TestCase):
         r = sh(self.vars, "switch-round", "26")
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("redistribution_v095", r.stderr)
+
+
+class RunSettingsTest(unittest.TestCase):
+    """Later commands take the anvil port and the node count from run.json,
+    not from LC_PORT and LC_NODES (#923)."""
+
+    def setUp(self):
+        self.run_dir = make_run()
+        self.srv = serve(FakeChain)
+        self.port = self.srv.server_address[1]
+        self.write_run({"round_length": 152, "block_time": 1, "port": self.port, "nodes": 1})
+        # the environment names a port nothing listens on, and 3 nodes
+        self.vars = {"LC_RUN": self.run_dir, "LC_PORT": str(free_port()), "LC_NODES": "3", "PYTHONDONTWRITEBYTECODE": "1"}
+
+    def tearDown(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+
+    def write_run(self, m):
+        with open(os.path.join(self.run_dir, "run.json"), "w") as f:
+            json.dump(m, f)
+
+    def test_chain_commands_use_the_runs_port(self):
+        FakeChain.calls.clear()
+        r = sh(self.vars, "wait-block", "400", timeout=10)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = sh(self.vars, "wait-round", "2", timeout=10)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = sh(self.vars, "anchor", "1520")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = sh(self.vars, "status")
+        self.assertIn("block 500 round 3", r.stdout)
+        r = sh(self.vars, "fault", "blocktime", "3")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(("evm_setIntervalMining", [3]), [(c["method"], c["params"]) for c in FakeChain.calls])
+
+    def test_node_api_commands_use_the_runs_port(self):
+        api = free_port()
+        self.write_run({"round_length": 152, "block_time": 1, "port": api - 98, "nodes": 1})
+        srv = ThreadingHTTPServer(("127.0.0.1", api), FakeAPI)
+        srv.daemon_threads = True
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            FakeAPI.seen.clear()
+            r = sh(self.vars, "lottery", "n1", "off")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(("PATCH", "/redistributionstate", {"enabled": False}), FakeAPI.seen)
+
+    def test_node_count_comes_from_the_run(self):
+        with open(os.path.join(self.run_dir, "contracts", "deployed.json"), "w") as f:
+            json.dump(SWITCH_DEPLOYED, f)
+        with open(os.path.join(self.run_dir, "nodes", "n1", "bee.yaml"), "w") as f:
+            f.write("api-addr: x\n")
+        r = sh(self.vars, "switch-round", "26")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("written for 1 nodes", r.stdout)
+
+    def test_a_run_without_them_uses_the_environment(self):
+        self.write_run({"round_length": 152, "block_time": 1})
+        r = sh(dict(self.vars, LC_PORT=str(self.port)), "wait-block", "400", timeout=10)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_report_says_when_the_chain_does_not_answer(self):
+        self.write_run({"run": "t", "round_length": 152, "block_time": 1, "port": free_port(), "nodes": 1})
+        r = sh(self.vars, "report")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("did not answer; no chain scan", r.stderr)
+        with open(os.path.join(self.run_dir, "summary.md")) as f:
+            self.assertIn("**chain scan: not made**", f.read())
+
+    def test_report_scans_a_chain_that_answers(self):
+        srv = serve(FakeLotteryChain)
+        try:
+            self.write_run({"run": "t", "round_length": 76, "block_time": 1, "port": srv.server_address[1], "nodes": 1})
+            r = sh(self.vars, "report")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("did not answer", r.stderr)
+        self.assertTrue(os.path.exists(os.path.join(self.run_dir, "txs.tsv")))
+        with open(os.path.join(self.run_dir, "summary.md")) as f:
+            self.assertNotIn("chain scan: not made", f.read())
+
+
+    def test_wait_block_without_a_run_uses_lc_port(self):
+        # as before #923: no LC_RUN and no current run, so LC_PORT decides
+        env = {"LC_ROOT": tempfile.mkdtemp(), "LC_PORT": str(self.port), "PYTHONDONTWRITEBYTECODE": "1"}
+        r = sh(env, "wait-block", "400", timeout=10)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_node_start_uses_the_runs_port(self):
+        # #923, review of #1017: `node start` waits for the API on the port
+        # of run.json, with LC_PORT naming another one
+        api = free_port()
+        self.write_run({"round_length": 152, "block_time": 1, "port": api - 98, "nodes": 1})
+        with open(os.path.join(self.run_dir, "nodes", "n1", "bee.yaml"), "w") as f:
+            f.write("api-addr: x\n")
+        args = os.path.join(self.run_dir, "args.jsonl")
+        stub = os.path.join(self.run_dir, "fakebee")
+        with open(stub, "w") as f:
+            f.write(FAKE_BEE.format(here=os.path.dirname(os.path.abspath(__file__)), out=args, port=api))
+        os.chmod(stub, 0o755)
+        env = dict(self.vars, LC_BIN_N1=stub)
+        try:
+            r = sh(env, "node", "start", "n1", timeout=180)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("n1 started", r.stdout)
+        finally:
+            sh(env, "node", "stop", "n1")
+
+
+class StubChain(BaseHTTPRequestHandler):
+    """The chain behind the stub anvil of MiningTest: it mines one block
+    per transaction from head 13, as anvil without --block-time does, and
+    appends every request to the file named by `log`."""
+    protocol_version = "HTTP/1.1"
+    log = None
+    head = 13
+    receipts = {}
+
+    def log_message(self, *a):
+        pass
+
+    def do_POST(self):
+        req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        m, p = req["method"], req.get("params") or []
+        with open(StubChain.log, "a") as f:
+            f.write(json.dumps([m, p]) + "\n")
+        res = None
+        if m == "eth_blockNumber":
+            res = hex(StubChain.head)
+        elif m == "eth_sendTransaction":
+            StubChain.head += 1
+            h = "0x" + format(StubChain.head, "064x")
+            StubChain.receipts[h] = StubChain.head
+            res = h
+        elif m == "eth_getTransactionReceipt":
+            b = StubChain.receipts.get(p[0])
+            res = {"status": "0x1", "blockNumber": hex(b), "logs": []} if b is not None else None
+        elif m == "eth_getBlockByNumber":
+            n = StubChain.head if p[0] == "latest" else int(p[0], 16)
+            res = {"number": hex(n), "timestamp": hex(1000 + n), "transactions": []} if n <= StubChain.head else None
+        elif m == "anvil_dumpState":
+            res = "0x" + b'{"blocks": []}'.hex()
+        body = json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": res}).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+class FakeNode(BaseHTTPRequestHandler):
+    """The API of a stub node for `nodes`: healthy, holding a usable batch
+    and a full reserve, so that the setup runs to its end."""
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *a):
+        pass
+
+    def answer(self, body, ctype="application/json"):
+        if not isinstance(body, bytes):
+            body = json.dumps(body, separators=(",", ":")).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        p = self.path
+        if p == "/addresses":
+            self.answer({"underlay": ["/ip4/127.0.0.1/tcp/1/p2p/x"]})
+        elif p == "/stamps":
+            self.answer({"stamps": [{"batchID": "ab" * 32}]})
+        elif p.startswith("/stamps/"):
+            self.answer({"batchID": "ab" * 32, "usable": True})
+        elif p == "/status":
+            self.answer({"reserveSize": 4096})
+        elif p == "/metrics":
+            self.answer(b"bee_salud_healthy 1\n", "text/plain")
+        else:
+            self.answer({"status": "ok"})
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        self.answer({"reference": "00" * 32})
+
+    def do_PUT(self):
+        self.answer({})
+
+
+STUB_ANVIL = '''#!/usr/bin/env python3
+# A stand-in for anvil: records its arguments and serves StubChain.
+import json, os, signal, sys
+sys.path.insert(0, {here!r})
+from http.server import ThreadingHTTPServer
+import test_localchain as t
+if "--version" in sys.argv:
+    print("anvil Version: stub")
+    sys.exit(0)
+open({args!r}, "a").write(json.dumps(sys.argv[1:]) + "\\n")
+# a background job of a non-interactive shell starts with SIGINT ignored
+signal.signal(signal.SIGINT, lambda *a: os._exit(0))
+signal.signal(signal.SIGTERM, lambda *a: os._exit(0))
+t.StubChain.log = {calls!r}
+srv = ThreadingHTTPServer(("127.0.0.1", int(sys.argv[sys.argv.index("--port") + 1])), t.StubChain)
+srv.serve_forever()
+'''
+
+STUB_NODE = '''#!/usr/bin/env python3
+# A stand-in for the wasp binary: init writes a key file, start serves
+# FakeNode on the api-addr of the configuration.
+import json, os, signal, sys
+sys.path.insert(0, {here!r})
+from http.server import ThreadingHTTPServer
+import test_localchain as t
+a = sys.argv[1:]
+if a[0] == "version":
+    print("wasp 0.0.0-stub")
+    sys.exit(0)
+conf = dict(ln.split(": ", 1) for ln in open(a[a.index("--config") + 1]).read().splitlines() if ": " in ln and not ln.startswith("#"))
+if a[0] == "init":
+    os.makedirs(conf["data-dir"] + "/keys", exist_ok=True)
+    json.dump({{"address": "11" * 20}}, open(conf["data-dir"] + "/keys/swarm.key", "w"))
+    sys.exit(0)
+signal.signal(signal.SIGTERM, lambda *a: os._exit(0))
+ThreadingHTTPServer(("127.0.0.1", int(conf["api-addr"].rsplit(":", 1)[1])), t.FakeNode).serve_forever()
+'''
+
+
+def free_base_port():
+    """A port P with P, P+98, P+99 and P+100 free: anvil and node 1."""
+    import random
+    for _ in range(200):
+        p = random.randint(20000, 60000)
+        ok = True
+        for q in (p, p + 98, p + 99, p + 100):
+            s = socket.socket()
+            try:
+                s.bind(("127.0.0.1", q))
+            except OSError:
+                ok = False
+            finally:
+                s.close()
+        if ok:
+            return p
+    raise RuntimeError("no free ports")
+
+
+class MiningTest(unittest.TestCase):
+    """The mining switch of #922 in `up`, `start` and `nodes`, against a
+    stub anvil, a stub deploy and stub nodes."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        here = os.path.dirname(os.path.abspath(__file__))
+        self.args, self.calls = os.path.join(self.tmp, "anvil-args.jsonl"), os.path.join(self.tmp, "calls.jsonl")
+        bindir = os.path.join(self.tmp, "bin")
+        os.makedirs(bindir)
+        stubs = {"anvil": STUB_ANVIL.format(here=here, args=self.args, calls=self.calls),
+                 "wasp": STUB_NODE.format(here=here),
+                 # preflight wants docker on PATH; the stub deploy never calls it
+                 "docker": "#!/bin/sh\nexit 0\n"}
+        for name, text in stubs.items():
+            with open(os.path.join(bindir, name), "w") as f:
+                f.write(text)
+            os.chmod(os.path.join(bindir, name), 0o755)
+        tpl = os.path.join(self.tmp, "contracts")
+        os.makedirs(tpl)
+        deployed = {"contracts": dict(SWITCH_DEPLOYED["contracts"], priceOracle={"address": "0x" + "bb" * 20, "block": 6})}
+        for name, text in {"deployed.json": json.dumps(deployed), "deployer.txt": "0x" + "cc" * 20 + "\n",
+                           "build.txt": "source_commit stub\n", "image.txt": "stub\n"}.items():
+            with open(os.path.join(tpl, name), "w") as f:
+                f.write(text)
+        deploy = os.path.join(self.tmp, "deploy.sh")
+        with open(deploy, "w") as f:
+            f.write(f'cp {tpl}/* "$3"/\n')
+        self.port = free_base_port()
+        self.run_dir = os.path.join(self.tmp, "run")
+        self.vars = {"ANVIL": os.path.join(bindir, "anvil"), "LC_DEPLOY_SCRIPT": deploy, "LC_MIN_FREE_MB": "0",
+                     "PATH": bindir + os.pathsep + os.environ["PATH"], "LC_ROOT": self.tmp, "LC_RUN": self.run_dir,
+                     "LC_PORT": str(self.port), "LC_NODES": "0", "LC_ROUND_LENGTH": "76", "LC_BLOCK_TIME": "5",
+                     "LC_BIN": os.path.join(bindir, "wasp"), "LC_UPLOAD_KB": "1", "PYTHONDONTWRITEBYTECODE": "1"}
+
+    def tearDown(self):
+        if os.path.exists(os.path.join(self.run_dir, "run.json")):
+            sh(self.vars, "down", timeout=120)
+
+    def run_json(self):
+        with open(os.path.join(self.run_dir, "run.json")) as f:
+            return json.load(f)
+
+    def launches(self):
+        with open(self.args) as f:
+            return [json.loads(x) for x in f.read().splitlines()]
+
+    def interval_calls(self):
+        with open(self.calls) as f:
+            return [json.loads(x)[1] for x in f.read().splitlines() if json.loads(x)[0] == "evm_setIntervalMining"]
+
+    def test_up_with_whole_seconds(self):
+        r = sh(self.vars, "up", timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        launches = self.launches()
+        self.assertEqual(len(launches), 1)
+        self.assertNotIn("--block-time", launches[0])
+        self.assertEqual(self.interval_calls(), [[5]])
+        m = self.run_json()
+        self.assertEqual((m["paused_until_block"], m["mining"], m["port"]), (13, "timed", self.port))
+
+    def test_up_with_a_fractional_block_time_restarts_anvil(self):
+        r = sh(dict(self.vars, LC_BLOCK_TIME="0.25"), "up", timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        launches = self.launches()
+        self.assertEqual(len(launches), 2)
+        self.assertNotIn("--block-time", launches[0])
+        second = launches[1]
+        self.assertEqual(second[second.index("--load-state") + 1], os.path.join(self.run_dir, "chain", "paused.json"))
+        self.assertEqual(second[second.index("--block-time") + 1], "0.25")
+        self.assertEqual(self.interval_calls(), [])
+        self.assertEqual(self.run_json()["paused_until_block"], 13)
+
+    def test_start_mines_per_transaction_until_the_stakes(self):
+        r = sh(dict(self.vars, LC_NODES="1"), "start", timeout=180)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.interval_calls(), [[5]])
+        m = self.run_json()
+        # setSampleMaxValue in 14, then transfer, approve and stake: 17
+        self.assertEqual((m["paused_until_block"], m["mining"], m["stake_blocks"]), (17, "timed", {"n1": 17}))
+
+    def test_nodes_on_a_run_from_before_922_does_not_switch(self):
+        r = sh(self.vars, "up", timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        m = self.run_json()
+        for k in ("mining", "paused_until_block"):
+            del m[k]
+        m["nodes"] = 1
+        with open(os.path.join(self.run_dir, "run.json"), "w") as f:
+            json.dump(m, f)
+        # the port and node count of the run, not of the environment
+        r = sh(dict(self.vars, LC_PORT=str(free_port()), LC_NODES="3"), "nodes", timeout=180)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.interval_calls(), [[5]])  # the one of `up`
+        m = self.run_json()
+        self.assertNotIn("paused_until_block", m)
+        self.assertEqual(m["stake_blocks"], {"n1": 17})
+
+
+def write_headers(rows):
+    d = tempfile.mkdtemp()
+    p = os.path.join(d, "headers.tsv")
+    with open(p, "w") as f:
+        for b, ts, seen in rows:
+            f.write(f"{b}\t{ts}\t{seen:.3f}\n")
+    return p
+
+
+def paused_then_timed(paused=60, timed=60, bt=5):
+    """Blocks 0 to paused mined one per transaction, two a second, then timed
+    blocks every bt seconds, as a run from #922 records them."""
+    rows = [(b, 1000 + b // 2, 2000 + b * 0.5) for b in range(paused + 1)]
+    t0, s0 = rows[-1][1] + 30, rows[-1][2] + 30
+    rows += [(paused + i, t0 + (i - 1) * bt, s0 + (i - 1) * bt) for i in range(1, timed + 1)]
+    return rows
+
+
+class RateTest(unittest.TestCase):
+    """The selftest's block rate check and the summary's block time use the
+    blocks after the ones mined per transaction (#922)."""
+
+    def test_rate_from_the_first_timed_block(self):
+        p = write_headers(paused_then_timed())
+        self.assertTrue(selftest.check_rate(p, 5, 60))
+        # counted from a third of the way in, the deploy's blocks and the
+        # pause before the switch are in the measurement
+        self.assertFalse(selftest.check_rate(p, 5))
+
+    def test_header_timestamps_must_match_too(self):
+        rows = paused_then_timed()
+        # seen every 5 s, but header timestamps 4 s apart
+        rows = [(b, ts if b <= 60 else 1100 + (b - 60) * 4, seen) for b, ts, seen in rows]
+        self.assertFalse(selftest.check_rate(write_headers(rows), 5, 60))
+
+    def test_timestamps_going_back_fail(self):
+        rows = paused_then_timed()
+        rows[10] = (10, 990, rows[10][2])
+        self.assertFalse(selftest.check_rate(write_headers(rows), 5, 60))
+
+    def test_summary_block_time_after_the_switch(self):
+        rows = [(b, seen) for b, _, seen in paused_then_timed()]
+        text = collect.summarise({"run": "t", "paused_until_block": 60}, {}, [], [], rows)
+        self.assertIn("- one block per transaction up to block 60; from block 61: 5.000 s per block", text)
+        self.assertNotIn("one block per transaction", collect.summarise({"run": "t"}, {}, [], [], rows))
+
+    def test_summary_block_time_after_a_step_back(self):
+        # review of #1017: after a step back the recorder writes block
+        # numbers again; the line measures from the last step back only
+        rows = [(b, seen) for b, _, seen in paused_then_timed()]
+        last_seen = rows[-1][1]
+        # back to block 90, then 30 blocks at 2 s (a `fault blocktime 2`)
+        rows += [(90 + i, last_seen + 10 + 2 * i) for i in range(30)]
+        text = collect.summarise({"run": "t", "paused_until_block": 60}, {}, [], [], rows)
+        self.assertIn("- one block per transaction up to block 60; after the last step back, from block 90: 2.000 s per block", text)
 
 
 if __name__ == "__main__":

@@ -186,7 +186,8 @@ that learns or is told 76 should commit, reveal and claim in every round.
 ## What these runs do not cover
 
 - **5 s and 12 s blocks were never run, not even chain-only.** Nothing in
-  this document shows that the harness works at those block times.
+  this document shows that the harness works at those block times. (They
+  were run on 2026-12-20, after #922; see the section on #922 below.)
 - 0.25 s blocks with nodes; only the chain itself was checked at 0.25 s.
 - The 380-block length with nodes; only the contract boundaries were
   checked.
@@ -328,3 +329,69 @@ pins: a pin of a stepped-back round agrees, one above the lagging head fails.
 - With one endpoint that lags behind a mined commit the node has already
   confirmed, the reveal fails on its nonce whatever this check does.
 - Round 2 of a renumbered chain at block 0.
+
+## Mining per transaction during the setup, 5 s and 12 s blocks (#922)
+
+Runs made on 2026-12-20 on the same workstation, one chain at a time, with
+at least 10 GB of memory available at each start (the scripts were set to
+refuse below 6 GB). A frozen copy of `scripts/localchain/` at `02028155f`
+(branch `chore/922-923-localchain`), anvil 1.5.1-stable, the same contract
+image. The node run used build `3781fa8c7`, made with `make binary
+REACHABILITY_OVERRIDE_PUBLIC=true`, SHA-256 prefix `951b5191210643f8`.
+
+From this branch anvil mines one block per transaction until the deploy (and,
+with `start`, the stakes) is done, then one block every `LC_BLOCK_TIME`
+seconds; `run.json` records the last block mined per transaction as
+`paused_until_block` (see the playbook, "Mining during the setup").
+
+**Table: selftests**
+
+| Block time | `L` | Last block per transaction | Boundary check, two boundaries | Wrong-length check | Seconds per block from the first timed block (recorder; header timestamps) | Faults |
+|---|---|---|---|---|---|---|
+| 0.25 s | 76 | 13 | pass | mismatch, as required | 0.250; 0.251 over 215 blocks | all pass |
+| 5 s | 76 | 13 | pass | mismatch, as required | 5.000; 5.000 over 215 blocks | all pass |
+| 5 s | 152 | 13 | pass | mismatch, as required | 5.000; 5.000 over 367 blocks | |
+| 5 s | 380 | 13 | pass | mismatch, as required | 5.000; 5.000 over 937 blocks | |
+| 12 s | 76 | 13 | pass | mismatch, as required | 12.000; 12.000 over 215 blocks | all pass |
+| 12 s | 152 | 13 | pass | mismatch, as required | 12.000; 12.000 over 367 blocks | |
+
+In every chain the 152 build reproduced the image's bytecode, no header
+timestamp was below the one before it, and the timed header timestamps
+stepped by exactly the block time (0 or 1 s at 0.25 s). The 0.25 s chain
+switched by starting anvil again from its saved state, the others through
+`evm_setIntervalMining`. The fault checks ran on the first chain of each
+selftest; at 12 s the step back, the lagging proxy and `fault blocktime 2`
+(blocks 230 to 245 at 2.000 s) all passed. 12 s was run for `L` = 76 and
+152 only: 380 needs about 950 blocks, over three hours at 12 s.
+
+**Node run, 12 s blocks, 152-block rounds, 2 nodes, one run.** The deploy
+ended at block 13, `setSampleMaxValue` was mined in block 14, n1 was staked
+in block 17 and n2 in block 20, and timed mining started at block 21. Every
+node held half its reserve at block 55. In order, on both nodes:
+
+1. no commit in rounds 0 to 2; the play check for round 2 reverted with
+   `Panic(0x11)`, as section 7 of the spec expects;
+2. commits mined in block 461 (round 3, phase block 5), reveals in block
+   496 (phase block 40). The run stopped at block 500, before round 3's
+   claim phase.
+
+The seconds per block from block 21 to 500 were 12.000 (summary, from the
+time the header recorder saw each block). Over blocks 0 to 500 they were
+11.537, because blocks 14 to 20 share a header timestamp and were seen
+within 2 ms of each other; that is why `summary.md` and the selftest now
+measure from the first timed block. The first timed block came 12.1 s
+after the last block mined per transaction.
+
+Against the measurement #922 names: the boundary checks pass at 5 s and
+12 s; the node run staked in round 0 and committed first in round 3; the
+seconds per block after the switch were within 0.1 % of the setting. **One
+run per condition**, because #922 asks whether the harness works at these
+block times, not for a measured performance claim; the node run's round
+results are the contract's arithmetic (section 7), which the 1 s and 2 s
+runs above showed with no spread in ten runs.
+
+### What these runs do not cover
+
+- `L` = 380 at 12 s.
+- A node run at 5 s, or at 0.25 s with nodes.
+- Claims at 12 s: the node run stopped in round 3's reveal phase.

@@ -20,7 +20,7 @@ Terms used below:
 
 | Part | What | Default |
 |---|---|---|
-| Chain | anvil (from Foundry) on `127.0.0.1`, chain ID 12345, gas limit 17,000,000, transactions ordered by fee, started at block 0 | 1 s blocks |
+| Chain | anvil (from Foundry) on `127.0.0.1`, chain ID 12345, gas limit 17,000,000, transactions ordered by fee, started at block 0. It mines one block per transaction until the contracts are deployed (and, with `start`, the nodes are staked), then one block every `LC_BLOCK_TIME` seconds; see "Mining during the setup" | 1 s blocks |
 | Contracts | Built inside the `ethersphere/bee-localchain:0.9.4` image from its sources (storage-incentives commit `169795d6ac31034d439efde58b4d169b5f8ea089`, which matches `go-storage-incentives-abi` v0.9.4), then deployed with the image's own deploy scripts | `L` = 152 |
 | Nodes | wasp nodes with fresh keys, funded and staked by the scripts, network ID 4242 | 2 nodes |
 | Endpoint per node | a small proxy (`rpcproxy.py`) between each node and anvil, so endpoint faults can be switched on without a restart | passes everything |
@@ -59,30 +59,30 @@ environment variables:
 |---|---|---|
 | `LC_BLOCK_TIME` | seconds per block, fractions allowed (0.25, 1, 2, 5, 12) | 1 |
 | `LC_ROUND_LENGTH` | `L` compiled into the contracts, 32 to 65535 | 152 |
-| `LC_NODES` | number of nodes | 2 |
+| `LC_NODES` | number of nodes; read by `up` and `start` and recorded in `run.json`, which every later command reads instead | 2 |
 | `LC_BIN` | the wasp binary | required for nodes |
 | `LC_BIN_N<i>` | the binary of node `i`, for example `LC_BIN_N2` for `n2`, so that two builds can be compared in one run on the same chain | `LC_BIN` |
 | `LC_NODE_BLOCK_TIME` | `unset` leaves `block-time` out of every `bee.yaml`, so the nodes use the block time they measure from the chain's headers (an explicit `block-time` wins over the measured one) | the chain's block time in whole seconds |
 | `LC_SECOND_REDISTRIBUTION` | `v0.9.5` also builds storage-incentives v0.9.5 (commit `86242daa`, archive checked against a pinned sha256), checks its Redistribution bytecode against ABI module v0.9.5 at L = 152, deploys it with the first deploy's staking, postage stamp and price oracle, grants it `PRICE_UPDATER_ROLE` and `REDISTRIBUTOR_ROLE`, and adds it to `deployed.json` as `redistribution_v095` (#1001) | unset: one contract |
 | `LC_SWITCH_ROUND` | with `LC_SECOND_REDISTRIBUTION=v0.9.5`: each node gets a chain profile file, `nodes/n<i>/chain-profile.yaml`, whose redistribution `versions` list has the first contract (ABI `v0.9.4`) from round 0 and the second (ABI `v0.9.5`) from this round (#948); `bee.yaml` then has `chain-profile` instead of `redistribution-address`. The file also states `L` and, for `L` / 4 of 20 or less, a `cancel-at-remaining-blocks` that fits (10 at `L` = 76) | unset: no profile file |
 | `LC_RUN` | run directory | `~/.cache/wasp-localchain/runs/<UTC time>` |
-| `LC_PORT` | anvil port; node `i` uses `LC_PORT+10i+88` (API), `+89` (p2p), `+90` (its proxy) | 19545 |
+| `LC_PORT` | anvil port; node `i` uses `LC_PORT+10i+88` (API), `+89` (p2p), `+90` (its proxy). Read by `up`, `start` and `selftest` and recorded in `run.json`; every later command (`nodes`, `status`, `fault`, `wait-round`, `wait-block`, `node`, `anchor`, `lottery`, `switch-round`, `report`) takes the port and the node count from there, so it reaches the run's chain whatever `LC_PORT` says then (#923). A `run.json` from before #923 has neither, and the environment decides | 19545 |
 | `LC_RESERVE`, `LC_UPLOAD_KB` | reserve capacity of each node, data uploaded to fill it | 4096 chunks, 10240 KB |
 
 | Command | What it does |
 |---|---|
-| `start` | `up`, then `nodes` |
-| `up` | checks memory and ports, starts anvil, builds and deploys the contracts, starts the header recorder and the round check |
-| `nodes` | creates the nodes, funds and stakes them, starts them, connects them, buys a batch on `n1`, uploads data and waits until every node holds half its reserve |
+| `start` | `up`, then `nodes`, with one block per transaction until the nodes are staked |
+| `up` | checks memory and ports, starts anvil with one block per transaction, builds and deploys the contracts, switches to one block every `LC_BLOCK_TIME` seconds, starts the header recorder and the round check |
+| `nodes` | creates the nodes, funds and stakes them, switches to timed blocks if the chain still mines per transaction (after `start`), starts the nodes, connects them, buys a batch on `n1`, uploads data and waits until every node holds half its reserve |
 | `wait-round R` | returns once the contract round is at least `R` |
-| `wait-block B` | returns once the head is at least `B`, so that a fault can be switched at a phase boundary |
+| `wait-block B` | returns once the head is at least `B`, so that a fault can be switched at a phase boundary. Without a current run it uses `LC_PORT` |
 | `node stop NODE` | stops one node (SIGTERM, up to 60 s, as `down` does); `faults.log` gets a line |
 | `node start NODE [--resync] [--reset-nonce-floor]` | starts one node again with the same configuration; `--resync` and `--reset-nonce-floor` (the node's `transaction-reset-nonce-floor`) apply to this start only. It waits for the API, raises `node/storageincentives` to debug again and connects the node to the others with `POST /connect`. The binary is `LC_BIN_N<i>` or `LC_BIN` when set, otherwise the one the run started the node with (`run.json`) |
 | `anchor [BLOCK]` | prints Redistribution's `currentRoundAnchor()` at `BLOCK` (default the head) and adds the line to `faults.log` |
 | `switch-round R` | writes every node's `bee.yaml` and chain profile file again with the switch at round `R` (as `LC_SWITCH_ROUND` does) and records it in `run.json` and `faults.log`; each node reads it at its next start, so stop and start the nodes after it. Needs `redistribution_v095` in `deployed.json` |
 | `lottery NODE off\|on` | `PATCH /redistributionstate` on that node: switched off, it stays connected (so the other node stays healthy) but enters no new round |
 | `fault ...` | see "Faults" |
-| `report` | scans the chain and writes `rounds.tsv` and `summary.md` |
+| `report` | scans the chain and writes `rounds.tsv` and `summary.md`. When the chain does not answer (after `down`, for example), it says so on stderr and in `summary.md`, and the summary has only the transactions of an earlier `txs.tsv`, or none |
 | `status` | processes, head, round |
 | `down` | stops every process the run started. anvil keeps no state after it stops (it runs without `--dump-state`); to keep a state, use `fault save` first |
 | `selftest` | chain-only checks, no wasp node; see "Checking the harness" |
@@ -130,8 +130,54 @@ folder mounted. Inside it (`deploy-inner.sh`, `deploy-helpers.js`):
 6. `npx hardhat deploy --network localhost` with the image's scripts
    unchanged. Addresses and deploy blocks go to `contracts/deployed.json`.
 
-The deploy takes 50 to 60 seconds of wall time, so its blocks are part of
-round 0: about 220 blocks at 0.25 s, about 55 at 1 s.
+The deploy takes 50 to 60 seconds of wall time. It runs while anvil mines
+one block per transaction, so it uses a block for each of its transactions
+and no others, whatever the block time; see the next section.
+
+## Mining during the setup
+
+anvil starts without `--block-time`, so it mines one block for each
+transaction as it arrives and no block otherwise. The contract deploy, and
+with `start` the funding and staking of the nodes, therefore end within the
+first few dozen blocks at every block time (the v0.9.4 deploy ended at block
+13 and two stakes at block 20 on 2026-12-20), and rounds 0 to 2 stay free for
+the nodes even with short rounds (#922). Then the chain switches to timed
+blocks:
+
+- `up` on its own and `selftest` switch right after the deploy; `start`
+  switches after the stakes, before the nodes start.
+- A whole-second block time is set with `evm_setIntervalMining`, with no
+  restart. That call takes whole seconds only, so for a fractional block
+  time (0.25) anvil is stopped and started again from its saved state
+  (`chain/paused.json`) with `--block-time`, as `fault stepback` does; the
+  block numbers, blocks and receipts before it stay.
+- `run.json` has `"mining": "per-transaction"` from `up` until the switch,
+  then `"timed"`, and records the last block mined per transaction as
+  `paused_until_block`; the first timed block is the next one. `nodes`
+  switches only when `mining` is `per-transaction`, so on a run made before
+  #922 (no `mining`) it does not switch again.
+- Several blocks mined in the same second share a header timestamp, and the
+  first timed block can be many seconds after the last paused one, so a
+  block time taken over blocks from 0 is wrong. `summary.md` and the
+  selftest measure from `paused_until_block` + 1 (the summary after the last
+  step back, if there was one).
+- The measured block time of a running node comes from the headers it reads
+  after it starts (`pkg/transaction/wrapped`; read from the code, not
+  tested here). The start check of an explicit `block-time` (check 12,
+  `pkg/chaincheck/start.go`, which the harness's `bee.yaml` triggers) is
+  different: it compares the head with the header 100 blocks before it. A
+  node started or restarted within about 100 blocks after the switch
+  therefore gets a mean that includes blocks mined per transaction, which
+  is wrong (estimated at about 0.55 s near block 105 on a 0.25 s chain, not
+  measured), and the check can refuse the start when that mean is more than
+  `block-time.refuse-factor` off. A node first started below block 100
+  skips the check, as `start` does.
+
+Runs made before this change (without `paused_until_block` in `run.json`,
+before the merge of #922) mined at the block time from block 0, and their
+deploy took about 220 blocks at 0.25 s and about 55 at 1 s of round 0. The
+default (1 s, 152) is unchanged otherwise, so their round results remain
+comparable: in both, the nodes are staked in round 0.
 
 ## How the nodes are set up
 
@@ -187,14 +233,14 @@ In the run directory:
 
 | File | Content |
 |---|---|
-| `run.json` | block time, `L`, the node block time, anvil version, image digest, source commit, bytecode check, wasp version and commit, first 16 hex digits of the binary's SHA-256 (of `LC_BIN`, and per node under `node_binaries`), stake blocks |
+| `run.json` | block time, `L`, node count, anvil port, `mining` (`per-transaction` or `timed`), the last block mined per transaction (`paused_until_block`), the node block time, anvil version, image digest, source commit, bytecode check, wasp version and commit, first 16 hex digits of the binary's SHA-256 (of `LC_BIN`, and per node under `node_binaries`), stake blocks |
 | `contracts/diff.patch` | every change to the sources and the deploy configuration |
 | `headers.tsv` | each block: number, header timestamp, local time it was seen |
 | `roundcheck.tsv` | at each boundary `kL`: `currentRound()` on Redistribution and PriceOracle at `kL-1` and `kL`, and the phase split read at `kL+L/4` and `kL+L/2` |
 | `txs.tsv` | every transaction to Redistribution: block, contract round, phase block, phase, commit/reveal/claim, node, status, revert error name, and the revealed hash and depth (a reveal's `Revealed` event), the truth (a claim's `TruthSelected`), a commit's round argument and the transaction hash |
 | `poll.jsonl` | each node's `/redistributionstate`, the first batch of `/batches` (`batchID`, `batchTTL`, `batchValue`) and `/chainstate` (`chainTip`, `totalAmount`, `currentPrice`), every half block. The block time the TTL implies is `batchTTL * currentPrice / (batchValue - totalAmount)` |
 | `rounds.tsv` | per node and contract round, see below |
-| `summary.md` | first commit round, round-2 reason, winner-check reverts and retries, round disagreements, consecutive full rounds, every reverted lottery transaction |
+| `summary.md` | first commit round, round-2 reason, winner-check reverts and retries, round disagreements, consecutive full rounds, every reverted lottery transaction, the seconds per block of the timed blocks (after the last step back, if any; the mean over all recorded blocks counts the blocks recorded again after a step back as well), and a line when the chain scan could not be made |
 | `nodes/nX/bee.log`, `chain/anvil.log`, `proxy/` | raw logs. `proxy/nX.log` also has one `sent` line for every `eth_sendRawTransaction` the node's proxy passed on: the hash the chain answered (or its error), the nonce, the target, the method selector and, for a commit, its round. A commit counts as sent there whether or not it is ever mined. Every `eth_call` of `currentRoundAnchor()` or `commit(bytes32,uint64)` gets a `call` line with the block it was asked at (the anchor read before a commit, and the commit simulation of a stale key check, #933) |
 | `faults.log` | every fault, node stop and start, lottery switch and anchor read, each line starting with its UTC time |
 
@@ -319,14 +365,24 @@ count, every proxy mode against a fake upstream, the record of sent
 transactions, the stale round data columns, and `node`, `wait-block`,
 `anchor`, `lottery` and `switch-round` against stand-ins for a node and the
 chain, and the chain profile file of a switch run, which must equal
-`pkg/chainprofile/testdata/localchain-switch.yaml`, the file a Go test loads.
+`pkg/chainprofile/testdata/localchain-switch.yaml`, the file a Go test loads;
+that later commands use the port and node count of `run.json` and that
+`report` says when the chain does not answer; and the block rate check and
+summary line measured from the first timed block (#922, #923); and the
+mining switch of `up`, `start` and `nodes` against a stub anvil, a stub
+deploy (`LC_DEPLOY_SCRIPT`) and stub nodes: one `evm_setIntervalMining`
+for a whole-second block time, a restart with `--load-state` for a
+fractional one, `start` switching only after the stakes, and `nodes`
+leaving a run from before #922 alone.
 Each test was checked by breaking the
 code it covers and confirming that it fails.
 
 `selftest` runs anvil at the chosen block time for `L` = 76, 152 and 380
-(`LC_SELFTEST_LENGTHS` to change), without nodes. It checks: the measured
-seconds per block are within 10% of the setting; the 152 build reproduces
-the image's bytecode; `currentRound()` on both contracts changes at exactly
+(`LC_SELFTEST_LENGTHS` to change), without nodes. It checks: the seconds
+per block of the timed blocks (from `paused_until_block` + 1), by the time
+the header recorder saw them and by their header timestamps, are each within
+10% of the setting, and no header timestamp is below the one before it;
+the 152 build reproduces the image's bytecode; `currentRound()` on both contracts changes at exactly
 `kL` and the phase split is where `L` puts it; on the first chain, each fault
 has the effect in the table above, and, last, after `fault blocktime 2` (1
 on a 2 s chain) the header timestamps of the next 15 blocks are 2 s (1 s)
@@ -357,20 +413,16 @@ the condition a block-time measurement on a sub-second chain has to handle.
 - `learned_length` and `length_source` stay `n/a`: the node logs
   `round length learned from the contracts` and `round length confirmed by
   the contracts` (#903), but `collect.py` does not read them yet.
-- At 1 s blocks the setup finishes around block 290, after the play check for
-  round 2 (block 228). That does not change when the first commit happens:
-  the play check reverts in rounds 0 and 1 regardless (section 7 of the
-  spec), and it runs before the sync check.
-- **At 0.25 s blocks, "first commit in round 3" does not hold for short
-  rounds.** The deploy takes 50 to 60 s of wall time whatever the block
-  time, so at 0.25 s the head is at about block 215 to 235 when it ends
-  (measured in the selftest runs), and the nodes are staked only after that.
-  With `L` = 76 that is round 2 or 3, and the contract accepts a commit only
-  two rounds after the stake (`MustStake2Rounds`), so the first commit is
-  in round 5 or later. Measuring rounds 0 to 3 at sub-second block times
-  needs the deploy and the stakes to happen before timed mining starts (for
-  example, anvil without mining during setup). That is a design change and
-  is not implemented.
+- At 1 s blocks the data upload finished around block 290 before #922,
+  after the play check for round 2 (block 228). That does not change when
+  the first commit happens: the play check reverts in rounds 0 and 1
+  regardless (section 7 of the spec), and it runs before the sync check.
+- Before #922, at 0.25 s blocks the deploy ended at about block 215 to 235,
+  so with `L` = 76 the nodes were staked in round 2 or 3 and could not
+  commit in round 3. With mining per transaction during the setup the
+  stakes are in round 0 at every block time; the upload of data, after the
+  switch, still takes wall time, which at short block times and short
+  rounds can be several rounds.
 - A reorganisation drops the node transactions in the replaced blocks; the
   node has to send them again. That is the behaviour under test, not a
   harness defect, but it means a reorg in the commit phase can cost a round.
