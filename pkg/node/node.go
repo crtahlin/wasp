@@ -2696,6 +2696,11 @@ func withLotteryRefusal(pending, lottery error, runsLottery bool) error {
 // auto, checked when it is learned).
 func epochCountsError(si chainprofile.StorageIncentives, l0 uint64, versions []config.ContractVersion) error {
 	var errs []error
+	// redistribution-blocks-per-round auto, set by flag after the profile
+	// was read, is refused next to a later epoch, as at profile load
+	if si.Auto && len(config.LaterEpochs(versions)) > 0 {
+		errs = append(errs, chainprofile.ErrAutoWithEpochs)
+	}
 	for i, e := range config.LaterEpochs(versions) {
 		if err := storageincentives.ValidateRoundCounts(e.Length, si.PhaseCheckBlocks, si.CancelAtRemainingBlocks); err != nil {
 			errs = append(errs, fmt.Errorf("the round length of epoch %d, from block %d: %w", i+1, e.FromBlock, err))

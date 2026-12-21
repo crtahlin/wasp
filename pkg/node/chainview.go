@@ -244,9 +244,14 @@ func (v *chainView) lotteryInfo() *api.ChainLottery {
 			}
 		}
 		l.ActiveRedistributionVersion = &i
-		// a version that starts a new round length has no switch round
-		if i+1 < len(versions) && versions[i+1].FromBlock == 0 {
-			l.NextSwitchRound = u64Ptr(versions[i+1].FromRound)
+		// a version that starts a new round length has a switch block
+		// instead of a switch round
+		if i+1 < len(versions) {
+			if next := versions[i+1]; next.FromBlock != 0 {
+				l.NextSwitchBlock = u64Ptr(next.FromBlock)
+			} else {
+				l.NextSwitchRound = u64Ptr(next.FromRound)
+			}
 		}
 	}
 	if v.revealer != nil {
@@ -266,7 +271,11 @@ func (v *chainView) lotteryInfo() *api.ChainLottery {
 func contractVersionsOf(vs []config.ContractVersion, name func(string) string) []api.ChainContractVersion {
 	out := make([]api.ChainContractVersion, 0, len(vs))
 	for i, c := range vs {
-		out = append(out, api.ChainContractVersion{Version: i, Address: c.Address, ABI: name(c.ABI), FromRound: c.FromRound})
+		v := api.ChainContractVersion{Version: i, Address: c.Address, ABI: name(c.ABI), FromRound: c.FromRound}
+		if c.FromBlock != 0 {
+			v.FromBlock, v.RoundLength = u64Ptr(c.FromBlock), u64Ptr(c.RoundLength)
+		}
+		out = append(out, v)
 	}
 	return out
 }

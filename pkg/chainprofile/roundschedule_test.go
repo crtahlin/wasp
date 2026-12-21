@@ -5,6 +5,7 @@
 package chainprofile_test
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -121,8 +122,20 @@ func TestLaterEpochStatesLength(t *testing.T) {
 	}
 
 	// auto for epoch 0 with a stated later epoch loads
+	// auto for epoch 0 next to a later epoch is refused: a node started
+	// after its block could not learn epoch 0's length (ErrAutoWithEpochs)
 	res, _ := load(t, writeFile(t, epochFile("auto", epochEntry("from-block", 50_157_720, "380"))), 4242, chainprofile.Flags{})
+	if !errors.Is(res.Pending, chainprofile.ErrAutoWithEpochs) {
+		t.Fatalf("auto epoch 0 with a later epoch: refusal %v", res.Pending)
+	}
+	// auto with a from-round list only still loads
+	res, _ = load(t, writeFile(t, epochFile("auto", epochEntry("from-round", 26, ""))), 4242, chainprofile.Flags{})
 	if res.Pending != nil {
-		t.Fatalf("auto epoch 0 with a stated later epoch is refused: %v", res.Pending)
+		t.Fatalf("auto with a from-round list is refused: %v", res.Pending)
+	}
+	// from-block 0 names the problem
+	res, _ = load(t, writeFile(t, epochFile("152", epochEntry("from-block", 0, "380"))), 4242, chainprofile.Flags{})
+	if msg := pendingText(res); !strings.Contains(msg, "from-block must be above 0") {
+		t.Fatalf("from-block 0: refusal %q", msg)
 	}
 }

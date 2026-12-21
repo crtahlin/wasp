@@ -335,6 +335,39 @@ func (r *Revealer) storedEpoch(round uint64) int {
 	return e
 }
 
+// prevRound is the round before a stored round, which holds the sample its
+// commit was made with: round - 1 in epoch 0, and at the first round of a
+// later epoch the last round of the epoch before (#1026). With epoch 0's
+// length not known, the length the node commits with in epoch 0 or the
+// startup length places it.
+func (r *Revealer) prevRound(round uint64) (uint64, bool) {
+	e := r.storedEpoch(round)
+	if e == 0 {
+		if round == 0 {
+			return 0, false
+		}
+		return round - 1, true
+	}
+	s := r.schedule()
+	if s.Length(0) == 0 {
+		s = s.WithLength0(r.length0Fallback())
+	}
+	_, p, ok := s.Prev(e, round)
+	return p, ok
+}
+
+// length0Fallback is epoch 0's length when the schedule does not know it:
+// the startup length, else the length of the chain state the node commits
+// with; 0 when neither is set.
+func (r *Revealer) length0Fallback() uint64 {
+	if r.startupLength != 0 {
+		return r.startupLength
+	}
+	r.commitGate.Lock()
+	defer r.commitGate.Unlock()
+	return r.chain.RoundLength
+}
+
 // revealContract is the contract the round's reveal goes to: the
 // join-early drain's routing when set (#1008), otherwise the contract of
 // the round's commit (roundAddress).
@@ -466,7 +499,9 @@ func (r *Revealer) OwedAtStart() (round, lastBlock uint64, ok bool) {
 		if r.state.HasRevealed(sr) {
 			continue
 		}
-		if !ok || sr > round {
+		// the newest by first block: round numbers fall when the round
+		// length rises (#1026)
+		if !ok || r.firstBlock(sr) > r.firstBlock(round) {
 			round, ok = sr, true
 		}
 	}
@@ -909,8 +944,11 @@ func (r *Revealer) revealStep(ctx context.Context, round uint64) (bool, error) {
 	if !ok {
 		return true, nil
 	}
-	sample, ok := r.state.SampleData(round - 1)
-	if !ok {
+	// the sample of the round before, by the schedule: at the first round
+	// of a new epoch, the last round of the epoch before (#1026)
+	prev, hasPrev := r.prevRound(round)
+	sample, ok := r.state.SampleData(prev)
+	if !hasPrev || !ok {
 		return true, errors.New("sample not found in reveal phase")
 	}
 

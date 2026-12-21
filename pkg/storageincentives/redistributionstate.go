@@ -991,6 +991,20 @@ func (r *RedistributionState) purgeStaleRoundData(sched config.Schedule, stillOw
 		r.mtx.Lock()
 	}
 
+	// a key written while the lock was released, for a round that was
+	// stale already, was not asked about: it is kept as owed, with the
+	// round before it, rather than deleted unasked
+	asked := make(map[uint64]struct{}, len(owing))
+	for _, round := range owing {
+		asked[round] = struct{}{}
+	}
+	for round, rd := range r.status.RoundData {
+		if _, ok := asked[round]; !ok && stale(round, rd) && rd.CommitKey != nil && !rd.HasRevealed {
+			owing = append(owing, round)
+			owed[round] = true
+		}
+	}
+
 	keep := make(map[uint64]struct{})
 	for _, round := range owing {
 		rd, ok := r.status.RoundData[round]

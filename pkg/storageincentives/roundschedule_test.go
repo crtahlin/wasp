@@ -416,12 +416,19 @@ func TestNextEpochPreconfirmation(t *testing.T) {
 	newTracker := func(next *fakeContracts) (*RoundTracker, *fakeContracts) {
 		old := &fakeContracts{length: ljL}
 		return NewRoundTracker(RoundTrackerOptions{
-			Length:      ljL,
-			Later:       []config.Epoch{{FromBlock: epB, Length: 96}},
-			Reader:      old,
-			Head:        next.Head,
-			BlockTime:   func() time.Duration { return time.Millisecond },
-			EpochReader: func(int) redistribution.RoundReader { return next },
+			Length:    ljL,
+			Later:     []config.Epoch{{FromBlock: epB, Length: 96}},
+			Reader:    old,
+			Head:      next.Head,
+			BlockTime: func() time.Duration { return time.Millisecond },
+			// epoch 1's contracts are next; any other epoch's are the old
+			// ones, which count 48-block rounds and so disagree
+			EpochReader: func(e int) redistribution.RoundReader {
+				if e == 1 {
+					return next
+				}
+				return old
+			},
 		}), old
 	}
 
@@ -501,4 +508,112 @@ func TestOwedRevealUsesStoredLength(t *testing.T) {
 			t.Fatalf("claim start of (0, 3) = %d", got)
 		}
 	})
+}
+
+// TestCommitAndRevealFirstRoundOfEpoch: across a change of the round
+// length the node samples in the last old round's claim phase, commits the
+// first new round R1 = B / L1 on the new contract and reveals it there,
+// with the sample stored under the last old round, for a length above and
+// below the old one (#1026). Mutation caught: the reveal reads the sample
+// of round - 1, which at R1 is not the round before it.
+func TestCommitAndRevealFirstRoundOfEpoch(t *testing.T) {
+	t.Parallel()
+	for _, l1 := range []uint64{96, 24} {
+		synctest.Test(t, func(t *testing.T) {
+			r1 := uint64(epB) / l1
+			h := newEpochHarness(t, 19*ljL+ljL/2, l1)
+			if played, err := h.agent.handleSample(context.Background(), 19); err != nil || !played {
+				t.Fatalf("L1=%d: handleSample: %t, %v", l1, played, err)
+			}
+			time.Sleep(time.Duration(epB-h.chain.block()) * testBlockTime)
+			h.state.SetCurrentBlock(h.chain.block())
+			ctx, cancel := context.WithTimeout(context.Background(), time.Duration(l1/4)*testBlockTime)
+			if err := h.agent.handleCommit(ctx, r1); err != nil {
+				t.Fatalf("L1=%d: handleCommit: %v", l1, err)
+			}
+			cancel()
+			if h.log.count("commit:new") != 1 {
+				t.Fatalf("L1=%d: commits %v", l1, h.log.list())
+			}
+			end := epB + l1/2 - h.chain.block()
+			rctx, rcancel := context.WithTimeout(context.Background(), time.Duration(end)*testBlockTime)
+			defer rcancel()
+			if !h.agent.revealer.revealUntil(rctx, r1) {
+				t.Fatalf("L1=%d: round %d not revealed; calls %v", l1, r1, h.log.list())
+			}
+			if h.log.count("reveal:new") == 0 || h.log.count("reveal:old") != 0 {
+				t.Fatalf("L1=%d: reveals %v, want them on the new contract", l1, h.log.list())
+			}
+		})
+	}
+}
+
+// TestEpochOfPreviousRound: a handler given the round before the current
+// one, at the first round of a new epoch, places it in the epoch before
+// (#1026). Mutation caught: no Prev branch in epochOf.
+func TestEpochOfPreviousRound(t *testing.T) {
+	t.Parallel()
+	h := newEpochHarness(t, epB, 96)
+	h.agent.pos.store(roundPos{epoch: 1, round: 10})
+	if e := h.agent.epochOf(19); e != 0 {
+		t.Fatalf("epochOf(19) = %d, want 0, the last old round", e)
+	}
+	if e := h.agent.epochOf(11); e != 1 {
+		t.Fatalf("epochOf(11) = %d, want 1", e)
+	}
+	if e := h.agent.epochOf(10); e != 1 {
+		t.Fatalf("epochOf(10) = %d, want 1", e)
+	}
+}
+
+// TestPurgeKeepsKeyWrittenDuringCheck: the purge asks stillOwed without
+// the state lock (#1026); a commit key written in that window for a round
+// that is already stale is kept, with the sample of the round before it,
+// and not deleted unasked.
+func TestPurgeKeepsKeyWrittenDuringCheck(t *testing.T) {
+	t.Parallel()
+
+	const raw = `{"Reward":0,"Fees":0,"Round":30,"Block":1440,"RoundData":{
+		"5":{"CommitKey":"AQ==","HasRevealed":false},
+		"11":{"SampleData":{"Anchor1":"CQ=="}}}}`
+	s := storeStatus(t, raw)
+	asked := 0
+	s.purgeStaleRoundData(config.Schedule{}, func(round uint64) bool {
+		asked++
+		if err := s.SetCommitKey(12, []byte{2}); err != nil {
+			t.Error(err)
+		}
+		return false
+	})
+	if asked != 1 {
+		t.Fatalf("stillOwed asked %d times, want once, for round 5", asked)
+	}
+	if _, ok := s.CommitKey(12); !ok {
+		t.Fatal("a key written during the purge's check was deleted")
+	}
+	if _, ok := s.SampleData(11); !ok {
+		t.Fatal("the sample of the round before the new key was deleted")
+	}
+	if _, ok := s.CommitKey(5); ok {
+		t.Fatal("round 5, not owed, was kept")
+	}
+}
+
+// TestOwedAtStartNewestByFirstBlock: after the round length rose, the
+// newest owed round at a start is the one with the latest first block,
+// not the highest number (#1026). Mutation caught: ordering by number.
+func TestOwedAtStartNewestByFirstBlock(t *testing.T) {
+	t.Parallel()
+	h := newEpochHarness(t, epB+10, 96)
+	if err := h.state.SetCommitKey(19, []byte{1}); err != nil { // old round 19, from block 912
+		t.Fatal(err)
+	}
+	if err := h.state.setCommitKeyIn(1, 10, 96, []byte{2}, nil); err != nil { // new round 10, from block 960
+		t.Fatal(err)
+	}
+	rv := NewRevealer(h.state, h.agent.contracts, h.txs, h.chain, func() time.Duration { return testBlockTime }, ljL, log.Noop)
+	rv.UseRoundTracker(h.tracker)
+	if round, last, ok := rv.OwedAtStart(); !ok || round != 10 || last != epB+47 {
+		t.Fatalf("OwedAtStart = %d, %d, %t; want round 10, last block %d", round, last, ok, epB+47)
+	}
 }

@@ -522,6 +522,9 @@ func parseSwitchPoint(entry string, e rawVersion, v *config.ContractVersion, add
 	case e.FromRound != nil:
 		v.FromRound = *e.FromRound
 		return true
+	case *e.FromBlock == 0:
+		add(fmt.Errorf("%s.from-block: from-block must be above 0; the entry from block 0 is version 0, which gives from-round: 0", entry))
+		return false
 	case e.RoundLength == nil:
 		add(fmt.Errorf("%s: from-block needs round-length, the new contract's round length in blocks", entry))
 		return false
