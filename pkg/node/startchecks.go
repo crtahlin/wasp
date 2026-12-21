@@ -54,7 +54,7 @@ func runStartChecks(ctx context.Context, logger log.Logger, backend chaincheck.B
 	active := activeVersion(versions, head, roundLength)
 	activeStaking := 0
 	if len(versions) > 0 && len(chainCfg.StakingVersions) > 0 {
-		activeStaking = config.StakingIndex(chainCfg.StakingVersions, versions[active].FromRound)
+		activeStaking = config.StakingIndexOf(chainCfg.StakingVersions, versions[active])
 	}
 	hashes := make(map[string][32]byte, len(profile.Contracts.BytecodeHashes))
 	for k, v := range profile.Contracts.BytecodeHashes {
@@ -343,7 +343,8 @@ func (s *overlayCheckedStaking) MigrateStake(ctx context.Context) (common.Hash, 
 }
 
 // activeVersion is the index of the Redistribution version of the round
-// of head, with roundLength (152 when not known); 0 without a head.
+// of head under the list's round schedule, with epoch 0's length
+// roundLength (152 when not known); 0 without a head (#1026).
 func activeVersion(versions []config.ContractVersion, head *types.Header, roundLength uint64) int {
 	if head == nil || head.Number == nil || len(versions) == 0 {
 		return 0
@@ -351,7 +352,12 @@ func activeVersion(versions []config.ContractVersion, head *types.Header, roundL
 	if roundLength == 0 {
 		roundLength = storageincentives.DefaultBlocksPerRound
 	}
-	return config.VersionIndex(versions, head.Number.Uint64()/roundLength)
+	sched, err := config.ScheduleOf(roundLength, versions)
+	if err != nil {
+		// refused at load (rule V4); epoch 0 alone, as before
+		return config.VersionIndex(versions, head.Number.Uint64()/roundLength)
+	}
+	return config.VersionIndexAt(versions, sched, head.Number.Uint64())
 }
 
 // setStaking is the staking version of the contract set that starts with
@@ -362,7 +368,7 @@ func setStaking(cfg config.ChainConfig, v config.ContractVersion) config.Contrac
 	if len(cfg.StakingVersions) == 0 {
 		return config.ContractVersion{}
 	}
-	return cfg.StakingVersions[config.StakingIndex(cfg.StakingVersions, v.FromRound)]
+	return cfg.StakingVersions[config.StakingIndexOf(cfg.StakingVersions, v)]
 }
 
 // parseABIOrEmpty parses an ABI; an empty string, as on a chain without

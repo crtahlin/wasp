@@ -31,8 +31,10 @@ func TestMigrateGuardComparesAddresses(t *testing.T) {
 		Versions:  list,
 		Contracts: []staking.Contract{stakingmock.New(), stakingmock.New(), stakingmock.New()},
 		Head:      func(context.Context) (uint64, error) { return owed*roundLength + 10, nil },
-		RoundOf:   roundOf,
-		Owed:      func() (uint64, uint64, bool) { return owed, owed*roundLength + roundLength/2 - 1, true },
+		Schedule:  sched152,
+		Owed: func() (uint64, uint64, uint64, bool) {
+			return owed, owed * roundLength, owed*roundLength + roundLength/2 - 1, true
+		},
 	})
 	if err != nil {
 		t.Fatal(err)

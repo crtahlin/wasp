@@ -68,10 +68,10 @@ func TestOwedRevealSurvivesNotPlaying(t *testing.T) {
 
 					switch check {
 					case "phase split":
-						tr.PhaseSplit(ctx, 1, reveal)
+						tr.PhaseSplit(ctx, 0, 1, reveal)
 					case "pin":
 						contracts.setHead(testBlocksPerRound + 3)
-						tr.Pin(ctx, 1)
+						tr.Pin(ctx, 0, 1)
 					}
 					if tr.mismatches(t) != 1 || tr.Stopped() != confirmed {
 						t.Fatalf("mismatches %v stopped %v", tr.mismatches(t), tr.Stopped())
@@ -152,7 +152,7 @@ func TestClaimAndThePhaseSplit(t *testing.T) {
 				defer cancel()
 				done := make(chan struct{})
 				go func() {
-					tr.PhaseSplit(ctx, 1, claim)
+					tr.PhaseSplit(ctx, 0, 1, claim)
 					close(done)
 				}()
 				synctest.Wait() // the read has answered, or waits for its context
@@ -200,7 +200,7 @@ func TestPinAndTheCommitOfItsRound(t *testing.T) {
 
 				pinned := make(chan struct{})
 				if pinFirst {
-					tr.Pin(ctx, 1)
+					tr.Pin(ctx, 0, 1)
 					close(pinned)
 				} else {
 					// the pin starts with the commit, as the agent starts
@@ -212,7 +212,7 @@ func TestPinAndTheCommitOfItsRound(t *testing.T) {
 						return nil
 					}
 					go func() {
-						tr.Pin(ctx, 1)
+						tr.Pin(ctx, 0, 1)
 						close(pinned)
 					}()
 				}
@@ -224,8 +224,8 @@ func TestPinAndTheCommitOfItsRound(t *testing.T) {
 				if want := map[bool]int{false: 1, true: 0}[pinFirst]; commits != want {
 					t.Fatalf("%d commits, want %d", commits, want)
 				}
-				if tr.mismatches(t) != 1 || tr.MayPlay(1) {
-					t.Fatalf("mismatches %v, may play %v", tr.mismatches(t), tr.MayPlay(1))
+				if tr.mismatches(t) != 1 || tr.MayPlay(0, 1) {
+					t.Fatalf("mismatches %v, may play %v", tr.mismatches(t), tr.MayPlay(0, 1))
 				}
 
 				// the round's claim, after a reveal

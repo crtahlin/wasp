@@ -8,6 +8,7 @@ package storageincentives
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -49,7 +50,7 @@ func (a *Agent) ReplayCommit(ctx context.Context, round uint64) error {
 // ReplayClaim runs the agent's claim of round, with empty proofs, and its
 // replacements within the claim phase.
 func (a *Agent) ReplayClaim(ctx context.Context, round uint64) (common.Hash, error) {
-	return a.claim(ctx, a.contracts.ForRound(round), round, redistribution.ChunkInclusionProofs{})
+	return a.claim(ctx, a.contracts.ForRoundIn(a.epochOf(round), round), round, redistribution.ChunkInclusionProofs{})
 }
 
 // ReplayReveal stores a commit key for round and the sample of the round
@@ -59,7 +60,11 @@ func (r *Revealer) ReplayReveal(ctx context.Context, round uint64) (bool, error)
 	if err := r.state.SetCommitKey(round, make([]byte, swarm.HashSize)); err != nil {
 		return false, err
 	}
-	r.state.SetSampleData(round-1, replaySample, time.Second)
+	prev, ok := r.prevRound(round)
+	if !ok {
+		return false, errors.New("replay: no round before the round")
+	}
+	r.state.SetSampleData(prev, replaySample, time.Second)
 	return r.revealUntil(ctx, round), nil
 }
 

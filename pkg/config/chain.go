@@ -29,11 +29,17 @@ const testnetRedistributionV095Round = 81023
 const mainnetRedistributionV095Round = 329983
 
 // ContractVersion describes a contract address and ABI that become active
-// at the given redistribution round.
+// at the given redistribution round. An entry that changes the round
+// length gives FromBlock and RoundLength instead of FromRound: it starts
+// a new epoch of the round schedule at that block (wasp #1026).
 type ContractVersion struct {
 	Address   common.Address
 	ABI       string
 	FromRound uint64
+	// FromBlock, when not 0, is the first block of the entry's epoch;
+	// RoundLength is the round length from it.
+	FromBlock   uint64
+	RoundLength uint64
 }
 
 // ErrInvalidContractVersions is returned when a list of contract versions is malformed.
@@ -42,27 +48,51 @@ var ErrInvalidContractVersions = errors.New("config: invalid contract versions")
 // ValidateContractVersions checks that the list is non-empty, starts at round 0,
 // has strictly increasing FromRound values and that every version after the
 // first has a non-zero address. A zero address on the first version is allowed
-// (unknown chains).
+// (unknown chains). An entry with FromBlock starts an epoch (#1026): it
+// states a RoundLength, its FromBlock is above the previous one's, and once
+// one entry gives FromBlock every later entry does (rule V8), because a
+// round number is ambiguous once two epochs can hold it.
 func ValidateContractVersions(vs []ContractVersion) error {
 	if len(vs) == 0 {
 		return fmt.Errorf("%w: empty list", ErrInvalidContractVersions)
 	}
-	if vs[0].FromRound != 0 {
+	if vs[0].FromRound != 0 || vs[0].FromBlock != 0 {
 		return fmt.Errorf("%w: first version must start at round 0", ErrInvalidContractVersions)
 	}
-	for i := 1; i < len(vs); i++ {
-		if vs[i].FromRound <= vs[i-1].FromRound {
-			return fmt.Errorf("%w: from_round must be strictly increasing at index %d", ErrInvalidContractVersions, i)
+	var lastBlock uint64
+	for i, v := range vs {
+		switch {
+		case v.FromBlock != 0 && v.RoundLength == 0:
+			return fmt.Errorf("%w: from_block at index %d needs a round length", ErrInvalidContractVersions, i)
+		case v.FromBlock == 0 && v.RoundLength != 0:
+			return fmt.Errorf("%w: a round length at index %d is given only with from_block", ErrInvalidContractVersions, i)
+		case v.FromBlock != 0 && v.FromRound != 0:
+			return fmt.Errorf("%w: index %d gives both from_round and from_block", ErrInvalidContractVersions, i)
 		}
-		if vs[i].Address == (common.Address{}) {
+		if i == 0 {
+			continue
+		}
+		if v.Address == (common.Address{}) {
 			return fmt.Errorf("%w: zero address at index %d", ErrInvalidContractVersions, i)
+		}
+		switch {
+		case v.FromBlock != 0:
+			if v.FromBlock <= lastBlock {
+				return fmt.Errorf("%w: from_block must be strictly increasing at index %d", ErrInvalidContractVersions, i)
+			}
+			lastBlock = v.FromBlock
+		case lastBlock != 0:
+			return fmt.Errorf("%w: from_round at index %d after an entry with from_block: a round number is ambiguous once two round lengths can hold it; use from_block", ErrInvalidContractVersions, i)
+		case v.FromRound <= vs[i-1].FromRound:
+			return fmt.Errorf("%w: from_round must be strictly increasing at index %d", ErrInvalidContractVersions, i)
 		}
 	}
 	return nil
 }
 
 // ForRound returns the version of the list that a call belonging to round
-// plays: the last entry whose FromRound is at most round. The selection is
+// of epoch 0 plays: the last entry whose FromRound is at most round; a
+// from-block entry is never chosen by a round number (VersionIndexIn). The selection is
 // by round only, never by block, so it does not depend on the round length
 // (wasp #945 spec, section 2). It panics on an empty list, which
 // ValidateContractVersions refuses at start.
@@ -77,7 +107,8 @@ func VersionIndex(versions []ContractVersion, round uint64) int {
 	}
 	i := 0
 	for j := 1; j < len(versions); j++ {
-		if versions[j].FromRound <= round {
+		// a from-block entry plays only its own epoch (VersionIndexIn)
+		if versions[j].FromBlock == 0 && versions[j].FromRound <= round {
 			i = j
 		}
 	}

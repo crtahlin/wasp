@@ -82,7 +82,8 @@ func headAtRound(r uint64) func(context.Context) (uint64, error) {
 	return func(context.Context) (uint64, error) { return r * 152, nil }
 }
 
-func roundOf152(block uint64) (uint64, bool) { return block / 152, true }
+// sched152 is the round schedule of one 152-block epoch.
+func sched152() (config.Schedule, bool) { return config.OneEpoch(152), true }
 
 // TestStartupUpdatesOnlyCurrentAndTarget: at start, the overlay and height
 // updates go to the current round's version and, more than 4 rounds before
@@ -146,11 +147,11 @@ func TestStartupUpdatesOnlyCurrentAndTarget(t *testing.T) {
 				Compiled:  compiled,
 				Linked:    func(_ context.Context, i int) bool { return i == 0 || !tc.notLinked },
 				Head:      headAtRound(tc.round),
-				RoundOf: func(b uint64) (uint64, bool) {
+				Schedule: func() (config.Schedule, bool) {
 					if tc.roundKnown != nil && !*tc.roundKnown {
-						return 0, false
+						return config.Schedule{}, false
 					}
-					return roundOf152(b)
+					return sched152()
 				},
 			})
 			if err != nil {
@@ -192,7 +193,7 @@ func TestCurrentVersionFromProfileNeedsExplicitVersion(t *testing.T) {
 		Compiled:  config.Mainnet.StakingVersions,
 		Linked:    func(context.Context, int) bool { return true },
 		Head:      headAtRound(340000),
-		RoundOf:   roundOf152,
+		Schedule:  sched152,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -292,7 +293,7 @@ func TestNoAutomaticStakeMove(t *testing.T) {
 			Compiled:  list,
 			Linked:    func(context.Context, int) bool { return true },
 			Head:      headAtRound(round),
-			RoundOf:   roundOf152,
+			Schedule:  sched152,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -338,13 +339,13 @@ func TestContractSetGate(t *testing.T) {
 			chaincheck.NewOverlayCheck(reads, s0, abi.ABI{}, common.Address{}, nil, log.Noop, nil),
 			chaincheck.NewOverlayCheck(reads, stakeNew, abi.ABI{}, common.Address{}, nil, log.Noop, nil),
 		}
-		return &contractSetGate{cfg: cfg, links: links, overlays: overlays}, reads
+		return &contractSetGate{cfg: cfg, schedule: func() config.Schedule { return config.OneEpoch(152) }, links: links, overlays: overlays}, reads
 	}
 	activeOld := chaincheck.Result{Links: []chaincheck.RedistributionLink{{Redistribution: r0.Address, Staking: s0, StakesAgreed: true}}}
 
 	// not settled at start: read once, agrees, played
 	g, reads := gate(stakeNew, activeOld)
-	if !g.MayPlayRound(t.Context(), later) || !g.MayPlayRound(t.Context(), later+1) {
+	if !g.MayPlayRound(t.Context(), 0, later) || !g.MayPlayRound(t.Context(), 0, later+1) {
 		t.Fatal("a later set whose links agree is not played")
 	}
 	if reads.count() != 2 {
@@ -356,10 +357,10 @@ func TestContractSetGate(t *testing.T) {
 
 	// not settled at start: read, disagrees, not played
 	g, _ = gate(s0, activeOld)
-	if g.MayPlayRound(t.Context(), later) {
+	if g.MayPlayRound(t.Context(), 0, later) {
 		t.Fatal("a later set whose Stakes() names another staking contract is played")
 	}
-	if !g.MayPlayRound(t.Context(), r1.FromRound-1) {
+	if !g.MayPlayRound(t.Context(), 0, r1.FromRound-1) {
 		t.Fatal("the active set is not played")
 	}
 
@@ -367,7 +368,7 @@ func TestContractSetGate(t *testing.T) {
 	seed := activeOld
 	seed.Links = append(seed.Links, chaincheck.RedistributionLink{Redistribution: r1.Address, Staking: stakeNew, Disagreed: true})
 	g, reads = gate(stakeNew, seed)
-	if g.MayPlayRound(t.Context(), later) || reads.count() != 0 {
+	if g.MayPlayRound(t.Context(), 0, later) || reads.count() != 0 {
 		t.Fatalf("a set found disagreeing at start: played, or read %d times", reads.count())
 	}
 }

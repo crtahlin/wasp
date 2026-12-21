@@ -66,6 +66,7 @@ func (b *blockTimes) WindowBlockTime() time.Duration { return b.window }
 // fakeLottery stands in for the agent's Status.
 type fakeLottery struct {
 	round uint64
+	block uint64
 	err   error
 }
 
@@ -73,7 +74,7 @@ func (f fakeLottery) Status() (*storageincentives.Status, error) {
 	if f.err != nil {
 		return nil, f.err
 	}
-	return &storageincentives.Status{Round: f.round}, nil
+	return &storageincentives.Status{Round: f.round, Block: f.block}, nil
 }
 
 func newTestView(backend transaction.Backend) *chainView {
@@ -180,6 +181,47 @@ func TestChainViewActiveVersion(t *testing.T) {
 			t.Errorf("round %d: next switch %d, want null", tc.round, *l.NextSwitchRound)
 		case tc.next != 0 && (l.NextSwitchRound == nil || *l.NextSwitchRound != tc.next):
 			t.Errorf("round %d: next switch %v, want %d", tc.round, l.NextSwitchRound, tc.next)
+		}
+	}
+
+	// a version that starts a new round length (#1026): before its block
+	// the next switch is a block, not a round; after it the version is
+	// chosen by the round's epoch, though the round number fell, and the
+	// round length reported is the new one
+	versions := []config.ContractVersion{
+		config.Mainnet.RedistributionVersions[0],
+		{Address: common.HexToAddress("0x7000000000000000000000000000000000000007"), ABI: config.Mainnet.RedistributionVersions[1].ABI, FromBlock: 50_157_720, RoundLength: 380},
+	}
+	for _, tc := range []struct {
+		block, round uint64
+		active       int
+		nextBlock    uint64
+		length       uint64
+	}{
+		{50_157_719, 329984, 0, 50_157_720, 152},
+		{50_157_720, 131994, 1, 0, 380},
+	} {
+		v := newTestView(&blockTimes{})
+		v.chainCfg.RedistributionVersions = versions
+		v.rounds = storageincentives.NewRoundTracker(storageincentives.RoundTrackerOptions{Length: 152, Later: config.LaterEpochs(versions)})
+		v.setLotteryStatus(fakeLottery{round: tc.round, block: tc.block})
+		info := v.ChainInfo()
+		l := info.Lottery
+		if l.ActiveRedistributionVersion == nil || *l.ActiveRedistributionVersion != tc.active {
+			t.Errorf("block %d: active version %v, want %d", tc.block, l.ActiveRedistributionVersion, tc.active)
+		}
+		if l.NextSwitchRound != nil {
+			t.Errorf("block %d: next switch round %d, want null", tc.block, *l.NextSwitchRound)
+		}
+		if (tc.nextBlock == 0) != (l.NextSwitchBlock == nil) || (l.NextSwitchBlock != nil && *l.NextSwitchBlock != tc.nextBlock) {
+			t.Errorf("block %d: next switch block %v, want %d", tc.block, l.NextSwitchBlock, tc.nextBlock)
+		}
+		if info.Round.Length == nil || *info.Round.Length != tc.length {
+			t.Errorf("block %d: round length %v, want %d", tc.block, info.Round.Length, tc.length)
+		}
+		c := info.Contracts.Redistribution
+		if c[0].FromBlock != nil || c[1].FromBlock == nil || *c[1].FromBlock != 50_157_720 || c[1].RoundLength == nil || *c[1].RoundLength != 380 {
+			t.Errorf("contract versions %+v", c)
 		}
 	}
 

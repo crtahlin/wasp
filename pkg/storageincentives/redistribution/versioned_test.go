@@ -123,7 +123,12 @@ func TestRoundReaderOraclePerVersion(t *testing.T) {
 		{Address: vOld, ABI: redistributionContractABI},
 		{Address: vNew, ABI: redistributionContractABI, FromRound: 10},
 	}
-	r := redistribution.NewVersionedRoundReader(tx, versions, func(block uint64) uint64 { return block / 48 }, nil)
+	r := redistribution.NewVersionedRoundReader(tx, versions, func(block uint64) int {
+		if block/48 >= 10 {
+			return 1
+		}
+		return 0
+	}, nil)
 	ctx := context.Background()
 	for _, tc := range []struct {
 		block  uint64

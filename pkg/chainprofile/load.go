@@ -265,6 +265,18 @@ func validateVersions(p Profile) []error {
 	if abi, ok := RedistributionABI(c.ABI); ok && len(redistribution) > 1 && abi != redistribution[0].ABI {
 		errs = append(errs, fmt.Errorf("contracts.abi: %q applies only to a one-entry redistribution list; the list on chain %d has later versions, and its version 0 uses %s", c.ABI, p.ChainID, redistributionABIName(redistribution[0].ABI)))
 	}
+	// an entry that starts a new round length must fit both lengths
+	// (rule V4), and needs a stated epoch 0 length (ErrAutoWithEpochs)
+	if len(c.RedistributionVersions) > 0 && config.ValidateContractVersions(c.RedistributionVersions) == nil {
+		switch {
+		case p.StorageIncentives.Auto && len(config.LaterEpochs(c.RedistributionVersions)) > 0:
+			errs = append(errs, ErrAutoWithEpochs)
+		case !p.StorageIncentives.Auto:
+			if _, err := config.ScheduleOf(p.StorageIncentives.BlocksPerRound, c.RedistributionVersions); err != nil {
+				errs = append(errs, fmt.Errorf("contracts.redistribution.versions: %w", err))
+			}
+		}
+	}
 	return errs
 }
 
@@ -286,7 +298,7 @@ func extendsCompiled(key string, list, compiled []config.ContractVersion, chainI
 	}
 	for i, want := range compiled {
 		got := list[i]
-		if got.FromRound != want.FromRound || (got.Address != (common.Address{}) && got.Address != want.Address) {
+		if got.FromRound != want.FromRound || got.FromBlock != want.FromBlock || (got.Address != (common.Address{}) && got.Address != want.Address) {
 			return []error{fmt.Errorf("%s[%d]: a list longer than chain %d's compiled-in list must start with the compiled-in list; this entry is %s from round %d, the compiled-in one is %s from round %d",
 				key, i, chainID, got.Address, got.FromRound, want.Address, want.FromRound)}
 		}
@@ -296,21 +308,43 @@ func extendsCompiled(key string, list, compiled []config.ContractVersion, chainI
 
 // stakingAtSwitchPoints is rule V2: every staking entry other than version
 // 0 starts at a switch point of the redistribution list, in the same form
-// and with the same value.
+// and with the same value: a from-round entry at a from-round switch point,
+// a from-block entry at a from-block switch point with the same round
+// length (#1026).
 func stakingAtSwitchPoints(staking, redistribution []config.ContractVersion) []error {
-	points := make([]uint64, 0, len(redistribution))
+	var rounds, blocks []uint64
+	lengthAt := make(map[uint64]uint64)
 	for i := 1; i < len(redistribution); i++ {
-		points = append(points, redistribution[i].FromRound)
+		if r := redistribution[i]; r.FromBlock != 0 {
+			blocks = append(blocks, r.FromBlock)
+			lengthAt[r.FromBlock] = r.RoundLength
+		} else {
+			rounds = append(rounds, r.FromRound)
+		}
 	}
+	const startsOnly = "a staking contract can only start where a new redistribution contract starts"
 	var errs []error
 	for i := 1; i < len(staking); i++ {
-		round := staking[i].FromRound
+		v := staking[i]
+		if v.FromBlock != 0 {
+			switch {
+			case slices.Contains(blocks, v.FromBlock) && lengthAt[v.FromBlock] == v.RoundLength:
+			case slices.Contains(blocks, v.FromBlock):
+				errs = append(errs, fmt.Errorf("contracts.staking.versions[%d]: from block %d with round-length %d, but the redistribution entry from that block gives round-length %d", i, v.FromBlock, v.RoundLength, lengthAt[v.FromBlock]))
+			case len(blocks) == 0:
+				errs = append(errs, fmt.Errorf("contracts.staking.versions[%d]: from block %d, but the redistribution list has no from-block switch point; %s", i, v.FromBlock, startsOnly))
+			default:
+				errs = append(errs, fmt.Errorf("contracts.staking.versions[%d]: from block %d is not a switch point of the redistribution list; %s; the nearest redistribution switch point is block %d", i, v.FromBlock, startsOnly, nearest(blocks, v.FromBlock)))
+			}
+			continue
+		}
+		round := v.FromRound
 		switch {
-		case slices.Contains(points, round):
-		case len(points) == 0:
-			errs = append(errs, fmt.Errorf("contracts.staking.versions[%d]: from round %d, but the redistribution list has no switch point; a staking contract can only start where a new redistribution contract starts", i, round))
+		case slices.Contains(rounds, round):
+		case len(rounds) == 0:
+			errs = append(errs, fmt.Errorf("contracts.staking.versions[%d]: from round %d, but the redistribution list has no from-round switch point; %s", i, round, startsOnly))
 		default:
-			errs = append(errs, fmt.Errorf("contracts.staking.versions[%d]: from round %d is not a switch point of the redistribution list; a staking contract can only start where a new redistribution contract starts; the nearest redistribution switch point is round %d", i, round, nearest(points, round)))
+			errs = append(errs, fmt.Errorf("contracts.staking.versions[%d]: from round %d is not a switch point of the redistribution list; %s; the nearest redistribution switch point is round %d", i, round, startsOnly, nearest(rounds, round)))
 		}
 	}
 	return errs
@@ -333,6 +367,13 @@ func nearest(points []uint64, v uint64) uint64 {
 	}
 	return best
 }
+
+// ErrAutoWithEpochs refuses blocks-per-round auto next to a redistribution
+// entry with from-block (#1026). A node started after such an entry's
+// block could not learn epoch 0's length from the contracts any more, and
+// without it the node does not know the length of the rounds it committed
+// before, so it would not commit at all; a stated length has no such gap.
+var ErrAutoWithEpochs = errors.New("storage-incentives.blocks-per-round: auto is refused when a contracts.redistribution entry gives from-block; state the round length of the rounds before the first from-block (#1026)")
 
 // BytecodeHashNames are the contract names contracts.bytecode-hashes
 // takes: the contracts the start check scans (#907, spec section 12).

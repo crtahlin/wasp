@@ -313,7 +313,7 @@ func TestStaleSampleAfterDetectedStepBack(t *testing.T) {
 		stepped.setBack(0)
 		time.Sleep(testBlockTime)
 		s.revealer.realHead(ctx) // back at the record, still in R's claim phase
-		if bo.SteppedBack() || !bo.MayPlay(R+1) {
+		if bo.SteppedBack() || !bo.MayPlay(0, R+1) {
 			t.Fatal("step back not resolved")
 		}
 
@@ -662,7 +662,7 @@ func TestStepBackReportMakesSampleUnchecked(t *testing.T) {
 		stepped.setBack(0)
 		time.Sleep(testBlockTime)
 		s.revealer.realHead(ctx) // resolved in round r-1
-		if bo.SteppedBack() || !bo.MayPlay(srRound) {
+		if bo.SteppedBack() || !bo.MayPlay(0, srRound) {
 			t.Fatal("step back not resolved")
 		}
 
@@ -702,7 +702,7 @@ func TestForwardJumpMakesSampleUnchecked(t *testing.T) {
 		if gaugeValue(t, bo.metrics.BlockForwardJumps) != jumps+1 {
 			t.Fatal("no forward jump reported")
 		}
-		if bo.SteppedBack() || !bo.MayPlay(srRound) {
+		if bo.SteppedBack() || !bo.MayPlay(0, srRound) {
 			t.Fatal("the jump stopped play")
 		}
 
@@ -1240,7 +1240,7 @@ func TestNoAnchorReadWhileSteppedBack(t *testing.T) {
 				s.revealer.realHead(ctx)
 				stepped.setBack(100)
 				s.revealer.realHead(ctx)
-				if bo.MayPlay(srRound) {
+				if bo.MayPlay(0, srRound) {
 					t.Fatal("no step back")
 				}
 				s.c.anchor = fixed(srStart, anchorY)

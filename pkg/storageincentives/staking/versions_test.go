@@ -51,7 +51,8 @@ func (f frozenRecorder) IsOverlayFrozen(_ context.Context, block uint64) (bool, 
 	return false, nil
 }
 
-func roundOf(block uint64) (uint64, bool) { return block / roundLength, true }
+// sched152 is the round schedule of one 152-block epoch.
+func sched152() (config.Schedule, bool) { return config.OneEpoch(roundLength), true }
 
 // TestFreezeReadUsesRoundStaking: the freeze read before a phase asks
 // IsOverlayFrozen(block+1); at the last block of round S-1 that block is
@@ -76,8 +77,8 @@ func TestFreezeReadUsesRoundStaking(t *testing.T) {
 			frozenRecorder{name: "old", calls: &calls, mu: &mu},
 			frozenRecorder{name: "new", calls: &calls, mu: &mu},
 		},
-		Head:    func(context.Context) (uint64, error) { return lastOfPrev, nil },
-		RoundOf: roundOf,
+		Head:     func(context.Context) (uint64, error) { return lastOfPrev, nil },
+		Schedule: sched152,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -99,7 +100,7 @@ func TestFreezeReadUsesRoundStaking(t *testing.T) {
 	v, _ = staking.NewVersions(staking.VersionsOptions{
 		Versions:  twoVersion,
 		Contracts: []staking.Contract{stakingmock.New(), stakingmock.New()},
-		RoundOf:   func(uint64) (uint64, bool) { return 0, false },
+		Schedule:  func() (config.Schedule, bool) { return config.Schedule{}, false },
 	})
 	if _, err := v.IsOverlayFrozen(context.Background(), 5); !errors.Is(err, staking.ErrRoundUnknown) {
 		t.Fatalf("unknown round length: %v", err)
@@ -154,7 +155,7 @@ func TestProfileStakingVersionsInLegacyDiscovery(t *testing.T) {
 		Compiled:  twoVersion,
 		Linked:    func(context.Context, int) bool { return true },
 		Head:      func(context.Context) (uint64, error) { return head.Load(), nil },
-		RoundOf:   roundOf,
+		Schedule:  sched152,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -225,7 +226,7 @@ func TestLegacyMigrateRedepositFrozen(t *testing.T) {
 		Compiled:  twoVersion,
 		Linked:    func(context.Context, int) bool { return true },
 		Head:      func(context.Context) (uint64, error) { return head, nil },
-		RoundOf:   roundOf,
+		Schedule:  sched152,
 	})
 	if err != nil {
 		t.Fatal(err)

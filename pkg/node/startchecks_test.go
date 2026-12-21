@@ -393,7 +393,7 @@ func TestNewBeeWiresChainChecks(t *testing.T) {
 	}
 	s := strings.Join(strings.Fields(src.String()), " ")
 	for _, want := range []string{
-		"profile.Contracts.StoragePriceOracle), checkFailures)",
+		"roundReader, checkFailures, plan.versions)",
 		"Failures: checkFailures,",
 		"listener.WithCheckFailures(checkFailures)",
 		"runStartChecks(cctx, logger, chainBackend, chainCfg, *profile, o.BlockTime, o.BlockTimeSet, runsLottery, startCheckRoundLength(roundTracker, persistedChain, havePersistedChain), checkFailures, &startChecks)",
@@ -411,7 +411,7 @@ func TestNewBeeWiresChainChecks(t *testing.T) {
 		"current, staked, err := startupStakeUpdates(ctx, logger,",
 		"startChecks.overlay(overlayChecks[current.Index].Check(ctx))",
 		"startChecks.log(logger)",
-		"agent.UseOverlayCheck(&contractSetGate{cfg: chainCfg, links: contractSetLinks, overlays: overlayChecks})",
+		"agent.UseOverlayCheck(&contractSetGate{cfg: chainCfg, schedule: roundTracker.Schedule, links: contractSetLinks, overlays: overlayChecks})",
 		"Staking: stakingContract, StakingVersions: stakingVersions,",
 	}
 	last := -1

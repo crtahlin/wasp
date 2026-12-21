@@ -79,10 +79,10 @@ func (b *stakingBench) versions(t *testing.T, list, compiled []config.ContractVe
 		Compiled:  compiled,
 		Linked:    func(_ context.Context, i int) bool { return b.linked[i].Load() },
 		Head:      func(context.Context) (uint64, error) { return b.head.Load(), nil },
-		RoundOf:   func(block uint64) (uint64, bool) { return block / versionsL, true },
-		Owed: func() (uint64, uint64, bool) {
+		Schedule:  func() (config.Schedule, bool) { return config.OneEpoch(versionsL), true },
+		Owed: func() (uint64, uint64, uint64, bool) {
 			r := b.owedRound.Load()
-			return r, r*versionsL + versionsL/2 - 1, b.owed.Load()
+			return r, r * versionsL, r*versionsL + versionsL/2 - 1, b.owed.Load()
 		},
 	})
 	if err != nil {

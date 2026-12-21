@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	"github.com/ethersphere/bee/v2/pkg/config"
 )
 
 // The round structure follows the contract exactly (spec section 5.1):
@@ -18,9 +20,10 @@ import (
 // guard cannot disagree about where a phase starts.
 
 // phaseOffsets returns how many blocks into a round of length l the reveal
-// phase and the claim phase start.
+// phase and the claim phase start; the round schedule computes them with
+// the same function (config.PhaseOffsets, #1026).
 func phaseOffsets(l uint64) (revealStart, claimStart uint64) {
-	return l / 4, l / 2
+	return config.PhaseOffsets(l)
 }
 
 // PhaseOffsets is phaseOffsets for readers outside the package, so they

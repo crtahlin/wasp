@@ -380,8 +380,8 @@ func TestRoundReadsNearSwitch(t *testing.T) {
 			// the contracts' round by the chain's own 48-block rounds
 			return redistABI.Methods["currentRound"].Outputs.Pack(block / ljL)
 		}))
-		roundOf := func(block uint64) uint64 { return block / startupLength }
-		reader := redistribution.NewVersionedRoundReader(txs, redistribution.RoundReaderVersionsOf(h.cs), roundOf, &oracle)
+		versionAt := func(block uint64) int { return config.VersionIndex(h.cs.Versions(), block/startupLength) }
+		reader := redistribution.NewVersionedRoundReader(txs, redistribution.RoundReaderVersionsOf(h.cs), versionAt, &oracle)
 		tracker := NewRoundTracker(RoundTrackerOptions{
 			Length:    startupLength,
 			Reader:    reader,
@@ -391,7 +391,7 @@ func TestRoundReadsNearSwitch(t *testing.T) {
 		// round 11 by the start-up length starts at block 440, which is in
 		// round 9 = S-1 by the chain's rounds
 		mapped := uint64(11)
-		tracker.Pin(context.Background(), mapped)
+		tracker.Pin(context.Background(), 0, mapped)
 		mu.Lock()
 		for _, b := range []uint64{mapped*startupLength - 1, mapped * startupLength} {
 			if reads[b] != swNew {
@@ -399,7 +399,7 @@ func TestRoundReadsNearSwitch(t *testing.T) {
 			}
 		}
 		mu.Unlock()
-		if tracker.MayPlay(mapped) {
+		if tracker.MayPlay(0, mapped) {
 			t.Fatal("the tracker plays a round whose reads disagree")
 		}
 
@@ -415,8 +415,8 @@ func TestRoundReadsNearSwitch(t *testing.T) {
 		h.agent.revealer = rv
 		// a second, confirmed disagreement stops play for the run, the
 		// owed round included; the reveal must still go out
-		tracker.disagreed("pin", swS-1, "test", true, false)
-		if tracker.MayPlay(swS-1) || !tracker.Stopped() {
+		tracker.disagreed("pin", 0, swS-1, "test", true, false)
+		if tracker.MayPlay(0, swS-1) || !tracker.Stopped() {
 			t.Fatal("the tracker still plays")
 		}
 		h.revealRound(t, swS-1)

@@ -22,8 +22,9 @@ import (
 // TestStakeSwitchWarning: from 4 rounds before a staking switch, while the
 // node has no stake in the version that plays from it, one warning per
 // round names the switch round and the earliest round a deposit made now
-// could play: c+3 when the next block is in the first half of round c,
-// c+4 otherwise (#914 spec, sections 2.1 and 2.2). Before that window,
+// could play on the new contract: c+3 when the next block is in the first
+// half of round c, c+4 otherwise, and never before the switch round (#914
+// spec, sections 2.1 and 2.2). Before that window,
 // from the switch round on, and with stake there, nothing is logged.
 // Mutations caught: no once-per-round limit; the window or the stake
 // condition dropped.
@@ -37,13 +38,11 @@ func TestStakeSwitchWarning(t *testing.T) {
 	)
 	next := &updateRecorder{name: "new", sent: &sent, mu: &mu}
 	si := chainprofile.StorageIncentives{BlocksPerRound: 152}
-	none := func() uint64 { return 0 }
 	v, err := staking.NewVersions(staking.VersionsOptions{
-		Versions:     stakeList(),
-		Contracts:    []staking.Contract{&updateRecorder{name: "old", stake: 1e17, sent: &sent, mu: &mu}, next},
-		Head:         head.get,
-		RoundOf:      stakingRoundOf(si, none),
-		PlayableFrom: stakingPlayableFrom(si, none),
+		Versions:  stakeList(),
+		Contracts: []staking.Contract{&updateRecorder{name: "old", stake: 1e17, sent: &sent, mu: &mu}, next},
+		Head:      head.get,
+		Schedule:  stakingSchedule(si, []config.ContractVersion{{}}, nil),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -69,7 +68,7 @@ func TestStakeSwitchWarning(t *testing.T) {
 	w.check(t.Context())
 	w.check(t.Context())
 	ws := warnings()
-	if len(ws) != 1 || !strings.Contains(ws[0], `"switch_round"=1000`) || !strings.Contains(ws[0], `"earliest_round"=999`) || !strings.Contains(ws[0], `"level"="warning"`) {
+	if len(ws) != 1 || !strings.Contains(ws[0], `"switch_round"=1000`) || !strings.Contains(ws[0], `"earliest_round"=1000`) || !strings.Contains(ws[0], `"level"="warning"`) {
 		t.Fatalf("S-4: %v", ws)
 	}
 	head.set((stakeSwitch-3)*152 + 100)
@@ -109,26 +108,77 @@ func (h *lockedHead) get(context.Context) (uint64, error) {
 	return h.b, nil
 }
 
-// TestStakingRoundOf: the staking selection uses the round tracker's
-// length once known, a stated length before that, and no round at all
-// with auto before the length is learned, never a guessed 152. Mutation
-// caught: falling back to a default length with auto.
-func TestStakingRoundOf(t *testing.T) {
+// TestStakeSwitchWarningAcrossLengthChange: with a staking switch at a
+// from-block switch point where the round length rises from 152 to 380,
+// the warning starts four rounds before B counted with the round
+// schedule, at (0, 329981), names the switch as (1, 131994), and the
+// earliest round a deposit made then could play as (1, 131995): the new
+// contract's wait of 2 x 380 blocks rules out its first round (#1025 with
+// #1026). Mutations caught: counting the window by round number; counting
+// the wait with the old length.
+func TestStakeSwitchWarningAcrossLengthChange(t *testing.T) {
+	t.Parallel()
+
+	const b = 50_157_720
+	var (
+		mu   sync.Mutex
+		sent []string
+		head lockedHead
+	)
+	redist := []config.ContractVersion{{}, {Address: stakeNew, FromBlock: b, RoundLength: 380}}
+	list := []config.ContractVersion{
+		{Address: stakeOld, ABI: config.Mainnet.StakingVersions[0].ABI},
+		{Address: stakeNew, ABI: config.Mainnet.StakingVersions[0].ABI, FromBlock: b, RoundLength: 380},
+	}
+	v, err := staking.NewVersions(staking.VersionsOptions{
+		Versions:  list,
+		Contracts: []staking.Contract{&updateRecorder{name: "old", stake: 1e17, sent: &sent, mu: &mu}, &updateRecorder{name: "new", sent: &sent, mu: &mu}},
+		Head:      head.get,
+		Schedule:  stakingSchedule(chainprofile.StorageIncentives{BlocksPerRound: 152}, redist, nil),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	w := &stakeSwitchWarner{versions: v, logger: log.NewLogger("test", log.WithSink(&buf)).Register()}
+
+	head.set(329_980 * 152)
+	w.check(t.Context())
+	if strings.Contains(buf.String(), "staking switch coming") {
+		t.Fatalf("five rounds before B: %s", buf.String())
+	}
+	head.set(329_981 * 152)
+	w.check(t.Context())
+	for _, want := range []string{`"switch_epoch"=1`, `"switch_round"=131994`, `"earliest_epoch"=1`, `"earliest_round"=131995`, `"epoch"=0`, `"round"=329981`} {
+		if !strings.Contains(buf.String(), want) {
+			t.Errorf("four rounds before B: warning lacks %s:\n%s", want, buf.String())
+		}
+	}
+}
+
+// TestStakingSchedule: the staking selection uses the round tracker's
+// schedule once it knows epoch 0's length, a stated length's schedule
+// before that, and none with auto before the length is learned, never a
+// guessed 152. Mutation caught: falling back to a default length with
+// auto.
+func TestStakingSchedule(t *testing.T) {
 	t.Parallel()
 
 	var l uint64
-	tracker := func() uint64 { return l }
-	auto := stakingRoundOf(chainprofile.StorageIncentives{Auto: true}, tracker)
-	if _, ok := auto(380 * 10); ok {
-		t.Fatal("auto with no learned length gives a round")
+	tracker := func() (config.Schedule, bool) { return config.OneEpoch(l), true }
+	auto := stakingSchedule(chainprofile.StorageIncentives{Auto: true}, []config.ContractVersion{{}}, tracker)
+	if _, ok := auto(); ok {
+		t.Fatal("auto with no learned length gives a schedule")
 	}
 	l = 380
-	if r, ok := auto(380*10 + 5); !ok || r != 10 {
-		t.Fatalf("auto with a learned length: %d %v", r, ok)
+	if s, ok := auto(); !ok || s.Length(0) != 380 {
+		t.Fatalf("auto with a learned length: %d %v", s.Length(0), ok)
 	}
 	l = 0
-	if r, ok := stakingRoundOf(chainprofile.StorageIncentives{BlocksPerRound: 76}, tracker)(76 * 7); !ok || r != 7 {
-		t.Fatalf("stated length: %d %v", r, ok)
+	redist := []config.ContractVersion{{}, {Address: stakeNew, FromBlock: 76 * 380, RoundLength: 380}}
+	s, ok := stakingSchedule(chainprofile.StorageIncentives{BlocksPerRound: 76}, redist, tracker)()
+	if !ok || s.Length(0) != 76 || s.Epochs() != 2 || s.Length(1) != 380 {
+		t.Fatalf("stated length: %v, %d epochs", ok, s.Epochs())
 	}
 }
 

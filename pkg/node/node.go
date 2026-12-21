@@ -874,7 +874,7 @@ func NewBee(
 		// owedReveal is the reveal the lottery owes with the last block
 		// of its reveal phase; nil without the lottery. The staking
 		// selection reads it (#1025).
-		owedReveal func() (round, lastRevealBlock uint64, ok bool)
+		owedReveal func() (round, firstBlock, lastRevealBlock uint64, ok bool)
 	)
 	runsLottery := o.FullNodeMode && !o.BootnodeMode && o.EnableStorageIncentives
 	pending = withLotteryRefusal(pending, o.ChainProfileLotteryRefusal, runsLottery)
@@ -895,6 +895,7 @@ func NewBee(
 			persisted:     persistedChain,
 			havePersisted: havePersistedChain,
 			owedRound:     owedRound,
+			owedLength:    redistributionState.StoredRoundLength(owedRound),
 			owed:          owed,
 		})
 		pending = plan.refusal
@@ -918,35 +919,45 @@ func NewBee(
 		revealer.SetChain(plan.persist)
 		revealer.SetCancelAtRemainingBlocks(profile.StorageIncentives.CancelAtRemainingBlocks)
 		// the round reads go to the version of the round of the block
-		// read: block / L with the tracker's length, or the startup length
-		// while it is not known (#947)
-		roundOf := func(block uint64) uint64 {
+		// read under the round schedule, with epoch 0's length from the
+		// tracker, or the startup length while it is not known (#947,
+		// #1026)
+		versionAt := func(block uint64) int {
+			sched := config.OneEpoch(plan.startupLength)
 			if roundTracker != nil {
-				if l := roundTracker.Length(); l != 0 {
-					return block / l
+				sched = roundTracker.Schedule()
+				if sched.Length(0) == 0 {
+					sched = sched.WithLength0(plan.startupLength)
 				}
 			}
-			return block / plan.startupLength
+			return config.VersionIndexAt(plan.versions, sched, block)
 		}
-		owedReveal = func() (uint64, uint64, bool) {
+		owedReveal = func() (uint64, uint64, uint64, bool) {
 			r, ok := redistributionState.OwedRound()
 			if !ok {
-				return 0, 0, false
+				return 0, 0, 0, false
 			}
-			l := plan.startupLength
-			if roundTracker != nil && roundTracker.Length() != 0 {
-				l = roundTracker.Length()
+			// the stored length of a round of a later epoch, else epoch
+			// 0's: the tracker's, or the startup length (#1026)
+			l := redistributionState.StoredRoundLength(r)
+			if l == 0 {
+				l = plan.startupLength
+				if roundTracker != nil && roundTracker.Schedule().Length(0) != 0 {
+					l = roundTracker.Schedule().Length(0)
+				}
 			}
-			return r, storageincentives.LastRevealBlock(r, l), true
+			return r, r * l, storageincentives.LastRevealBlock(r, l), true
 		}
+		roundReader := redistribution.NewVersionedRoundReader(transactionService, redistribution.RoundReaderVersionsOf(redistributionContracts), versionAt, profile.Contracts.StoragePriceOracle)
 		roundTracker = newRoundTracker(logger, profile.StorageIncentives, plan.roundLength, chainBackend, blockTime, o.BlockSyncInterval, revealer,
-			redistribution.NewVersionedRoundReader(transactionService, redistribution.RoundReaderVersionsOf(redistributionContracts), roundOf, profile.Contracts.StoragePriceOracle), checkFailures)
+			roundReader, checkFailures, plan.versions)
 		revealer.UseRoundTracker(roundTracker)
 		// kept for GET /chain (#916)
 		blockOrder = storageincentives.NewBlockOrder(storageincentives.BlockOrderOptions{
 			Store:     stateStore,
 			BlockTime: blockTime,
 			Length:    roundTracker.Length,
+			Schedule:  roundTracker.Schedule,
 			Logger:    logger,
 			Failures:  checkFailures,
 		})
@@ -1875,21 +1886,20 @@ func NewBee(
 	if compiled, known := config.GetByChainID(chainID); known {
 		compiledStaking = compiled.StakingVersions
 	}
-	trackerLength := func() uint64 {
+	stakingSched := stakingSchedule(profile.StorageIncentives, chainCfg.RedistributionVersions, func() (config.Schedule, bool) {
 		if roundTracker == nil {
-			return 0
+			return config.Schedule{}, false
 		}
-		return roundTracker.Length()
-	}
+		return roundTracker.Schedule(), true
+	})
 	stakingVersions, err := staking.NewVersions(staking.VersionsOptions{
-		Versions:     stakingVersionList,
-		Contracts:    stakingContracts,
-		Compiled:     compiledStaking,
-		Linked:       contractSetLinks.stakingLinked,
-		Head:         chainBackend.BlockNumber,
-		RoundOf:      stakingRoundOf(profile.StorageIncentives, trackerLength),
-		PlayableFrom: stakingPlayableFrom(profile.StorageIncentives, trackerLength),
-		Owed:         owedReveal,
+		Versions:  stakingVersionList,
+		Contracts: stakingContracts,
+		Compiled:  compiledStaking,
+		Linked:    contractSetLinks.stakingLinked,
+		Head:      chainBackend.BlockNumber,
+		Schedule:  stakingSched,
+		Owed:      owedReveal,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("staking contracts: %w", err)
@@ -2025,7 +2035,7 @@ func NewBee(
 				return nil, fmt.Errorf("storage incentives agent: %w", err)
 			}
 			if len(overlayChecks) > 0 {
-				agent.UseOverlayCheck(&contractSetGate{cfg: chainCfg, links: contractSetLinks, overlays: overlayChecks})
+				agent.UseOverlayCheck(&contractSetGate{cfg: chainCfg, schedule: roundTracker.Schedule, links: contractSetLinks, overlays: overlayChecks})
 			}
 			agent.SetSampleBudgetWarning(profile.StorageIncentives.SampleBudgetWarning)
 			b.storageIncetivesCloser = agent
@@ -2582,7 +2592,10 @@ type lotteryInputs struct {
 	// owedRound is the newest round with a commit key and no reveal, when
 	// owed.
 	owedRound uint64
-	owed      bool
+	// owedLength is the owed round's stored round length, 0 for a round of
+	// epoch 0, which has the startup length (#1026).
+	owedLength uint64
+	owed       bool
 }
 
 // postageAheadOfHeadError is the start-up refusal when the stored postage
@@ -2642,6 +2655,10 @@ type lotteryPlan struct {
 func planLottery(in lotteryInputs) lotteryPlan {
 	p := lotteryPlan{refusal: in.pending, startEarlyReveal: true}
 	p.startupLength = startupRoundLength(in.persisted, in.havePersisted)
+	owedLength := p.startupLength
+	if in.owedLength != 0 {
+		owedLength = in.owedLength
+	}
 	si := in.profile.StorageIncentives
 	// The block counts inside a phase must fit a stated length (spec
 	// sections 5.1 and 5.5). A learned length is checked against them when
@@ -2656,7 +2673,7 @@ func planLottery(in lotteryInputs) lotteryPlan {
 	}
 	if countsErr != nil {
 		if in.owed {
-			countsErr = fmt.Errorf("%w; a reveal is owed for round %d and must be mined by block %d", countsErr, in.owedRound, storageincentives.LastRevealBlock(in.owedRound, p.startupLength))
+			countsErr = fmt.Errorf("%w; a reveal is owed for round %d and must be mined by block %d", countsErr, in.owedRound, storageincentives.LastRevealBlock(in.owedRound, owedLength))
 		}
 		p.refusal = errors.Join(p.refusal, fmt.Errorf("chain profile: %w", countsErr))
 	}
@@ -2664,6 +2681,14 @@ func planLottery(in lotteryInputs) lotteryPlan {
 
 	cfg, _ := in.profile.ChainConfig(in.chainID)
 	p.versions = lotteryVersions(refused, cfg, in.fallback, in.chainID)
+	// every later round length must fit the block counts too (rule V5),
+	// and its first block the final epoch 0 length, which a flag may have
+	// set after the profile was read (rule V4, #1026)
+	if !refused {
+		if err := epochCountsError(si, p.roundLength, p.versions); err != nil {
+			p.refusal = errors.Join(p.refusal, fmt.Errorf("chain profile: %w", err))
+		}
+	}
 	p.persist = storageincentives.ChainState{
 		RoundLength:           p.roundLength,
 		ChainID:               in.chainID,
@@ -2671,7 +2696,7 @@ func planLottery(in lotteryInputs) lotteryPlan {
 	}
 
 	if refused && in.havePersisted && in.chainID != in.persisted.ChainID && in.owed {
-		last := storageincentives.LastRevealBlock(in.owedRound, p.startupLength)
+		last := storageincentives.LastRevealBlock(in.owedRound, owedLength)
 		p.refusal = errors.Join(p.refusal, fmt.Errorf("a reveal is owed on chain %d for round %d and must be mined by block %d, but the blockchain rpc endpoint is on chain %d; point the node at chain %d before then",
 			in.persisted.ChainID, in.owedRound, last, in.chainID, in.persisted.ChainID))
 		p.startEarlyReveal = false
@@ -2703,16 +2728,46 @@ func withLotteryRefusal(pending, lottery error, runsLottery bool) error {
 	return errors.Join(pending, lottery)
 }
 
+// epochCountsError checks the round lengths of the epochs after epoch 0
+// (#1026): each must fit the block counts inside a phase (rule V5), and
+// each epoch's first block must be a first block of a round under its
+// length and the one before (rule V4), with epoch 0's length l0 (0 with
+// auto, checked when it is learned).
+func epochCountsError(si chainprofile.StorageIncentives, l0 uint64, versions []config.ContractVersion) error {
+	var errs []error
+	// redistribution-blocks-per-round auto, set by flag after the profile
+	// was read, is refused next to a later epoch, as at profile load
+	if si.Auto && len(config.LaterEpochs(versions)) > 0 {
+		errs = append(errs, chainprofile.ErrAutoWithEpochs)
+	}
+	for i, e := range config.LaterEpochs(versions) {
+		if err := storageincentives.ValidateRoundCounts(e.Length, si.PhaseCheckBlocks, si.CancelAtRemainingBlocks); err != nil {
+			errs = append(errs, fmt.Errorf("the round length of epoch %d, from block %d: %w", i+1, e.FromBlock, err))
+		}
+	}
+	if _, err := config.ScheduleOf(l0, versions); err != nil {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
+}
+
 // newRoundTracker builds the round tracker the storage lottery plays with
 // (spec section 5): a stated length, or auto, checked against the
 // contracts through reader at real heads of backend. While auto learns, it
 // reads a real head at least every 10 blocks, more often with a smaller
 // block-sync-interval. A learned length goes to the revealer's commits,
-// and each confirming check's block to the persisted chain state.
-func newRoundTracker(logger log.Logger, si chainprofile.StorageIncentives, stated uint64, backend transaction.Backend, blockTime func() time.Duration, blockSyncInterval uint64, revealer *storageincentives.Revealer, reader redistribution.RoundReader, failures *chaincheck.Failures) *storageincentives.RoundTracker {
+// and each confirming check's block to the persisted chain state. The
+// later epochs of versions, each with its stated length, follow epoch 0,
+// and each one's contracts are read before it starts (#1026).
+func newRoundTracker(logger log.Logger, si chainprofile.StorageIncentives, stated uint64, backend transaction.Backend, blockTime func() time.Duration, blockSyncInterval uint64, revealer *storageincentives.Revealer, reader redistribution.RoundReader, failures *chaincheck.Failures, versions []config.ContractVersion) *storageincentives.RoundTracker {
 	return storageincentives.NewRoundTracker(storageincentives.RoundTrackerOptions{
 		Length: stated,
 		Auto:   si.Auto,
+		Later:  config.LaterEpochs(versions),
+		EpochReader: func(epoch int) redistribution.RoundReader {
+			r, _ := redistribution.RoundReaderForVersion(reader, config.VersionIndexIn(versions, epoch, 0))
+			return r
+		},
 		Reader: reader,
 		Head: func(ctx context.Context) (uint64, error) {
 			h, err := backend.HeaderByNumber(ctx, nil)

@@ -99,17 +99,13 @@ type VersionsOptions struct {
 	Linked func(ctx context.Context, i int) bool
 	// Head reads the latest block number.
 	Head func(ctx context.Context) (uint64, error)
-	// RoundOf is the round of a block; false while the round length is not
-	// known.
-	RoundOf func(block uint64) (uint64, bool)
-	// PlayableFrom is the first round a stake updated at block can play:
-	// a stake waits two rounds (MustStake2Rounds), so round c+3 when block
-	// is in the first half of its round c, and c+4 otherwise (#914 spec,
-	// section 2.2). False while the round length is not known.
-	PlayableFrom func(block uint64) (uint64, bool)
-	// Owed reports the reveal the node owes: its round and the last block
-	// of its reveal phase. Nil, or false, when none is owed.
-	Owed func() (round, lastRevealBlock uint64, ok bool)
+	// Schedule is the round schedule (#1026) with epoch 0's length known;
+	// false while that length is not known (auto, not learned yet).
+	Schedule func() (config.Schedule, bool)
+	// Owed reports the reveal the node owes: its round, the round's first
+	// block and the last block of its reveal phase. Nil, or false, when
+	// none is owed.
+	Owed func() (round, firstBlock, lastRevealBlock uint64, ok bool)
 }
 
 // Versions selects the staking contract of a round and of a stake request
@@ -169,25 +165,66 @@ func (v *Versions) Index(addr common.Address) (int, bool) {
 	return 0, false
 }
 
-// ForRound returns the staking version that plays round.
-func (v *Versions) ForRound(round uint64) Target {
-	return v.Version(config.StakingIndex(v.o.Versions, round))
+// schedule is the round schedule, or ErrRoundUnknown.
+func (v *Versions) schedule() (config.Schedule, error) {
+	if v.o.Schedule == nil {
+		return config.Schedule{}, ErrRoundUnknown
+	}
+	sched, ok := v.o.Schedule()
+	if !ok {
+		return config.Schedule{}, ErrRoundUnknown
+	}
+	return sched, nil
 }
 
-// currentRound is the round of the latest block.
-func (v *Versions) currentRound(ctx context.Context) (uint64, error) {
-	if v.o.Head == nil || v.o.RoundOf == nil {
-		return 0, ErrRoundUnknown
+// ForBlock returns the staking version that plays the round block is in.
+func (v *Versions) ForBlock(block uint64) (Target, error) {
+	sched, err := v.schedule()
+	if err != nil {
+		return Target{}, err
+	}
+	i, ok := config.StakingIndexAt(v.o.Versions, sched, block)
+	if !ok {
+		return Target{}, ErrRoundUnknown
+	}
+	return v.Version(i), nil
+}
+
+// position is the latest block, its epoch and round, and the schedule.
+type position struct {
+	head  uint64
+	epoch int
+	round uint64
+	sched config.Schedule
+}
+
+func (v *Versions) position(ctx context.Context) (position, error) {
+	sched, err := v.schedule()
+	if err != nil {
+		return position{}, err
+	}
+	if v.o.Head == nil {
+		return position{}, ErrRoundUnknown
 	}
 	head, err := v.o.Head(ctx)
 	if err != nil {
-		return 0, fmt.Errorf("read the latest block: %w", err)
+		return position{}, fmt.Errorf("read the latest block: %w", err)
 	}
-	round, ok := v.o.RoundOf(head)
+	epoch, round, ok := sched.At(head)
 	if !ok {
-		return 0, ErrRoundUnknown
+		return position{}, ErrRoundUnknown
 	}
-	return round, nil
+	return position{head: head, epoch: epoch, round: round, sched: sched}, nil
+}
+
+// ahead is the round DepositLeadRounds rounds after p's, counted with the
+// schedule, so across an epoch's end too.
+func (p position) ahead() (int, uint64) {
+	e, r := p.epoch, p.round
+	for range DepositLeadRounds {
+		e, r = p.sched.Next(e, r)
+	}
+	return e, r
 }
 
 // Current returns the staking version of the current round. With one
@@ -196,29 +233,26 @@ func (v *Versions) Current(ctx context.Context) (Target, error) {
 	if v.Len() == 1 {
 		return v.Version(0), nil
 	}
-	round, err := v.currentRound(ctx)
+	p, err := v.position(ctx)
 	if err != nil {
 		return Target{}, err
 	}
-	return v.ForRound(round), nil
+	return v.Version(config.StakingIndexIn(v.o.Versions, p.sched, p.epoch, p.round)), nil
 }
 
 // IsOverlayFrozen implements RedistributionStatuser: it asks the staking
-// version of the round of block, so the freeze read before a phase, at
-// block+1, goes to the contract the next step reads (#914 spec, section
-// 2.4).
+// version of the round of block under the round schedule, so the freeze
+// read before a phase, at block+1, goes to the contract the next step
+// reads (#914 spec, section 2.4).
 func (v *Versions) IsOverlayFrozen(ctx context.Context, block uint64) (bool, error) {
 	if v.Len() == 1 {
 		return v.o.Contracts[0].IsOverlayFrozen(ctx, block)
 	}
-	if v.o.RoundOf == nil {
-		return false, ErrRoundUnknown
+	t, err := v.ForBlock(block)
+	if err != nil {
+		return false, err
 	}
-	round, ok := v.o.RoundOf(block)
-	if !ok {
-		return false, ErrRoundUnknown
-	}
-	return v.ForRound(round).Contract.IsOverlayFrozen(ctx, block)
+	return t.Contract.IsOverlayFrozen(ctx, block)
 }
 
 // explicit returns version *version, or ErrUnknownVersion.
@@ -261,12 +295,21 @@ func (v *Versions) Trusted(ctx context.Context, i int) bool {
 	return v.compiledAddress(v.o.Versions[i].Address) && v.linked(ctx, i)
 }
 
-// FromRound is version i's switch point.
-func (v *Versions) FromRound(i int) uint64 { return v.o.Versions[i].FromRound }
-
-// CurrentRound is the round of the latest block.
-func (v *Versions) CurrentRound(ctx context.Context) (uint64, error) {
-	return v.currentRound(ctx)
+// WithinLead reports whether version i starts at or before the round
+// DepositLeadRounds rounds after the current one, counted with the round
+// schedule: a stake update on it now would not be eligible by its first
+// round.
+func (v *Versions) WithinLead(ctx context.Context, i int) (bool, error) {
+	p, err := v.position(ctx)
+	if err != nil {
+		return false, err
+	}
+	switchBlock, ok := config.SwitchBlock(v.o.Versions[i], p.sched)
+	if !ok {
+		return false, ErrRoundUnknown
+	}
+	e, r := p.ahead()
+	return switchBlock <= p.sched.FirstBlock(e, r), nil
 }
 
 // Read returns the version a read or a surplus withdrawal goes to: the
@@ -278,17 +321,19 @@ func (v *Versions) Read(ctx context.Context, version *int) (Target, error) {
 	return v.Current(ctx)
 }
 
-// TargetIndex is the version of round c+DepositLeadRounds, c the current
-// round, without the trust conditions of Deposit.
+// TargetIndex is the version of the round DepositLeadRounds rounds after
+// the current one, counted with the round schedule, so across an epoch's
+// end too, without the trust conditions of Deposit.
 func (v *Versions) TargetIndex(ctx context.Context) (int, error) {
 	if v.Len() == 1 {
 		return 0, nil
 	}
-	round, err := v.currentRound(ctx)
+	p, err := v.position(ctx)
 	if err != nil {
 		return 0, err
 	}
-	return config.StakingIndex(v.o.Versions, round+DepositLeadRounds), nil
+	e, r := p.ahead()
+	return config.StakingIndexIn(v.o.Versions, p.sched, e, r), nil
 }
 
 // Deposit returns the version a deposit goes to (#914 spec, section 2.3).
@@ -362,8 +407,13 @@ func (v *Versions) MigrateGuard(ctx context.Context, i int) error {
 	if v.o.Owed == nil {
 		return nil
 	}
-	round, last, ok := v.o.Owed()
-	if !ok || v.ForRound(round).Address != v.o.Versions[i].Address {
+	round, first, last, ok := v.o.Owed()
+	if !ok {
+		return nil
+	}
+	// the owed round's staking version; while the schedule is not known
+	// the migrate waits, as if the owed round were played on version i
+	if t, err := v.ForBlock(first); err == nil && t.Address != v.o.Versions[i].Address {
 		return nil
 	}
 	if v.o.Head == nil {
@@ -397,43 +447,49 @@ func (v *Versions) FrozenNow(ctx context.Context, t Target) (bool, error) {
 var _ RedistributionStatuser = (*Versions)(nil)
 
 // SwitchNotice is what the node warns about before a staking switch it has
-// no stake for (#914 spec, section 2.1).
+// no stake for (#914 spec, section 2.1). A round is named by its epoch and
+// its number (#1026).
 type SwitchNotice struct {
-	// Round is the current round.
+	// Epoch and Round are the current round.
+	Epoch int
 	Round uint64
-	// SwitchRound is the first round of the next staking version, and
-	// Version and Address name that version.
+	// SwitchEpoch and SwitchRound are the first round of the next staking
+	// version, and Version and Address name that version.
+	SwitchEpoch int
 	SwitchRound uint64
 	Version     int
 	Address     common.Address
-	// EarliestRound is the first round a deposit made now could play.
+	// EarliestEpoch and EarliestRound are the first round a deposit made
+	// now could play.
+	EarliestEpoch int
 	EarliestRound uint64
 }
 
 // UpcomingSwitch reports the next staking switch from DepositLeadRounds
-// rounds before it until it starts, while the node has no stake in the
-// version that plays from it. A deposit made now is taken to be mined in
-// the next block. It reads nothing with one version.
+// rounds before it until it starts, rounds counted with the round
+// schedule, while the node has no stake in the version that plays from
+// it. A deposit made now is taken to be mined in the next block. It reads
+// nothing with one version.
 func (v *Versions) UpcomingSwitch(ctx context.Context) (SwitchNotice, bool, error) {
-	if v.Len() == 1 || v.o.Head == nil || v.o.RoundOf == nil || v.o.PlayableFrom == nil {
+	if v.Len() == 1 {
 		return SwitchNotice{}, false, nil
 	}
-	head, err := v.o.Head(ctx)
+	p, err := v.position(ctx)
+	if errors.Is(err, ErrRoundUnknown) {
+		return SwitchNotice{}, false, nil
+	}
 	if err != nil {
-		return SwitchNotice{}, false, fmt.Errorf("read the latest block: %w", err)
+		return SwitchNotice{}, false, err
 	}
-	round, ok := v.o.RoundOf(head)
-	if !ok {
-		return SwitchNotice{}, false, nil
-	}
-	next := -1
+	next, switchBlock := -1, uint64(0)
 	for i, ver := range v.o.Versions {
-		if ver.FromRound > round {
-			next = i
+		if b, ok := config.SwitchBlock(ver, p.sched); ok && b > p.head {
+			next, switchBlock = i, b
 			break
 		}
 	}
-	if next < 0 || v.o.Versions[next].FromRound > round+DepositLeadRounds {
+	ae, ar := p.ahead()
+	if next < 0 || switchBlock > p.sched.FirstBlock(ae, ar) {
 		return SwitchNotice{}, false, nil
 	}
 	t := v.Version(next)
@@ -444,9 +500,55 @@ func (v *Versions) UpcomingSwitch(ctx context.Context) (SwitchNotice, bool, erro
 	if stake.Sign() > 0 {
 		return SwitchNotice{}, false, nil
 	}
-	earliest, ok := v.o.PlayableFrom(head + 1)
+	se, sr, _ := p.sched.At(switchBlock)
+	ee, er, ok := PlayableFrom(p.sched, p.head+1, switchBlock)
 	if !ok {
 		return SwitchNotice{}, false, nil
 	}
-	return SwitchNotice{Round: round, SwitchRound: v.o.Versions[next].FromRound, Version: next, Address: t.Address, EarliestRound: earliest}, true, nil
+	return SwitchNotice{
+		Epoch: p.epoch, Round: p.round,
+		SwitchEpoch: se, SwitchRound: sr, Version: next, Address: t.Address,
+		EarliestEpoch: ee, EarliestRound: er,
+	}, true, nil
+}
+
+// PlayableFrom is the first round a stake updated at block can play under
+// the round schedule (#914 spec, section 2.2). MustStake2Rounds() refuses
+// a stake updated at D unless D < b - 2L, with b the block of the call and
+// L the round length of the contract called, which is the contract of the
+// round played. The play check for round r runs in the claim phase of the
+// round before r, from its first block (for the first round of an epoch,
+// from min(L0, L1)/2 blocks before it, as the agent samples), and the
+// commit at r's first block, so the first round r with D + 2L(r) below
+// that play-check block is the answer. In one epoch that is round c+3 when
+// D is in the first half of its round c, and c+4 otherwise. Only rounds
+// from the block from on count: a deposit on a new staking contract plays
+// no round before that contract's switch. False when a length is not
+// known.
+func PlayableFrom(s config.Schedule, block, from uint64) (int, uint64, bool) {
+	e, r, ok := s.At(block)
+	if !ok {
+		return 0, 0, false
+	}
+	for range 3*DepositLeadRounds + 2 {
+		e, r = s.Next(e, r)
+		if s.FirstBlock(e, r) < from {
+			continue
+		}
+		l := s.Length(e)
+		pe, pr, ok := s.Prev(e, r)
+		if !ok || l == 0 {
+			return 0, 0, false
+		}
+		_, playCheck := s.PhaseBlocks(pe, pr)
+		if pe != e {
+			// the first round of an epoch: its play check starts
+			// min(L0, L1)/2 blocks before the epoch (#1026, section 4.5)
+			playCheck = s.FirstBlock(e, r) - min(s.Length(pe), l)/2
+		}
+		if block+2*l < playCheck {
+			return e, r, true
+		}
+	}
+	return 0, 0, false
 }

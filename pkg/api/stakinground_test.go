@@ -31,7 +31,7 @@ func TestStakingRoundUnknown(t *testing.T) {
 		Compiled:  versionsList,
 		Linked:    func(_ context.Context, i int) bool { return b.linked[i].Load() },
 		Head:      func(context.Context) (uint64, error) { return 5, nil },
-		RoundOf:   func(uint64) (uint64, bool) { return 0, false },
+		Schedule:  func() (config.Schedule, bool) { return config.Schedule{}, false },
 	})
 	if err != nil {
 		t.Fatal(err)
