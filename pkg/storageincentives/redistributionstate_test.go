@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethersphere/bee/v2/pkg/config"
 	erc20mock "github.com/ethersphere/bee/v2/pkg/settlement/swap/erc20/mock"
 	"github.com/ethersphere/bee/v2/pkg/statestore/mock"
 	"github.com/ethersphere/bee/v2/pkg/swarm"
@@ -218,7 +219,7 @@ func TestPurgeRoundData(t *testing.T) {
 	// currentRound - purgeDataOlderThenXRounds
 	for i := range uint64(roundsCount) {
 		state.SetCurrentEvent(0, i)
-		state.purgeStaleRoundData(nil)
+		state.purgeStaleRoundData(config.Schedule{}, nil)
 
 		if i <= purgeStaleDataThreshold {
 			assertHasDataAtRound(i, hasRoundData[i])
@@ -232,7 +233,7 @@ func TestPurgeRoundData(t *testing.T) {
 	// Purge remaining data in single go
 	round := uint64(roundsCount + purgeStaleDataThreshold)
 	state.SetCurrentEvent(0, round)
-	state.purgeStaleRoundData(nil)
+	state.purgeStaleRoundData(config.Schedule{}, nil)
 
 	// One more time assert that everything was purged
 	for i := range uint64(roundsCount) {

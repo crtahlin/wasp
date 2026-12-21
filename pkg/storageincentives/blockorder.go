@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/ethersphere/bee/v2/pkg/chaincheck"
+	"github.com/ethersphere/bee/v2/pkg/config"
 	"github.com/ethersphere/bee/v2/pkg/log"
 	m "github.com/ethersphere/bee/v2/pkg/metrics"
 	"github.com/ethersphere/bee/v2/pkg/storage"
@@ -75,9 +76,13 @@ type BlockOrderOptions struct {
 	Store storage.StateStorer
 	// BlockTime is the block time in use.
 	BlockTime func() time.Duration
-	// Length is the round length in use, 0 while unknown.
+	// Length is the round length in use, 0 while unknown; used when
+	// Schedule is nil.
 	Length func() uint64
-	Logger log.Logger
+	// Schedule is the round schedule in use (#1026); nil is one epoch of
+	// Length.
+	Schedule func() config.Schedule
+	Logger   log.Logger
 	// Now is the clock; nil is time.Now.
 	Now func() time.Time
 	// Failures is the chain checks' shared counter: a step back, a
@@ -109,12 +114,14 @@ type BlockOrder struct {
 		ok    bool
 	}
 	state stepState
-	// skipThrough: no play in rounds up to and including it, the round in
-	// which a step back ended.
-	skipThrough uint64
-	haveSkip    bool
-	onStepBack  []func()
-	onJump      []func()
+	// skipFrom: no play in rounds whose first block is below it, the first
+	// block of the round after the one in which a step back ended. A block,
+	// not a round number, because round numbers fall when the round length
+	// rises (#1026).
+	skipFrom   uint64
+	haveSkip   bool
+	onStepBack []func()
+	onJump     []func()
 }
 
 func inertBlockOrder() *BlockOrder {
@@ -160,11 +167,25 @@ func (b *BlockOrder) blockTime() time.Duration {
 	return time.Second
 }
 
-func (b *BlockOrder) length() uint64 {
-	if b.o.Length == nil {
+// schedule is the round schedule in use.
+func (b *BlockOrder) schedule() config.Schedule {
+	if b.o.Schedule != nil {
+		return b.o.Schedule()
+	}
+	var l uint64
+	if b.o.Length != nil {
+		l = b.o.Length()
+	}
+	return config.OneEpoch(l)
+}
+
+// lengthAt is the round length at block, 0 while unknown.
+func lengthAt(s config.Schedule, block uint64) uint64 {
+	e, _, ok := s.At(block)
+	if !ok {
 		return 0
 	}
-	return b.o.Length()
+	return s.Length(e)
 }
 
 // setOnStepBack adds what is called, outside the lock, when a step back
@@ -190,7 +211,7 @@ func (b *BlockOrder) Observe(head uint64) {
 		return
 	}
 	now := b.o.Now()
-	l := b.length()
+	sched := b.schedule()
 
 	b.mu.Lock()
 	var (
@@ -210,7 +231,9 @@ func (b *BlockOrder) Observe(head uint64) {
 			expected = uint64(elapsed / b.blockTime())
 		}
 		// at least 4 blocks while the round length is unknown, so two
-		// reads within one block time are not a jump
+		// reads within one block time are not a jump; across a change of
+		// the round length, two rounds of the larger length (#1026)
+		l := max(lengthAt(sched, ref), lengthAt(sched, head))
 		jumpThreshold = max(2*l, 4*max(expected, 1))
 		if head-ref > jumpThreshold {
 			jumped, jumpFrom = true, ref
@@ -254,8 +277,9 @@ func (b *BlockOrder) Observe(head uint64) {
 	if b.state != stepNone && (b.state == stepUnconfirmed || head >= b.record.Block) {
 		resumed, wasConfirmed = true, b.state == stepConfirmed
 		b.state = stepNone
-		if l != 0 {
-			b.skipThrough, b.haveSkip = head/l, true
+		if e, r, ok := sched.At(head); ok {
+			ne, nr := sched.Next(e, r)
+			b.skipFrom, b.haveSkip = sched.FirstBlock(ne, nr), true
 		}
 	}
 
@@ -302,18 +326,19 @@ func (b *BlockOrder) logJump(jumped bool, from, head, threshold uint64, onJump [
 }
 
 // MayPlay reports whether the node may send a new commit or a claim in the
-// round: no step back is unresolved and the round is past the one in which
-// the last step back ended.
-func (b *BlockOrder) MayPlay(round uint64) bool {
+// round of the epoch: no step back is unresolved and the round starts
+// after the one in which the last step back ended.
+func (b *BlockOrder) MayPlay(epoch int, round uint64) bool {
 	if !b.active {
 		return true
 	}
+	first := b.schedule().FirstBlock(epoch, round)
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.state != stepNone {
 		return false
 	}
-	return !b.haveSkip || round > b.skipThrough
+	return !b.haveSkip || first >= b.skipFrom
 }
 
 // SteppedBack reports an unresolved step back.

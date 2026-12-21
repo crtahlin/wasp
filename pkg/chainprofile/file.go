@@ -61,11 +61,15 @@ type rawVersioned struct {
 	Versions []rawVersion `yaml:"versions"`
 }
 
-// rawVersion is one entry of a versions list; every key is required.
+// rawVersion is one entry of a versions list: address, abi and either
+// from-round, or from-block with round-length for an entry that starts a
+// new round length (#1026).
 type rawVersion struct {
-	Address   *string `yaml:"address"`
-	ABI       *string `yaml:"abi"`
-	FromRound *uint64 `yaml:"from-round"`
+	Address     *string `yaml:"address"`
+	ABI         *string `yaml:"abi"`
+	FromRound   *uint64 `yaml:"from-round"`
+	FromBlock   *uint64 `yaml:"from-block"`
+	RoundLength *string `yaml:"round-length"`
 }
 
 type rawPostageStamp struct {
@@ -459,8 +463,8 @@ func (r *rawVersioned) given() bool {
 }
 
 // parseVersions reads a versions list (#948): every entry needs address,
-// abi and from-round, abi is one of ABINames, and the list must pass
-// config.ValidateContractVersions.
+// abi and from-round, or from-block with round-length (#1026), abi is one
+// of ABINames, and the list must pass config.ValidateContractVersions.
 func parseVersions(key string, raw []rawVersion, abiOf func(string) (string, bool), add func(error)) []config.ContractVersion {
 	out := make([]config.ContractVersion, 0, len(raw))
 	ok := true
@@ -473,8 +477,8 @@ func parseVersions(key string, raw []rawVersion, abiOf func(string) (string, boo
 		if e.ABI == nil {
 			missing = append(missing, "abi")
 		}
-		if e.FromRound == nil {
-			missing = append(missing, "from-round")
+		if e.FromRound == nil && e.FromBlock == nil {
+			missing = append(missing, "from-round or from-block")
 		}
 		if len(missing) > 0 {
 			add(fmt.Errorf("%s: must set %s", entry, strings.Join(missing, ", ")))
@@ -491,7 +495,9 @@ func parseVersions(key string, raw []rawVersion, abiOf func(string) (string, boo
 			ok = false
 		}
 		v.ABI = abi
-		v.FromRound = *e.FromRound
+		if !parseSwitchPoint(entry, e, &v, add) {
+			ok = false
+		}
 		out = append(out, v)
 	}
 	if ok {
@@ -500,6 +506,40 @@ func parseVersions(key string, raw []rawVersion, abiOf func(string) (string, boo
 		}
 	}
 	return out
+}
+
+// parseSwitchPoint sets an entry's from-round, or its from-block and
+// round-length. blocks-per-round auto applies to epoch 0 only, so a later
+// epoch states its length (rule V7).
+func parseSwitchPoint(entry string, e rawVersion, v *config.ContractVersion, add func(error)) bool {
+	switch {
+	case e.FromRound != nil && e.FromBlock != nil:
+		add(fmt.Errorf("%s: give from-round or from-block, not both", entry))
+		return false
+	case e.FromRound != nil && e.RoundLength != nil:
+		add(fmt.Errorf("%s.round-length: given only with from-block, for an entry that starts a new round length", entry))
+		return false
+	case e.FromRound != nil:
+		v.FromRound = *e.FromRound
+		return true
+	case *e.FromBlock == 0:
+		add(fmt.Errorf("%s.from-block: from-block must be above 0; the entry from block 0 is version 0, which gives from-round: 0", entry))
+		return false
+	case e.RoundLength == nil:
+		add(fmt.Errorf("%s: from-block needs round-length, the new contract's round length in blocks", entry))
+		return false
+	}
+	l, auto, err := parseBlocksPerRound(*e.RoundLength)
+	switch {
+	case err != nil:
+		add(fmt.Errorf("%s.round-length: %w", entry, err))
+		return false
+	case auto:
+		add(fmt.Errorf("%s.round-length: auto applies to epoch 0 only (storage-incentives.blocks-per-round); an entry that starts a new round length states it", entry))
+		return false
+	}
+	v.FromBlock, v.RoundLength = *e.FromBlock, l
+	return true
 }
 
 func setStr(dst *string, v *string) {

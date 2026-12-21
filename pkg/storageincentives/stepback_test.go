@@ -15,6 +15,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethersphere/bee/v2/pkg/config"
 	"github.com/ethersphere/bee/v2/pkg/statestore/mock"
 	"github.com/ethersphere/bee/v2/pkg/storageincentives/redistribution"
 	"github.com/ethersphere/bee/v2/pkg/transaction"
@@ -243,7 +244,7 @@ func TestPurgeKeepsOwedRound(t *testing.T) {
 		f.state().SetHasRevealed(3)
 
 		f.state().SetCurrentEvent(commit, sbRound+11)
-		f.state().purgeStaleRoundData(f.revealer.stillOwed)
+		f.state().purgeStaleRoundData(config.Schedule{}, f.revealer.stillOwed)
 		if _, ok := f.state().CommitKey(sbRound); !ok {
 			t.Fatal("the owed round's commit key was purged after a forward jump")
 		}
@@ -262,7 +263,7 @@ func TestPurgeKeepsOwedRound(t *testing.T) {
 		if rec, _ := bo.Highest(); rec < sbClaimFrom {
 			t.Fatalf("record %d", rec)
 		}
-		f.state().purgeStaleRoundData(f.revealer.stillOwed)
+		f.state().purgeStaleRoundData(config.Schedule{}, f.revealer.stillOwed)
 		if _, ok := f.state().CommitKey(sbRound); ok {
 			t.Fatal("kept after a confirmed head passed its claim start")
 		}
@@ -284,15 +285,15 @@ func TestPinsOnALaggingEndpoint(t *testing.T) {
 		tr := newTracker(contracts, RoundTrackerOptions{Length: testBlocksPerRound})
 		ctx := context.Background()
 
-		tr.Pin(ctx, 6)
+		tr.Pin(ctx, 0, 6)
 		if tr.mismatches(t) != 0 || tr.failures(t) != 0 {
 			t.Fatalf("pin of a stepped-back round: mismatches %v failures %v", tr.mismatches(t), tr.failures(t))
 		}
-		tr.Pin(ctx, sbRound)
+		tr.Pin(ctx, 0, sbRound)
 		if tr.mismatches(t) != 0 || tr.failures(t) != 1 {
 			t.Fatalf("pin above the lagging head: mismatches %v failures %v", tr.mismatches(t), tr.failures(t))
 		}
-		if tr.Stopped() || !tr.MayPlay(sbRound+1) {
+		if tr.Stopped() || !tr.MayPlay(0, sbRound+1) {
 			t.Fatal("pins on a lagging endpoint stopped play")
 		}
 	})
