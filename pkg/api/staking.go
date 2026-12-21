@@ -542,5 +542,6 @@ func refusedStakeRecovery(err error) bool {
 		owed     *staking.OwedRevealError
 	)
 	return errors.As(err, &owed) || errors.As(err, &explicit) || errors.As(err, &unlinked) ||
-		errors.Is(err, staking.ErrRedepositFrozen) || errors.Is(err, staking.ErrTargetPaused) || errors.Is(err, staking.ErrRecoverFromDepositTarget)
+		errors.Is(err, staking.ErrRedepositFrozen) || errors.Is(err, staking.ErrTargetPaused) || errors.Is(err, staking.ErrRecoverFromDepositTarget) ||
+		errors.Is(err, staking.ErrRoundUnknown)
 }

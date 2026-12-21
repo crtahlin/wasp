@@ -3007,6 +3007,8 @@ paths:
           description: Wasp only. A reveal is owed on a redistribution contract that reads this staking contract, or the node is frozen on the redeposit target.
         "404":
           $ref: "SwarmCommon.yaml#/components/responses/404"
+        "503":
+          description: Wasp only (#1025). More than one staking version is listed and the round length is not learned yet, so the staking version of the current round is not known; give the version parameter or retry.
         "500":
           $ref: "SwarmCommon.yaml#/components/responses/500"
         default:
@@ -3027,6 +3029,8 @@ paths:
             application/json:
               schema:
                 $ref: "SwarmCommon.yaml#/components/schemas/GetWithdrawableResponse"
+        "503":
+          description: Wasp only (#1025). More than one staking version is listed and the round length is not learned yet, so the staking version of the current round is not known; give the version parameter or retry.
         "500":
           $ref: "SwarmCommon.yaml#/components/responses/500"
         default:
@@ -3049,6 +3053,8 @@ paths:
                 $ref: "SwarmCommon.yaml#/components/schemas/StakeTransactionResponse"
         "400":
           $ref: "SwarmCommon.yaml#/components/responses/400"
+        "503":
+          description: Wasp only (#1025). More than one staking version is listed and the round length is not learned yet, so the staking version of the current round is not known; give the version parameter or retry.
         "500":
           $ref: "SwarmCommon.yaml#/components/responses/500"
         default:
@@ -3086,6 +3092,8 @@ paths:
             application/json:
               schema:
                 $ref: "SwarmCommon.yaml#/components/schemas/StakeDepositErrorResponse"
+        "503":
+          description: Wasp only (#1025). More than one staking version is listed and the round length is not learned yet, so the staking version of the current round is not known; give the version parameter or retry.
         "500":
           $ref: "SwarmCommon.yaml#/components/responses/500"
         default:
@@ -3106,6 +3114,8 @@ paths:
             application/json:
               schema:
                 $ref: "SwarmCommon.yaml#/components/schemas/GetStakeResponse"
+        "503":
+          description: Wasp only (#1025). More than one staking version is listed and the round length is not learned yet, so the staking version of the current round is not known; give the version parameter or retry.
         "500":
           $ref: "SwarmCommon.yaml#/components/responses/500"
         default:
@@ -3136,6 +3146,8 @@ paths:
           $ref: "SwarmCommon.yaml#/components/responses/400"
         "409":
           description: Wasp only. A reveal is owed on a redistribution contract that reads this staking contract.
+        "503":
+          description: Wasp only (#1025). More than one staking version is listed and the round length is not learned yet, so the staking version of the current round is not known; give the version parameter or retry.
         "500":
           $ref: "SwarmCommon.yaml#/components/responses/500"
         default:

@@ -109,18 +109,20 @@ func LegacyStakingDeployments(chainID int64) []LegacyStakingDeployment {
 	return out
 }
 
-// ProfileStakingDeployments returns the earlier versions of a staking list
-// with more than one entry as recovery entries, with the ID
+// ProfileStakingDeployments returns every version of a staking list with
+// more than one entry as a recovery entry, with the ID
 // profile-staking-v<index>, the list entry's address and ABI, and recovery
-// by migrateStake (wasp #1025, the #914 spec, section 2.3). The last
-// version is never one: it is where stake goes. A one-entry list gives
-// none, so a node without a staking switch lists what it listed before.
+// by migrateStake (wasp #1025, the #914 spec, section 2.3). The deposit
+// target moves with the rounds, so the recovery service leaves out, at
+// each request, the entry that is the deposit target then. A one-entry
+// list gives none, so a node without a staking switch lists what it listed
+// before.
 func ProfileStakingDeployments(chainID int64, versions []ContractVersion) []LegacyStakingDeployment {
 	if len(versions) < 2 {
 		return nil
 	}
-	out := make([]LegacyStakingDeployment, 0, len(versions)-1)
-	for i, v := range versions[:len(versions)-1] {
+	out := make([]LegacyStakingDeployment, 0, len(versions))
+	for i, v := range versions {
 		out = append(out, LegacyStakingDeployment{
 			ID:            fmt.Sprintf("profile-staking-v%d", i),
 			ChainID:       chainID,

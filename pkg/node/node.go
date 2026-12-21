@@ -871,12 +871,10 @@ func NewBee(
 		roundTracker            *storageincentives.RoundTracker
 		joinEarlyDrain          *storageincentives.Revealer
 		blockOrder              *storageincentives.BlockOrder
-		// lotteryRoundOf is the lottery's round of a block, and owedReveal
-		// the reveal it owes with the last block of its reveal phase;
-		// both nil without the lottery. The staking selection reads them
-		// (#1025).
-		lotteryRoundOf func(block uint64) uint64
-		owedReveal     func() (round, lastRevealBlock uint64, ok bool)
+		// owedReveal is the reveal the lottery owes with the last block
+		// of its reveal phase; nil without the lottery. The staking
+		// selection reads it (#1025).
+		owedReveal func() (round, lastRevealBlock uint64, ok bool)
 	)
 	runsLottery := o.FullNodeMode && !o.BootnodeMode && o.EnableStorageIncentives
 	pending = withLotteryRefusal(pending, o.ChainProfileLotteryRefusal, runsLottery)
@@ -930,7 +928,6 @@ func NewBee(
 			}
 			return block / plan.startupLength
 		}
-		lotteryRoundOf = roundOf
 		owedReveal = func() (uint64, uint64, bool) {
 			r, ok := redistributionState.OwedRound()
 			if !ok {
@@ -1878,24 +1875,21 @@ func NewBee(
 	if compiled, known := config.GetByChainID(chainID); known {
 		compiledStaking = compiled.StakingVersions
 	}
+	trackerLength := func() uint64 {
+		if roundTracker == nil {
+			return 0
+		}
+		return roundTracker.Length()
+	}
 	stakingVersions, err := staking.NewVersions(staking.VersionsOptions{
-		Versions:  stakingVersionList,
-		Contracts: stakingContracts,
-		Compiled:  compiledStaking,
-		Linked:    contractSetLinks.stakingLinked,
-		Head:      chainBackend.BlockNumber,
-		RoundOf: func(block uint64) (uint64, bool) {
-			// the lottery's round; without it the stated length, and
-			// none with auto, where the length is learned by the lottery
-			if lotteryRoundOf != nil {
-				return lotteryRoundOf(block), true
-			}
-			if si := profile.StorageIncentives; !si.Auto && si.BlocksPerRound != 0 {
-				return block / si.BlocksPerRound, true
-			}
-			return 0, false
-		},
-		Owed: owedReveal,
+		Versions:     stakingVersionList,
+		Contracts:    stakingContracts,
+		Compiled:     compiledStaking,
+		Linked:       contractSetLinks.stakingLinked,
+		Head:         chainBackend.BlockNumber,
+		RoundOf:      stakingRoundOf(profile.StorageIncentives, trackerLength),
+		PlayableFrom: stakingPlayableFrom(profile.StorageIncentives, trackerLength),
+		Owed:         owedReveal,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("staking contracts: %w", err)
@@ -1936,6 +1930,9 @@ func NewBee(
 		if staked && len(overlayChecks) > 0 {
 			startChecks.overlay(overlayChecks[current.Index].Check(ctx))
 		}
+		// one warning per round from 4 rounds before a staking switch
+		// the node has no stake for
+		go watchStakeSwitch(ctx, &stakeSwitchWarner{versions: stakingVersions, logger: logger}, blockTime)
 	}
 	startChecks.log(logger)
 

@@ -6,17 +6,24 @@ package node
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/big"
 	"sync"
+	"time"
 
 	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethersphere/bee/v2/pkg/chaincheck"
+	"github.com/ethersphere/bee/v2/pkg/chainprofile"
 	"github.com/ethersphere/bee/v2/pkg/config"
 	"github.com/ethersphere/bee/v2/pkg/log"
 	"github.com/ethersphere/bee/v2/pkg/storageincentives/staking"
 )
+
+// msgSetNotPlayed is the error line of a contract set that is not played
+// because its links disagree.
+const msgSetNotPlayed = "not playing a round of a redistribution contract version whose links disagree with its contract set; an owed reveal is still sent"
 
 // linkStatus is what the node knows about one Redistribution version's
 // links in this run.
@@ -151,7 +158,7 @@ func (l *contractLinks) setMayPlay(ctx context.Context, set config.ContractSet) 
 	l.mu.Unlock()
 	switch {
 	case status == linkDisagreed:
-		l.logOnce(r, "not playing a round of a redistribution contract version whose links disagree with its contract set; an owed reveal is still sent", set)
+		l.logOnce(r, msgSetNotPlayed, set)
 		return false
 	case status == linkAgreed || r == active:
 		return true
@@ -166,7 +173,7 @@ func (l *contractLinks) setMayPlay(ctx context.Context, set config.ContractSet) 
 	l.mu.Unlock()
 	if status == linkDisagreed {
 		l.failures.Fail(chaincheck.ContractLinks)
-		l.logOnce(r, "not playing a round of a redistribution contract version whose links disagree with its contract set; an owed reveal is still sent", set)
+		l.logOnce(r, msgSetNotPlayed, set)
 		return false
 	}
 	return true
@@ -283,6 +290,12 @@ type startupStakeInputs struct {
 // has stake in it.
 func startupStakeUpdates(ctx context.Context, logger log.Logger, in startupStakeInputs) (staking.Target, bool, error) {
 	cur, err := in.versions.Current(ctx)
+	if errors.Is(err, staking.ErrRoundUnknown) {
+		// auto round length not learned yet, with more than one staking
+		// version: which one is current is not known, so nothing is sent
+		logger.Warning("start-up stake updates not sent: the round length is not known yet, so neither is the staking version of the current round; send them yourself if they are needed", "versions", in.versions.Len())
+		return cur, false, nil
+	}
 	if err != nil {
 		return cur, false, fmt.Errorf("staking version of the current round: %w", err)
 	}
@@ -373,4 +386,93 @@ func updateStake(ctx context.Context, logger log.Logger, t staking.Target, stake
 		logger.Info("updated new reserve capacity doubling height in the staking contract", "transaction", tx, "new_height", in.doubling)
 	}
 	return nil
+}
+
+// stakingRoundOf is the round of a block for the staking selection
+// (#1025): with the round tracker's length once it is known, otherwise
+// with a stated blocks-per-round. With auto and no known length the round
+// is not known, so no version is picked on a guessed length: a request
+// without a version answers that the round is not known yet, and the
+// start-up updates are left to the operator.
+func stakingRoundOf(si chainprofile.StorageIncentives, trackerLength func() uint64) func(block uint64) (uint64, bool) {
+	return func(block uint64) (uint64, bool) {
+		l, ok := stakingRoundLength(si, trackerLength)
+		if !ok {
+			return 0, false
+		}
+		return block / l, true
+	}
+}
+
+// stakingPlayableFrom is the first round a stake updated at block can play,
+// with the length stakingRoundOf uses: MustStake2Rounds() lets a stake
+// updated at D play at b when D < b - 2L, and the play check runs in the
+// claim phase of the round before the commit, so a stake updated in round
+// c plays from round c+3 when D is in the first half of round c, and from
+// c+4 otherwise (#914 spec, section 2.2).
+func stakingPlayableFrom(si chainprofile.StorageIncentives, trackerLength func() uint64) func(block uint64) (uint64, bool) {
+	return func(block uint64) (uint64, bool) {
+		l, ok := stakingRoundLength(si, trackerLength)
+		if !ok {
+			return 0, false
+		}
+		if block%l < l/2 {
+			return block/l + 3, true
+		}
+		return block/l + 4, true
+	}
+}
+
+// stakingRoundLength is the round length of stakingRoundOf.
+func stakingRoundLength(si chainprofile.StorageIncentives, trackerLength func() uint64) (uint64, bool) {
+	if l := trackerLength(); l != 0 {
+		return l, true
+	}
+	if !si.Auto && si.BlocksPerRound != 0 {
+		return si.BlocksPerRound, true
+	}
+	return 0, false
+}
+
+// stakeSwitchWarner logs, once per round from DepositLeadRounds rounds
+// before a staking switch, that the node has no stake in the version that
+// plays from it (#914 spec, section 2.1).
+type stakeSwitchWarner struct {
+	versions *staking.Versions
+	logger   log.Logger
+
+	warned     bool
+	lastWarned uint64
+}
+
+// check logs the warning when it is due and has not been logged in this
+// round yet.
+func (w *stakeSwitchWarner) check(ctx context.Context) {
+	n, due, err := w.versions.UpcomingSwitch(ctx)
+	if err != nil {
+		w.logger.Debug("staking switch warning not checked", "error", err)
+		return
+	}
+	if !due || (w.warned && w.lastWarned == n.Round) {
+		return
+	}
+	w.warned, w.lastWarned = true, n.Round
+	w.logger.Warning("staking switch coming: this node has no stake in the staking contract that plays from the switch round, so it will not play from then on; a deposit made now can first play in earliest_round",
+		"round", n.Round, "switch_round", n.SwitchRound, "version", n.Version, "address", n.Address, "earliest_round", n.EarliestRound)
+}
+
+// watchStakeSwitch runs the warner until ctx ends, checking about once a
+// block. With one staking version there is nothing to watch.
+func watchStakeSwitch(ctx context.Context, w *stakeSwitchWarner, blockTime func() time.Duration) {
+	if w.versions.Len() < 2 {
+		return
+	}
+	for {
+		w.check(ctx)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(max(blockTime(), time.Second)):
+		}
+	}
 }

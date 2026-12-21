@@ -120,9 +120,9 @@ func legacyWithVersions(t *testing.T, versions *staking.Versions, clients map[co
 // TestProfileStakingVersionsInLegacyDiscovery: after the switch, the earlier
 // listed staking version appears in the recovery listing as
 // profile-staking-v0, and its migrate recovers through migrateStake and
-// redeposits into the deposit target, version 1. Before the switch is
-// within reach, version 0 is the deposit target: it is not listed and a
-// recovery from it is refused.
+// redeposits into the deposit target, version 1, which is not listed.
+// Before the switch is within reach, version 0 is the deposit target: it
+// is not listed, version 1 is, and a recovery from version 0 is refused.
 func TestProfileStakingVersionsInLegacyDiscovery(t *testing.T) {
 	t.Parallel()
 
@@ -138,6 +138,7 @@ func TestProfileStakingVersionsInLegacyDiscovery(t *testing.T) {
 		}),
 	)
 	newClient := stakingmock.New(
+		stakingmock.WithGetStake(func(context.Context) (*big.Int, error) { return big.NewInt(0), nil }),
 		stakingmock.WithIsFrozen(func(context.Context, uint64) (bool, error) { return false, nil }),
 		stakingmock.WithDepositStake(func(_ context.Context, amount *big.Int) (common.Hash, error) {
 			if amount.Cmp(big.NewInt(7)) != 0 {
@@ -158,7 +159,7 @@ func TestProfileStakingVersionsInLegacyDiscovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	svc := legacyWithVersions(t, versions, map[common.Address]staking.Contract{oldStaking: oldClient})
+	svc := legacyWithVersions(t, versions, map[common.Address]staking.Contract{oldStaking: oldClient, newStaking: newClient})
 
 	got, err := svc.Discover(context.Background())
 	if err != nil {
@@ -177,9 +178,9 @@ func TestProfileStakingVersionsInLegacyDiscovery(t *testing.T) {
 
 	// far before the switch version 0 is the deposit target
 	head.Store((switchRound - 10) * roundLength)
-	svc = legacyWithVersions(t, versions, map[common.Address]staking.Contract{oldStaking: oldClient})
-	if got, _ := svc.Discover(context.Background()); len(got) != 0 {
-		t.Fatalf("the deposit target is listed: %+v", got)
+	svc = legacyWithVersions(t, versions, map[common.Address]staking.Contract{oldStaking: oldClient, newStaking: newClient})
+	if got, _ := svc.Discover(context.Background()); len(got) != 1 || got[0].DeploymentID != "profile-staking-v1" {
+		t.Fatalf("the deposit target is listed, or the later version is not: %+v", got)
 	}
 	if _, err := svc.Recover(context.Background(), "profile-staking-v0", staking.RecoverModeWithdraw); !errors.Is(err, staking.ErrRecoverFromDepositTarget) {
 		t.Fatalf("recovery from the deposit target: %v", err)
@@ -229,7 +230,7 @@ func TestLegacyMigrateRedepositFrozen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	svc := legacyWithVersions(t, versions, map[common.Address]staking.Contract{oldStaking: oldClient})
+	svc := legacyWithVersions(t, versions, map[common.Address]staking.Contract{oldStaking: oldClient, newStaking: newClient})
 
 	res, err := svc.Recover(context.Background(), "profile-staking-v0", staking.RecoverModeMigrate)
 	if !errors.Is(err, staking.ErrRedepositFrozen) || res.Phase != "withdrawn" {
@@ -255,7 +256,7 @@ func TestLegacyMigrateRedepositFrozen(t *testing.T) {
 
 	// withdraw mode sends no deposit
 	frozen.Store(true)
-	svc = legacyWithVersions(t, versions, map[common.Address]staking.Contract{oldStaking: oldClient})
+	svc = legacyWithVersions(t, versions, map[common.Address]staking.Contract{oldStaking: oldClient, newStaking: newClient})
 	if res, err := svc.Recover(context.Background(), "profile-staking-v0", staking.RecoverModeWithdraw); err != nil || res.Phase != "done" {
 		t.Fatalf("withdraw: %+v %v", res, err)
 	}

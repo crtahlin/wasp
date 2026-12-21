@@ -46,6 +46,7 @@ type updateRecorder struct {
 	name      string
 	stake     int64
 	frozen    bool
+	paused    bool
 	updateErr error
 	sent      *[]string
 	mu        *sync.Mutex
@@ -71,7 +72,7 @@ func (u *updateRecorder) UpdateHeight(context.Context) (common.Hash, bool, error
 	return common.Hash{}, u.updateErr == nil, u.updateErr
 }
 
-func (u *updateRecorder) Paused(context.Context) (bool, error) { return false, nil }
+func (u *updateRecorder) Paused(context.Context) (bool, error) { return u.paused, nil }
 
 func (u *updateRecorder) IsOverlayFrozen(context.Context, uint64) (bool, error) {
 	return u.frozen, nil
@@ -89,8 +90,11 @@ func roundOf152(block uint64) (uint64, bool) { return block / 152, true }
 // switch the next version gets a warning instead; after the switch the old
 // version gets nothing; an error or a frozen entry on the next version is
 // logged and the start continues, while an error on the current version
-// stops it as before (#914 spec, section 2.1). Mutation caught: start-up
-// update errors on another version refuse the start.
+// stops it as before (#914 spec, section 2.1). A paused next version, or
+// one that is not compiled in or has no passed link check, gets a warning
+// and no update. While the round is not known, nothing is sent and the
+// start goes on with a warning. Mutations caught: start-up update errors on
+// another version refuse the start; the paused or trust condition dropped.
 func TestStartupUpdatesOnlyCurrentAndTarget(t *testing.T) {
 	t.Parallel()
 
@@ -99,6 +103,9 @@ func TestStartupUpdatesOnlyCurrentAndTarget(t *testing.T) {
 		round      uint64
 		next       func(*updateRecorder)
 		cur        func(*updateRecorder)
+		notLinked  bool
+		compiled   int
+		roundKnown *bool
 		want       string
 		wantErr    bool
 		wantLogged string
@@ -110,6 +117,10 @@ func TestStartupUpdatesOnlyCurrentAndTarget(t *testing.T) {
 		{name: "error on the next version", round: stakeSwitch - 8, next: func(u *updateRecorder) { u.updateErr = errors.New("reverted: Frozen()") }, want: "old:overlay old:height new:overlay", wantLogged: "the update failed"},
 		{name: "frozen on the next version", round: stakeSwitch - 8, next: func(u *updateRecorder) { u.frozen = true }, want: "old:overlay old:height", wantLogged: "frozen"},
 		{name: "error on the current version", round: stakeSwitch - 8, cur: func(u *updateRecorder) { u.updateErr = errors.New("rpc down") }, want: "old:overlay", wantErr: true},
+		{name: "paused next version", round: stakeSwitch - 8, next: func(u *updateRecorder) { u.paused = true }, want: "old:overlay old:height", wantLogged: "paused"},
+		{name: "next version without a passed link check", round: stakeSwitch - 8, notLinked: true, want: "old:overlay old:height", wantLogged: "passed link check"},
+		{name: "next version not compiled in", round: stakeSwitch - 8, compiled: 1, want: "old:overlay old:height", wantLogged: "passed link check"},
+		{name: "round not known", round: stakeSwitch - 8, roundKnown: new(bool), want: "", wantLogged: "round length is not known yet"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -125,13 +136,22 @@ func TestStartupUpdatesOnlyCurrentAndTarget(t *testing.T) {
 			if tc.next != nil {
 				tc.next(next)
 			}
+			compiled := stakeList()
+			if tc.compiled != 0 {
+				compiled = compiled[:tc.compiled]
+			}
 			v, err := staking.NewVersions(staking.VersionsOptions{
 				Versions:  stakeList(),
 				Contracts: []staking.Contract{old, next},
-				Compiled:  stakeList(),
-				Linked:    func(context.Context, int) bool { return true },
+				Compiled:  compiled,
+				Linked:    func(_ context.Context, i int) bool { return i == 0 || !tc.notLinked },
 				Head:      headAtRound(tc.round),
-				RoundOf:   roundOf152,
+				RoundOf: func(b uint64) (uint64, bool) {
+					if tc.roundKnown != nil && !*tc.roundKnown {
+						return 0, false
+					}
+					return roundOf152(b)
+				},
 			})
 			if err != nil {
 				t.Fatal(err)

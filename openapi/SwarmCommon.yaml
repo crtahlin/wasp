@@ -1890,7 +1890,13 @@ components:
         link check passed in this run; otherwise the deposit is refused with a
         message that asks for this parameter. With it, a deposit is refused
         while the version's link check has not passed. With one staking
-        version, as on every preset, every request goes to it as before.
+        version, as on every preset, every request goes to it, with three
+        changes: a deposit to a paused contract is refused before anything
+        is sent, a migrate recovery's redeposit reads paused and the freeze
+        first, and DELETE /stake answers 409 while a reveal is owed and
+        reads the latest block for that. With more than one version and a
+        round length not learned yet, a request without this parameter
+        answers 503.
 
     GasLimitParameter:
       in: header

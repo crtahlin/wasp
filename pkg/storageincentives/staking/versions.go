@@ -102,6 +102,11 @@ type VersionsOptions struct {
 	// RoundOf is the round of a block; false while the round length is not
 	// known.
 	RoundOf func(block uint64) (uint64, bool)
+	// PlayableFrom is the first round a stake updated at block can play:
+	// a stake waits two rounds (MustStake2Rounds), so round c+3 when block
+	// is in the first half of its round c, and c+4 otherwise (#914 spec,
+	// section 2.2). False while the round length is not known.
+	PlayableFrom func(block uint64) (uint64, bool)
 	// Owed reports the reveal the node owes: its round and the last block
 	// of its reveal phase. Nil, or false, when none is owed.
 	Owed func() (round, lastRevealBlock uint64, ok bool)
@@ -349,14 +354,16 @@ func (v *Versions) Migrate(ctx context.Context, version *int) (Target, error) {
 }
 
 // MigrateGuard refuses a migrate out of version i while a reveal is owed
-// for a round that version i plays, until the last block of that round's
-// reveal phase has passed. Without an owed reveal it reads nothing.
+// for a round played on the same staking contract as version i, until the
+// last block of that round's reveal phase has passed. The contracts are
+// compared by address, so a list that names one contract twice is guarded
+// on both entries. Without an owed reveal it reads nothing.
 func (v *Versions) MigrateGuard(ctx context.Context, i int) error {
 	if v.o.Owed == nil {
 		return nil
 	}
 	round, last, ok := v.o.Owed()
-	if !ok || config.StakingIndex(v.o.Versions, round) != i {
+	if !ok || v.ForRound(round).Address != v.o.Versions[i].Address {
 		return nil
 	}
 	if v.o.Head == nil {
@@ -388,3 +395,58 @@ func (v *Versions) FrozenNow(ctx context.Context, t Target) (bool, error) {
 }
 
 var _ RedistributionStatuser = (*Versions)(nil)
+
+// SwitchNotice is what the node warns about before a staking switch it has
+// no stake for (#914 spec, section 2.1).
+type SwitchNotice struct {
+	// Round is the current round.
+	Round uint64
+	// SwitchRound is the first round of the next staking version, and
+	// Version and Address name that version.
+	SwitchRound uint64
+	Version     int
+	Address     common.Address
+	// EarliestRound is the first round a deposit made now could play.
+	EarliestRound uint64
+}
+
+// UpcomingSwitch reports the next staking switch from DepositLeadRounds
+// rounds before it until it starts, while the node has no stake in the
+// version that plays from it. A deposit made now is taken to be mined in
+// the next block. It reads nothing with one version.
+func (v *Versions) UpcomingSwitch(ctx context.Context) (SwitchNotice, bool, error) {
+	if v.Len() == 1 || v.o.Head == nil || v.o.RoundOf == nil || v.o.PlayableFrom == nil {
+		return SwitchNotice{}, false, nil
+	}
+	head, err := v.o.Head(ctx)
+	if err != nil {
+		return SwitchNotice{}, false, fmt.Errorf("read the latest block: %w", err)
+	}
+	round, ok := v.o.RoundOf(head)
+	if !ok {
+		return SwitchNotice{}, false, nil
+	}
+	next := -1
+	for i, ver := range v.o.Versions {
+		if ver.FromRound > round {
+			next = i
+			break
+		}
+	}
+	if next < 0 || v.o.Versions[next].FromRound > round+DepositLeadRounds {
+		return SwitchNotice{}, false, nil
+	}
+	t := v.Version(next)
+	stake, err := t.Contract.GetPotentialStake(ctx)
+	if err != nil {
+		return SwitchNotice{}, false, fmt.Errorf("read the stake in staking version %d: %w", next, err)
+	}
+	if stake.Sign() > 0 {
+		return SwitchNotice{}, false, nil
+	}
+	earliest, ok := v.o.PlayableFrom(head + 1)
+	if !ok {
+		return SwitchNotice{}, false, nil
+	}
+	return SwitchNotice{Round: round, SwitchRound: v.o.Versions[next].FromRound, Version: next, Address: t.Address, EarliestRound: earliest}, true, nil
+}

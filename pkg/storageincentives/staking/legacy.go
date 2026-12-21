@@ -207,17 +207,17 @@ func (s *legacyStakeService) listedIndex(e legacyEntry) (int, bool) {
 	return s.versions.Index(e.cfg.Address)
 }
 
-// isDepositTarget reports whether e is the version a deposit goes to now.
+// isDepositTarget reports whether e is the contract a deposit goes to now,
+// compared by address.
 func (s *legacyStakeService) isDepositTarget(ctx context.Context, e legacyEntry) (bool, error) {
-	i, ok := s.listedIndex(e)
-	if !ok {
+	if _, ok := s.listedIndex(e); !ok {
 		return false, nil
 	}
 	target, err := s.versions.TargetIndex(ctx)
 	if err != nil {
 		return false, err
 	}
-	return i == target, nil
+	return s.versions.Version(target).Address == e.cfg.Address, nil
 }
 
 // listedVersionGuard refuses a recovery out of a listed staking version that
