@@ -115,8 +115,12 @@ The name follows the issue and `docs/experiments/chain-profile/spec.md`, section
 
 ### 2. Where it is mounted, when it answers, who can read it
 
-- **Group:** the technical debug group, next to `/chainstate` and `/node`, at the root path only, as those are (`router.go:109-120`). So it answers before the node has finished starting, for example during the postage catch-up after a restart, which on a node without a batch store reads every postage event from the contract's start block on (code: `node.go:1296`, `node.go:1521`).
-- **Before the values exist:** the API server starts at `node.go:1041-1054`, before the start checks at `node.go:1083-1094`. `NewBee` hands the chain information to the API right after the start checks pass (a new `apiService.SetChainInfo(view)` after `node.go:1094`). Until then the endpoint answers **503** with the message "chain information is not available yet". A start the checks refuse ends after the reveal wait of a refused start (`docs/experiments/chain-profile/spec.md`, section 12); during that wait the endpoint keeps answering 503, and the refusal is in the log. Whether the API server still answers during that wait is not checked for this spec (**assumption**: it does, since nothing closes it before the build error returns).
+- **Group:** the technical debug group, next to `/chainstate` and `/node`, at the root path only, as those are (`router.go:109-120`). **Decided:** root path only, like `/chainstate`; it is not mounted under `/v1`, which no technical debug route is. So it answers before the node has finished starting, for example during the postage catch-up after a restart, which on a node without a batch store reads every postage event from the contract's start block on (code: `node.go:1296`, `node.go:1521`).
+- **When the values are set (decided):** the API server starts at `node.go:1041-1058`. `NewBee` hands the chain information to the API right there, after `b.apiServer` is set (`node.go:1057-1058`) and **before** the chain sync wait and the start checks (`node.go:1060-1094`), with a new `apiService.SetChainInfo(view)`. From then on `checks.startComplete` is `false` and each check's outcome in `checks.atStart` is filled as the check runs (section 7), so an operator who reads the endpoint while the node waits for its RPC endpoint to sync, or while the start checks run, sees which checks have passed, which could not be read and which refused. `startComplete` turns `true` when the report is logged (`node.go:1868`). Before `SetChainInfo` the endpoint answers **503** with the message "chain information is not available yet"; that window is only the API server's own start, since everything the view holds exists by `node.go:1041` (the profile at `node.go:557-561`, the chain at `node.go:794-832`, the round tracker and block order at `node.go:925-934`).
+- **A refused start.** Which start refusals the endpoint can show depends on when they are raised (code):
+  - The refusals collected in `pending` (a profile refusal, the chain-ID check in `InitChain`, the round check at start) are raised at `node.go:970-978`, **before** the API server exists, so no endpoint can show them. The log stays their only source, as today.
+  - The start checks 9, 12, 2 and 3 (`node.go:1083-1094`), and the postage block-continuity check (`node.go:1508-1517`) run **after** `SetChainInfo`, so a refusal by one of them is recorded as `refused` before `NewBee` returns the build error. The overlay check (`node.go:1864`) also runs after it; it never refuses a start, and a disagreement is recorded as `disagreed`.
+  - A returned build error goes through `shutdownAfterBuildError` (`node.go:629`, `node.go:2200-2213`), whose `Shutdown` closes the API server in its second step, before it waits for an owed reveal (`runShutdown`, `node.go:2168-2186`; the `api` step `node.go:2267-2280` runs before `waitReveal`). **From the code, the API is therefore expected not to answer during a refused start's reveal wait.** Measurement run R9 checks this once on the local test chain. If the API does not answer then, the endpoint is not reachable during that wait and the log stays the source of the refusal, as today; the endpoint still shows a refusal to an operator who reads it in the moment between the check and the shutdown, and every check's outcome while the start runs. Keeping the API server open during the reveal wait would change the shutdown order and is not part of this spec.
 - **Ultra-light node** (no chain): **403** through the existing `checkChainAvailability` (`router.go:223-232`), with its message "Chain is disabled. This endpoint is unavailable.", as `/wallet` answers (`router.go:587-592`).
 - **Light node, and full node without storage incentives:** **200**; the fields that only the storage incentives hold (`round`, `lottery`, `blockOrder`) are `null`.
 - **Access log:** suppressed with `httpaccess.NewHTTPAccessSuppressLogHandler()`, as for `/status` and `/health` (`router.go:177-180`, `:723-728`), because the runbook asks operators to poll it.
@@ -175,7 +179,8 @@ Example for a full node with storage incentives on Gnosis Chain before the round
     "postageStamp": "0x...",
     "postageStampStartBlock": 31305656,
     "token": "0x...",
-    "storagePriceOracle": null
+    "storagePriceOracle": "0x...",
+    "storagePriceOracleSource": "read-at-start"
   },
   "postage": {"confirmationDepth": 4, "snapshotUsedAtStart": false},
   "checks": {
@@ -242,17 +247,18 @@ Every field is always present. A value the node does not have is `null`, not lef
 | `contracts.postageStamp` | string | address | V21: `chainCfg.PostageStampAddress` | never |
 | `contracts.postageStampStartBlock` | integer | block number | V21: `chainCfg.PostageStampStartBlock` | never |
 | `contracts.token` | string | address | V22: `chainCfg.TokenContractAddress` | never |
-| `contracts.storagePriceOracle` | string | address | V23: `profile.Contracts.StoragePriceOracle` | not set: the node reads the address from `Redistribution.OracleContract()` when it needs it and does not keep it, so the endpoint does not report it |
+| `contracts.storagePriceOracle` | string | address | V23: `profile.Contracts.StoragePriceOracle` when the profile sets it; otherwise the address `Redistribution.OracleContract()` answered in start check 3, which the check now keeps (`chaincheck.Result.StoragePriceOracle`, section 7) | neither: the profile does not set it and check 3 did not read it (a light node or a full node without storage incentives, which do not make that read, `startchecks.go:30-34`; a read that failed; or check 3 not run yet) |
+| `contracts.storagePriceOracleSource` | `configured`, `read-at-start` | | `configured` when the profile sets the address, `read-at-start` when it comes from check 3 | `contracts.storagePriceOracle` is `null` |
 | `postage.confirmationDepth` | integer | blocks | V24: `Options.PostageConfirmationDepth` | never |
 | `postage.snapshotUsedAtStart` | boolean | | V25: the result of `useEmbeddedSnapshot` at `node.go:1448`, kept (section 7) | never |
 | `checks.startComplete` | boolean | | V26: set when `startChecks.log` runs, `node.go:1868` | never |
-| `checks.atStart` | object, one key per check name of `chaincheck.Names()` (`chaincheck.go:36-38`) | | V26: `passed` for a name in the report's passed list, `not-read` for one in its not-read list, `not-run` otherwise. While `startComplete` is false, `not-run` can still change | never |
+| `checks.atStart` | object, one key per check name of `chaincheck.Names()` (`chaincheck.go:36-38`); values `passed`, `not-read`, `disagreed`, `refused`, `not-run` | | V26: the report, now filled as each check runs (section 7): `passed` and `not-read` as today, `refused` for a check that answered, disagreed and refused the start, `disagreed` for the overlay check (check 7), which disagrees without refusing, `not-run` for a check that has not run (yet). An outcome only moves up in the order `passed`, `not-read`, `disagreed`, `refused`, as `run.set` orders its outcomes today (`pkg/chaincheck/start.go:127-149`). While `startComplete` is false, `not-run` can still change | never |
 | `checks.failures` | object, one key per check name | count since start | V27: `Failures.Count(name)` (`chaincheck.go:103-117`), the value of `bee_chain_check_failures_total{check=name}` | never |
 | `blockOrder` | object | | | the node does not run the storage incentives (the block order is built only then, `node.go:928-934`) |
 | `blockOrder.highestHead` | integer | block number | V28: `BlockOrder.Highest()` | no record yet |
 | `blockOrder.stepBack` | `none`, `unconfirmed`, `confirmed` | | V28: a new `BlockOrder.StepBackState()` (section 7) | never (inside `blockOrder`) |
 
-**A start refused by a check:** the start checks of `node.go:1083-1094` run after the API server has started, and a refusal ends the process after the reveal wait. The endpoint is not set before them (section 2), so it answers 503 until the process ends, whatever the checks found. The refusal is in the log, as today. Showing a refused start's check outcomes would need the view set before the checks; open question 6.
+**A start refused by a check:** section 2, "A refused start", says which refusals the endpoint can show and when the API stops answering.
 
 ### 5. Durations: numbers of seconds
 
@@ -269,9 +275,9 @@ The values are `time.Duration.Seconds()`, so they keep sub-second precision; a 2
 - **No log text and no error messages.** The start report's warnings (`startchecks.go:116-118`) and a check's refusal text can name endpoints and are free text. The endpoint reports check names and outcomes only.
 - **No profile file path.** Only the profile's name, which for a file without `name` is the file's base name without extension (`file.go:209-210`).
 - **No wallet address, nonce or balance.** They describe the node's wallet, not its chain, and `/wallet` and `/addresses` already report the address.
-- **The nonce floor (V31) is left out.** It is a property of the wallet's transactions, not of the chain, it is held in the state store (`noncefloor.go:41-51`), and its gap is already a metric and a warning. Left to a later change if the runbook shows a need (open question 3).
-- **No new metric and no new log line.** The issue proposes gauges for the block time in use and its source, the round length and its source, and the sampling budget (issue item 2), and a log line when the RPC client uses the fallback block time (issue item 3, from W2 of `docs/experiments/chain-readiness/proposal.md`). This spec adds the endpoint only, so that this change adds no behaviour and no permanent metric surface. The endpoint makes the fallback visible (`blockTime.source: fallback`), which is what the log line was for. Whether the gauges and the log line are still wanted is open question 1.
-- **No values read from the chain for the request.** The storage-incentive price oracle address read by check 3, the stake, the contract's own round: each would be an RPC call.
+- **The nonce floor (V31) is left out.** It is a property of the wallet's transactions, not of the chain, it is held in the state store (`noncefloor.go:41-51`), and its gap is already a metric and a warning. A later change can add it, for example the floor and whether the active RPC endpoint's pending nonce is below it, if the runbook's step after a chain reset needs it.
+- **No new metric and no new log line (decided).** The issue proposes gauges for the block time in use and its source, the round length and its source, and the sampling budget (issue item 2), and a log line when the RPC client uses the fallback block time (issue item 3, from W2 of `docs/experiments/chain-readiness/proposal.md`). They are not wanted: the endpoint covers what they were for. The fallback is visible as `blockTime.source: fallback`, which is what the log line was meant to show, and the block time in use, the round length with its source and the sampling budget are fields of the endpoint. Adding them as well would add permanent metric names and a new log line, a behaviour change, for no information the endpoint does not already give.
+- **No values read from the chain for the request.** The stake and the contract's own round would each be an RPC call. The storage-incentive price oracle address is shown only as check 3 read it at start (section 4), not read again.
 
 ### 7. Code changes
 
@@ -285,8 +291,10 @@ All additions are read access to values the node already holds. None changes a d
 
 **`pkg/node`** (new file `chainview.go`):
 - `type chainView` implementing `api.ChainInfoSource`. It holds references set once in `NewBee`: network ID, chain ID, the profile, `chainCfg`, the chain backend (for `BlockTimer`, `WindowBlockTimer` and the failover position only), the three block-time functions, `Options.BlockTime`, `Options.BlockTimeSet` and `Options.PostageConfirmationDepth`, the round tracker, the block order, the revealer, the check counter, the start-check report and the snapshot decision.
-- `startCheckReport` gets a mutex, the measured block time of check 12 and a `complete` flag set in `log`. Today it is written only by `NewBee`'s goroutine and read once (`startchecks.go:113-152`); the view reads it while `NewBee` may still write it.
-- `NewBee` keeps the block order it builds at `node.go:928-934` in a variable, keeps the result of `useEmbeddedSnapshot`, builds the view after `node.go:1094`, and calls `apiService.SetChainInfo(view)` when the API is on.
+- `startCheckReport` gets a mutex, a `refused` list next to `passed` and `notRead`, the measured block time of check 12, the storage price oracle address check 3 read, and a `complete` flag set in `log`. Today it is written only by `NewBee`'s goroutine and read once (`startchecks.go:113-152`); the view reads it while `NewBee` still writes it.
+- The report is filled as each check runs, not only when `chaincheck.Start` returns: `runStartChecks` (`startchecks.go:42-101`) passes the report's `record` method as the new `StartOptions.OnOutcome`. The places in `NewBee` that refuse today also record `refused` before they return: the chain-ID refusal (`node.go:818-819`, where `checkFailures.Fail(chaincheck.ChainID)` is already called), the round check at start (`node.go:957-966`) and the block-continuity refusal (`node.go:1512-1514`). The overlay check at start (`node.go:1864`) does not refuse; when it answers `OverlayDisagrees` (`pkg/chaincheck/overlay.go:33-34`) the report records `disagreed`, since today `startCheckReport.overlay` drops that outcome (`startchecks.go:129-136`). Recording an outcome changes no decision: the same errors are returned at the same places.
+- `NewBee` keeps the block order it builds at `node.go:928-934` in a variable, keeps the result of `useEmbeddedSnapshot`, builds the view right after the API server starts (after `node.go:1057-1058`, before the chain sync wait at `node.go:1060-1075`), and calls `apiService.SetChainInfo(view)` when the API is on. The snapshot decision is made later (`node.go:1448`); the view reads it through a field set then, `false` until set.
+- `lottery.round` costs one local state-store read per request, `Agent.Status()` (`redistributionstate.go:344-350`), the same read `GET /redistributionstate` makes (`redistribution.go:58`). **Decided: acceptable**, since it is local, needs no RPC, and an operator who polls `/redistributionstate` already pays it; no in-memory accessor is added.
 
 **`pkg/storageincentives`:**
 - `PhaseOffsets(l uint64) (revealStart, claimStart uint64)` and `SamplingBudgetBlocks(l uint64) uint64`, exported wrappers of `phaseOffsets` and `samplingBudgetBlocks`, so that the view and the node compute them with the same code.
@@ -297,7 +305,10 @@ All additions are read access to values the node already holds. None changes a d
 
 **`pkg/chainprofile`:** `RedistributionABIName` and `StakingABIName` exported, the first from the existing `redistributionABIName` (`profile.go:84-93`) with `unnamed` for an ABI no name stands for.
 
-**`pkg/chaincheck`:** the comment on `Failures.Count` (`chaincheck.go:103`) changes from "for tests" to "for tests and the API".
+**`pkg/chaincheck`:**
+- `StartOptions.OnOutcome func(check, outcome string)`, called from `run.set` (`start.go:145-149`) whenever a check's outcome moves up, with `passed`, `not-read` or `refused` (the existing `disagreed` outcome, `start.go:132`). It is not called in the warn-only runs of the other redistribution versions (`run.warnOnly`, `start.go:139-142`), whose disagreements do not refuse. Nil calls nothing.
+- `Result.StoragePriceOracle *common.Address`: the address `Redistribution.OracleContract()` answered in `run.links` (`start.go:409`), set when that read answered, in the run of the active version only. Nothing in the check's decisions changes.
+- The comment on `Failures.Count` (`chaincheck.go:103`) changes from "for tests" to "for tests and the API".
 
 **`openapi/`:** the path in `Swarm.yaml`, tag `Status` as `/chainstate`, and the schemas `ChainInfo`, `ChainBlockTime`, `ChainRound`, `ChainLottery`, `ChainContracts`, `ChainContractVersion`, `ChainChecks` and `ChainBlockOrder` in `SwarmCommon.yaml`. Each field's description says its unit, when it is `null`, and for `blockTime` which consumers read which value (the table "Which consumer reads which block time"). The endpoint's description says it is wasp-only, as the file's top description asks for divergences (`Swarm.yaml:7`).
 
@@ -318,7 +329,7 @@ All additions are read access to values the node already holds. None changes a d
 | `contracts: {abi, postageStamp, redistribution, staking, storagePriceOracle}` | version lists for redistribution and staking, plus `lottery.activeRedistributionVersion` and `nextSwitchRound` | since #946 to #948 the redistribution contract changes by round |
 | `postageSnapshot: "used"` | `postage.snapshotUsedAtStart` and `postage.confirmationDepth` | the snapshot is a decision of one start (`node.go:1448`) |
 | `checks: [{name, result, at}]` | `checks.atStart` and `checks.failures`, keyed by check name, no time | the report keeps no times (`startchecks.go:113-119`); the runtime checks report through the counter only |
-| Metrics `bee_chain_block_time_in_use_seconds`, `bee_chain_block_time_source`, `bee_storageincentives_blocks_per_round`, `bee_storageincentives_sampling_window_seconds`; fallback log line | not in this spec | section 6; open question 1 |
+| Metrics `bee_chain_block_time_in_use_seconds`, `bee_chain_block_time_source`, `bee_storageincentives_blocks_per_round`, `bee_storageincentives_sampling_window_seconds`; fallback log line | not added (decided) | section 6: the endpoint covers what they were for |
 | Not in the issue | `rpc`, `lottery.committingWith`, `blockOrder` | the active RPC endpoint is the one whose measurement `blockTime` shows; the committed-with values are what an owed reveal after a restart uses; the step-back state is check 8's state, which the counter does not show |
 
 ## Protocol impact
@@ -327,7 +338,7 @@ None. The change adds one local HTTP API endpoint and read accessors in `pkg/api
 
 ## Rule 8 and behaviour
 
-No setting is added and no constant changes. The node sends the same transactions at the same moments: the new code only reads values, and the one value it records that was not recorded before, `lastMismatchRound`, is read by nothing but the API. The handler makes no RPC call; tests prove it (section "Tests"). The only state-store read per request is `Agent.Status()`, the same read `GET /redistributionstate` makes (`redistribution.go:58`).
+No setting is added and no constant changes. The node sends the same transactions at the same moments: the new code only reads values, and the values it records that were not recorded before (`lastMismatchRound`, the start-check outcomes as they happen, including `refused` and `disagreed`, and the price oracle address check 3 read) are read by nothing but the API. Every start refusal is raised at the same place with the same error as today. The handler makes no RPC call; tests prove it (section "Tests"). The only state-store read per request is `Agent.Status()`, the same read `GET /redistributionstate` makes (`redistribution.go:58`); this is decided as acceptable (section 7).
 
 ## Tests
 
@@ -346,6 +357,9 @@ Written before the code. Each test below fails on `origin/main`: the API tests b
 - `TestChainViewActiveVersion`: the mainnet list (switch at 329983): round 329982 gives version 0 and next switch 329983; round 329983 gives version 1 and next switch `null`; a one-entry list gives version 0 and `null`.
 - `TestChainViewRound`: an `unconfirmed` tracker gives `confirmedAtBlock` `null`; after an agreeing check at block B, `stated` and B; `auto` before learning gives `length`, offsets and budget `null`; L = 152 at 5 s gives offsets 38 and 76, budget 112 blocks and 560 s (calculated: 112 × 5).
 - `TestChainViewChecks`: a report with passed and not-read names and a counter with one failure of `block-continuity` gives those outcomes, `not-run` for the rest, and 1 for `block-continuity`.
+- `TestChainViewChecksFillAsTheyRun`: the view is read before any check (every name `not-run`, `startComplete` false), after `record(chain-id, passed)` (only `chain-id` changed), after a refusal recorded for `contracts` (`refused`), after the overlay check answers `OverlayDisagrees` (`disagreed`), and after `log` (`startComplete` true). An outcome never moves down: `passed` after `refused` keeps `refused`.
+- `TestStartChecksRecordRefusal` (`pkg/node`, through `runStartChecks` with a backend whose `PostageStamp` address has no code): the report holds `contracts: refused` when `runStartChecks` returns its error.
+- `TestChainViewStoragePriceOracle`: a profile address gives that address and `configured`; no profile address and a check-3 result with an address gives that address and `read-at-start`; neither gives `null` for both fields.
 - `TestChainViewNoRPC`: the view built over a backend whose every chain method fails the test, apart from `AverageBlockTime`, `WindowBlockTime`, `ActiveIndex` and `Len`, returns its `ChainInfo`.
 - `TestChainViewNoSecrets`: a failover backend over two endpoints whose URLs carry a user, a password, a host, a path and a query; the JSON of the response contains none of those strings.
 - `TestStartCheckReportConcurrent`: the view reads the report while `NewBee`'s code path adds to it; run with `-race`.
@@ -356,6 +370,10 @@ Written before the code. Each test below fails on `origin/main`: the API tests b
 - `TestPhaseOffsetsExported`, `TestSamplingBudgetBlocksExported`: equal the unexported functions for L = 32, 76, 150, 152.
 
 **`pkg/transaction/failover`:** `TestActiveIndex`: 0 at start; 1 after `advance`; back to 0 after `Recover` moves back.
+
+**`pkg/chaincheck`:**
+- `TestStartOnOutcome`: `Start` with an `OnOutcome` recorder over a backend where check 9 passes, a check-2 read fails and check 3 disagrees; the recorder gets `fee-model passed`, `contracts not-read` and `contract-links refused`, in the order they run, each before `Start` returns. A warn-only run of another redistribution version calls the recorder for nothing.
+- `TestStartKeepsStoragePriceOracle`: `Redistribution.OracleContract()` answers an address; `Result.StoragePriceOracle` is that address. When the read fails it is nil. With `StoragePriceOracle` configured and a different answer, the check refuses as today and the result holds the address that was read.
 
 **`pkg/chainprofile`:** `TestABINames`: v0.9.4 and v0.9.5 of mainnet and the Sepolia v0.9.3-rc5 and v0.9.5-rc1 ABIs give the names of `profile.go:51-52`; another ABI gives `unnamed`.
 
@@ -383,6 +401,12 @@ Written before the code. Each test below fails on `origin/main`: the API tests b
 | M16 | `StepBackState` returns `confirmed` for `stepUnconfirmed` | `TestBlockOrderStepBackState` |
 | M17 | The report's mutex is removed | `TestStartCheckReportConcurrent` under `-race` |
 | M18 | `ActiveIndex` returns `b.active` before the move in `advance` | `TestActiveIndex` |
+| M19 | `OnOutcome` called only once at the end of `Start` instead of from `run.set` | `TestStartOnOutcome` (outcomes in order, before `Start` returns) |
+| M20 | `OnOutcome` called in the warn-only runs too | `TestStartOnOutcome` |
+| M21 | `links` does not set `Result.StoragePriceOracle` | `TestStartKeepsStoragePriceOracle`, `TestChainViewStoragePriceOracle` |
+| M22 | `SetChainInfo` moved back after the start checks (`node.go:1094`) | `TestChainViewChecksFillAsTheyRun` through a `pkg/node` test that reads the view while a start check blocks; and run R9 |
+| M23 | The report lets an outcome move down (last write wins) | `TestChainViewChecksFillAsTheyRun` |
+| M24 | `startCheckReport.overlay` keeps dropping `OverlayDisagrees` | `TestChainViewChecksFillAsTheyRun` |
 
 ## Measurement
 
@@ -402,6 +426,7 @@ All runs are on the local test chain (`docs/agent-playbooks/local-test-chain.md`
 | R6 | As R5 but with the explicit `block-time: 2` | as R5 | `inUseSeconds` and `lotteryStepSeconds` stay 2 and `source` stays `explicit` while `spanSeconds` and `windowSeconds` move to 1 |
 | R7 | `fault save`, then `fault stepback` | `bee_storageincentives_block_order_errors_total`, `bee_chain_check_failures_total{check="block-continuity"}`, the log | `blockOrder.stepBack` `unconfirmed` then `confirmed`, back to `none` once heads pass the record; `highestHead` equals the record in the log; `checks.failures.block-continuity` equals the metric |
 | R8 | During R1, 10 requests a second for 60 s, then 60 s without requests | `bee_eth_backend_total_rpc_calls` (one RPC endpoint per node, so the wrapped backend's metrics are registered) | no difference between the two minutes beyond the variation of the node's own calls. This is an observation, not proof; the proof is `TestChainGetNoRPC` and `TestChainViewNoRPC` |
+| R9 | A refused start with an owed reveal: a node commits in round r, is stopped, and is restarted in the reveal phase of round r with a `chain-profile` file whose PostageStamp address has no code, so check 2 refuses after the API server has started. `GET /chain` is polled every second from the start | the log (`chain check contracts: ...` and the reveal wait), `faults.log`, the reveal transaction in the blocks | while the checks run, `checks.startComplete` false and outcomes filling in; whether the API answers at all after the refusal, during the reveal wait. The code predicts it does not (section 2: the `api` shutdown step runs before `waitReveal`). If it does not, that is recorded as the result: during the wait the endpoint is not reachable and the log stays the source of the refusal. The owed reveal must still be mined, as today |
 
 After the merge, one read on the `bench-1` testnet node (Sepolia) is compared with its `/redistributionstate`, `/metrics` and log, to show the endpoint on a real chain with the Sepolia version list (switch at 81023). No values from it go into the repository that rule 10 forbids; contract addresses are public and compiled in.
 
@@ -427,7 +452,7 @@ A new API endpoint is a difference from Bee (rule 13). The implementation's pull
 
 | Endpoint | What it does | In wasp | Record |
 |---|---|---|---|
-| `GET /chain` | Reports, from memory and without an RPC call, the chain the node believes it is on: chain and network ID, the chain profile and its source, the block time in use with its source (explicit, measured, fallback) and the measured span and window values, the round length with its source and last confirmation, the phase offsets and the sampling budget, the redistribution contract versions with the active one and the next switch round, the staking and postage contracts, the postage confirmation depth, the start checks' outcomes and failure counts, and the highest head with the step-back state. In the technical debug group; 503 until the start checks have passed. API version 8.6.0. | `main` | [#916](https://github.com/crtahlin/wasp/issues/916) ([spec](experiments/chain-state-api/spec.md)) |
+| `GET /chain` | Reports, from memory and without an RPC call, the chain the node believes it is on: chain and network ID, the chain profile and its source, the block time in use with its source (explicit, measured, fallback) and the measured span and window values, the round length with its source and last confirmation, the phase offsets and the sampling budget, the redistribution contract versions with the active one and the next switch round, the staking and postage contracts, the postage confirmation depth, the start checks' outcomes and failure counts, and the highest head with the step-back state. In the technical debug group, root path only; it answers from the start of the API server, before the start checks, and fills in each start check's outcome as it runs. API version 8.6.0. | `main` | [#916](https://github.com/crtahlin/wasp/issues/916) ([spec](experiments/chain-state-api/spec.md)) |
 
 The sentence before that table, which says which route group each added endpoint sits in, gains `/chain` in the technical debug group. The two lines at the top of the file are refreshed as rule 13 says, with the merge of #916 named.
 
@@ -438,14 +463,5 @@ The sentence before that table, which says which route group each added endpoint
 - The row on `bee_eth_backend_average_block_time_seconds` says that the metric is the window value, that it shows the configured value while nothing is measured, and that it is missing with more than one RPC endpoint; `GET /chain` `blockTime` replaces it for that check.
 - The row on `bee_chain_check_failures_total` points to `checks.failures`, which has the same numbers.
 - Part 1, "After the switch", uses `GET /chain` for its checks of the block time and the round length.
-
-## Open questions
-
-1. **Metrics and the fallback log line of issue items 2 and 3.** This spec leaves them out (section 6). Are they still wanted once the endpoint exists, for example to alert on `blockTime.source` being `fallback`? If yes, they become a separate issue with its own spec. That would be a behaviour change (a new log line) and new permanent metric names.
-2. **`lottery.round` from the state store.** It costs one local state-store read per request, as `/redistributionstate` does. An in-memory accessor on the redistribution state would avoid it, at the cost of one more method there. Acceptable as specified, or should the accessor be added?
-3. **Nonce floor.** Left out (section 6). Should a later change add the floor and whether the active RPC endpoint is below it, for the runbook's step after a chain reset?
-4. **The storage-incentive price oracle address** that check 3 reads at start is not kept, so the endpoint shows `null` when the profile does not set it. Keeping the read address would need the check to store it. Worth a change to `pkg/chaincheck`, or is the configured value enough?
-5. **Root path only.** `/chain` follows `/chainstate` and is not under `/v1`. If clients expect `/v1/chain`, it can be mounted on both, as the business debug group does; that would be the first technical debug route under `/v1`.
-6. **A refused start.** Setting the view before the start checks of `node.go:1083-1094`, with `checks.startComplete` false, would let an operator read which check refused during the reveal wait of a refused start. This spec sets it after them, because before them the contract lists and the round tracker are known but the check results are not. Is the earlier point worth the extra state (a view that is set and then filled)?
 
 Generated with help of AI.
