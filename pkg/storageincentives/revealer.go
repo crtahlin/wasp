@@ -1208,6 +1208,7 @@ func (r *Revealer) revealed(ctx context.Context, round uint64, txHash common.Has
 	if txHash != (common.Hash{}) {
 		// zero for a reveal the contract reports as done (AlreadyRevealed)
 		r.state.AddFee(ctx, txHash)
+		r.state.RecordGas(ctx, GasReveal, round, txHash)
 	}
 	if _, ok := r.startupRounds[round]; ok {
 		r.state.countStop(0, 0, 1)

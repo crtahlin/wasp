@@ -148,6 +148,12 @@ type testServerOptions struct {
 	ChequebookDisabled          bool
 	SwapDisabled                bool
 	Erc20ServiceNil             bool
+
+	// RedistributionGasReader, when set, turns on the agent state's gas
+	// records on chain 100 (#910); RedistributionAgentOpts are passed to
+	// the agent.
+	RedistributionGasReader storageincentives.ReceiptReader
+	RedistributionAgentOpts []storageincentives.AgentOption
 }
 
 // newTestServer returns an http client and, when o.WsPath is set, a websocket
@@ -253,7 +259,7 @@ func newTestServer(t *testing.T, o testServerOptions) (*http.Client, *websocket.
 
 	if !o.RedistributionAgentDisabled {
 		if o.RedistributionAgent == nil {
-			o.RedistributionAgent, _ = createRedistributionAgentService(t, o.Overlay, o.StateStorer, erc20, transaction, backend, o.BatchStore)
+			o.RedistributionAgent, _ = createRedistributionAgentService(t, o.Overlay, o.StateStorer, erc20, transaction, backend, o.BatchStore, o.RedistributionGasReader, o.RedistributionAgentOpts...)
 			s.SetRedistributionAgent(o.RedistributionAgent)
 		}
 		testutil.CleanupCloser(t, o.RedistributionAgent)
@@ -710,6 +716,8 @@ func createRedistributionAgentService(
 	tranService transaction.Service,
 	backend storageincentives.ChainBackend,
 	chainStateGetter postage.ChainStateGetter,
+	gasReader storageincentives.ReceiptReader,
+	opts ...storageincentives.AgentOption,
 ) (*storageincentives.Agent, error) {
 	t.Helper()
 
@@ -726,6 +734,9 @@ func createRedistributionAgentService(
 	state, err := storageincentives.NewRedistributionState(log.Noop, common.Address{}, storer, erc20Service, tranService)
 	if err != nil {
 		return nil, err
+	}
+	if gasReader != nil {
+		state.UseGasRecords(100, gasReader)
 	}
 	blockTime := func() time.Duration { return time.Millisecond * 10 }
 	revealer := storageincentives.NewRevealer(state, contract, tranService, revealBackend{backend}, blockTime, blocksPerRound, log.Noop)
@@ -745,6 +756,7 @@ func createRedistributionAgentService(
 		&mockHealth{},
 		log.Noop,
 		"classic", // reserve-proof-mode (#273); classic is the default
+		opts...,
 	)
 }
 

@@ -37,6 +37,21 @@ type redistributionStatusResponse struct {
 	Enabled                   bool           `json:"enabled"`
 	HasCommittedThisRound     bool           `json:"hasCommittedThisRound"`
 	HasRevealedThisRound      bool           `json:"hasRevealedThisRound"`
+	FundsCheckGas             fundsCheckGas  `json:"fundsCheckGas"`
+}
+
+// fundsCheckGas is what the funds check reads from the node's recorded
+// gas (#910): the highest gas used of the last five commits, reveals and
+// claims (0 with none), their sum per round with 250,000 for a kind with
+// none, the rounds the requirement covers, and whether
+// fees.funds-check.gas-from-receipts is on.
+type fundsCheckGas struct {
+	Active   bool   `json:"active"`
+	Commit   uint64 `json:"commit"`
+	Reveal   uint64 `json:"reveal"`
+	Claim    uint64 `json:"claim"`
+	PerRound uint64 `json:"perRound"`
+	Rounds   uint64 `json:"rounds"`
 }
 
 type redistributionToggleRequest struct {
@@ -72,6 +87,7 @@ func (s *Service) redistributionStatusHandler(w http.ResponseWriter, r *http.Req
 	}
 
 	revealPending, safeToRestartAfterBlock := s.redistributionAgent.RevealPending()
+	gas := s.redistributionAgent.FundsCheckGas()
 
 	rd := status.RoundData[status.Round]
 	jsonhttp.OK(w, redistributionStatusResponse{
@@ -98,6 +114,14 @@ func (s *Service) redistributionStatusHandler(w http.ResponseWriter, r *http.Req
 		Enabled:                   s.redistributionAgent.IsEnabled(),
 		HasCommittedThisRound:     rd.CommitKey != nil,
 		HasRevealedThisRound:      rd.HasRevealed,
+		FundsCheckGas: fundsCheckGas{
+			Active:   gas.Active,
+			Commit:   gas.Commit,
+			Reveal:   gas.Reveal,
+			Claim:    gas.Claim,
+			PerRound: gas.PerRound,
+			Rounds:   gas.Rounds,
+		},
 	})
 }
 

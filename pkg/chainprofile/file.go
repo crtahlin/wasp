@@ -140,9 +140,14 @@ type rawGas struct {
 	Fallback *uint64 `yaml:"fallback"`
 }
 
+type rawFundsCheck struct {
+	GasFromReceipts *bool `yaml:"gas-from-receipts"`
+}
+
 type rawFees struct {
-	MinimumTip *string `yaml:"minimum-tip"`
-	Gas        *rawGas `yaml:"gas"`
+	MinimumTip *string        `yaml:"minimum-tip"`
+	Gas        *rawGas        `yaml:"gas"`
+	FundsCheck *rawFundsCheck `yaml:"funds-check"`
 }
 
 // readFile reads and parses a profile file into its raw form. Unknown keys
@@ -416,6 +421,9 @@ func fromFile(path string) (Profile, []error) {
 		}
 		if f.Gas != nil {
 			setU64(&p.Fees.GasFallback, f.Gas.Fallback)
+		}
+		if fc := f.FundsCheck; fc != nil && fc.GasFromReceipts != nil {
+			p.Fees.FundsCheckGasFromReceipts = *fc.GasFromReceipts
 		}
 	}
 

@@ -57,6 +57,12 @@ type RedistributionState struct {
 	// are read from: the main state, for the join-early drain's state
 	// (#1008).
 	clock *RedistributionState
+
+	// The gas records of the funds check (#910), guarded by mtx. gasReader
+	// is nil until UseGasRecords, and then nothing is recorded.
+	gas        gasRecords
+	gasReader  ReceiptReader
+	gasTimeout time.Duration
 }
 
 // Status provide internal status of the nodes in the redistribution game
