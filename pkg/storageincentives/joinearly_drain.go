@@ -59,7 +59,7 @@ func StartJoinEarlyDrain(in JoinEarlyDrainInputs) (rv *Revealer, refusal, err er
 			continue
 		}
 		if r.ChainID != nil && *r.ChainID != in.ChainID {
-			last := LastRevealBlock(r.Round, in.RoundLength)
+			last := LastRevealBlock(r.Round, r.Length)
 			return nil, fmt.Errorf("join-early: a reveal is owed on chain %d for round %d and must be mined by block %d, but the blockchain rpc endpoint is on chain %d; point the node at chain %d before then",
 				*r.ChainID, r.Round, last, in.ChainID, *r.ChainID), nil
 		}
@@ -276,7 +276,7 @@ func unconfirmedPast(store storage.StateStorer, in JoinEarlyDrainInputs, live []
 		otherChain bool
 	)
 	for _, r := range dropped {
-		if ok && head > LastRevealBlock(r.Round, in.RoundLength) {
+		if ok && head > LastRevealBlock(r.Round, r.Length) {
 			continue
 		}
 		if r.ChainID != nil && *r.ChainID != in.ChainID {

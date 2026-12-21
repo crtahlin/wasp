@@ -92,8 +92,8 @@ func TestBlockOrderStepBackThreshold(t *testing.T) {
 			t.Fatalf("record %d %v, want 10000", rec, ok)
 		}
 		observeHeads(b, clock, 10_000-tc.step)
-		if b.SteppedBack() != tc.stepBack || b.MayPlay(70) == tc.stepBack {
-			t.Fatalf("step %d: stepped back %v, may play %v", tc.step, b.SteppedBack(), b.MayPlay(70))
+		if b.SteppedBack() != tc.stepBack || b.MayPlay(0, 70) == tc.stepBack {
+			t.Fatalf("step %d: stepped back %v, may play %v", tc.step, b.SteppedBack(), b.MayPlay(0, 70))
 		}
 		if want := map[bool]float64{true: 1}[tc.stepBack]; errorsCount(t, b) != want {
 			t.Fatalf("step %d: %v errors counted, want %v", tc.step, errorsCount(t, b), want)
@@ -120,8 +120,8 @@ func TestBlockOrderStepBackConfirmation(t *testing.T) {
 		if b.SteppedBack() {
 			t.Fatal("still stepped back after a head within the record")
 		}
-		if b.MayPlay(100) || !b.MayPlay(101) {
-			t.Fatalf("may play round 100 %v, round 101 %v; want only the next round", b.MayPlay(100), b.MayPlay(101))
+		if b.MayPlay(0, 100) || !b.MayPlay(0, 101) {
+			t.Fatalf("may play round 100 %v, round 101 %v; want only the next round", b.MayPlay(0, 100), b.MayPlay(0, 101))
 		}
 		if errorsCount(t, b) != 1 || hooks != 1 {
 			t.Fatalf("%v errors, %d hooks", errorsCount(t, b), hooks)
@@ -144,8 +144,8 @@ func TestBlockOrderStepBackConfirmation(t *testing.T) {
 		if b.SteppedBack() {
 			t.Fatal("an unconfirmed step back did not end at a head within 64 blocks of the record")
 		}
-		if b.MayPlay(99) || !b.MayPlay(100) {
-			t.Fatalf("may play round 99 %v, round 100 %v; want only round 99 skipped", b.MayPlay(99), b.MayPlay(100))
+		if b.MayPlay(0, 99) || !b.MayPlay(0, 100) {
+			t.Fatalf("may play round 99 %v, round 100 %v; want only round 99 skipped", b.MayPlay(0, 99), b.MayPlay(0, 100))
 		}
 	})
 
@@ -164,12 +164,12 @@ func TestBlockOrderStepBackConfirmation(t *testing.T) {
 		observeHeads(b, clock, 15_200, 15_205) // record 15,200
 		observeHeads(b, clock, 15_100, 15_110) // step back, confirmed
 		observeHeads(b, clock, 15_190)         // within 64, below the record
-		if !b.SteppedBack() || b.MayPlay(200) {
+		if !b.SteppedBack() || b.MayPlay(0, 200) {
 			t.Fatal("a confirmed step back ended before a head reached the record")
 		}
 		observeHeads(b, clock, 15_200) // at the record: round 100
-		if b.SteppedBack() || b.MayPlay(100) || !b.MayPlay(101) {
-			t.Fatalf("stepped back %v, round 100 %v, round 101 %v", b.SteppedBack(), b.MayPlay(100), b.MayPlay(101))
+		if b.SteppedBack() || b.MayPlay(0, 100) || !b.MayPlay(0, 101) {
+			t.Fatalf("stepped back %v, round 100 %v, round 101 %v", b.SteppedBack(), b.MayPlay(0, 100), b.MayPlay(0, 101))
 		}
 		if errorsCount(t, b) != 1 || hooks != 1 {
 			t.Fatalf("%v errors, %d hooks", errorsCount(t, b), hooks)
@@ -192,7 +192,7 @@ func TestBlockOrderRecordOnlyFromConfirmedHead(t *testing.T) {
 		t.Fatalf("record %d after a single far-ahead head, want 10005", rec)
 	}
 	observeHeads(b, clock, 10_020, 10_025)
-	if b.SteppedBack() || !b.MayPlay(66) || errorsCount(t, b) != 0 {
+	if b.SteppedBack() || !b.MayPlay(0, 66) || errorsCount(t, b) != 0 {
 		t.Fatal("correct heads after a far-ahead one count as a step back")
 	}
 	if rec, _ := b.Highest(); rec != 10_020 {
@@ -272,7 +272,7 @@ func TestBlockOrderForwardJump(t *testing.T) {
 	if jumps(b) != 1 {
 		t.Fatalf("%v jumps, want 1", jumps(b))
 	}
-	if b.SteppedBack() || !b.MayPlay(1_000) {
+	if b.SteppedBack() || !b.MayPlay(0, 1_000) {
 		t.Fatal("a forward jump changed play")
 	}
 
@@ -300,7 +300,7 @@ func TestInertBlockOrder(t *testing.T) {
 	b.Observe(10_000)
 	b.Observe(10_005)
 	b.Observe(1)
-	if b.SteppedBack() || !b.MayPlay(0) {
+	if b.SteppedBack() || !b.MayPlay(0, 0) {
 		t.Fatal("an inert check stopped play")
 	}
 	if _, ok := b.Highest(); ok {

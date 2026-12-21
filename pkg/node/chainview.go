@@ -197,7 +197,7 @@ func (v *chainView) round(inUse time.Duration) *api.ChainRound {
 	if m, ok := v.rounds.LastMismatchRound(); ok {
 		r.LastMismatchRound = u64Ptr(m)
 	}
-	if l := v.rounds.Length(); l != 0 {
+	if l := v.lengthInUse(); l != 0 {
 		r.Length = u64Ptr(l)
 		revealStart, claimStart := storageincentives.PhaseOffsets(l)
 		r.RevealStartOffset, r.ClaimStartOffset = u64Ptr(revealStart), u64Ptr(claimStart)
@@ -209,17 +209,43 @@ func (v *chainView) round(inUse time.Duration) *api.ChainRound {
 	return r
 }
 
+// lengthInUse is the round length of the epoch of the lottery's last
+// block (#1026); epoch 0's, 0 while not known, before the lottery has a
+// block.
+func (v *chainView) lengthInUse() uint64 {
+	sched := v.rounds.Schedule()
+	if ref := v.lottery.Load(); ref != nil {
+		if st, err := ref.status.Status(); err == nil && st != nil {
+			if e, _, ok := sched.At(st.Block); ok {
+				return sched.Length(e)
+			}
+		}
+	}
+	return sched.Length(0)
+}
+
 func (v *chainView) lotteryInfo() *api.ChainLottery {
 	l := &api.ChainLottery{}
+	var block uint64
 	if ref := v.lottery.Load(); ref != nil {
 		if st, err := ref.status.Status(); err == nil && st != nil {
 			l.Round = u64Ptr(st.Round)
+			block = st.Block
 		}
 	}
 	if versions := v.chainCfg.RedistributionVersions; l.Round != nil && len(versions) > 0 {
+		// the version of the round of the last block, under the round
+		// schedule; a round number alone is ambiguous once it falls
+		// (#1026)
 		i := config.VersionIndex(versions, *l.Round)
+		if sched := v.rounds.Schedule(); sched.Epochs() > 1 {
+			if e, r, ok := sched.At(block); ok {
+				i = config.VersionIndexIn(versions, e, r)
+			}
+		}
 		l.ActiveRedistributionVersion = &i
-		if i+1 < len(versions) {
+		// a version that starts a new round length has no switch round
+		if i+1 < len(versions) && versions[i+1].FromBlock == 0 {
 			l.NextSwitchRound = u64Ptr(versions[i+1].FromRound)
 		}
 	}

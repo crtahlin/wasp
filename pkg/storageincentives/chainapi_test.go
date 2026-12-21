@@ -24,19 +24,19 @@ func TestRoundTrackerLastMismatchRound(t *testing.T) {
 		if r, ok := tr.LastMismatchRound(); ok {
 			t.Fatalf("a mismatch round %d before any disagreement", r)
 		}
-		tr.Pin(t.Context(), 1000)
+		tr.Pin(t.Context(), 0, 1000)
 		if r, ok := tr.LastMismatchRound(); !ok || r != 1000 {
 			t.Fatalf("last mismatch round %d %v, want 1000", r, ok)
 		}
-		if tr.Stopped() || tr.MayPlay(1000) || !tr.MayPlay(1001) {
-			t.Fatalf("after one disagreement: stopped %v, may play 1000 %v, 1001 %v", tr.Stopped(), tr.MayPlay(1000), tr.MayPlay(1001))
+		if tr.Stopped() || tr.MayPlay(0, 1000) || !tr.MayPlay(0, 1001) {
+			t.Fatalf("after one disagreement: stopped %v, may play 1000 %v, 1001 %v", tr.Stopped(), tr.MayPlay(0, 1000), tr.MayPlay(0, 1001))
 		}
 		f.setHead(1002*152 + 2)
-		tr.Pin(t.Context(), 1002)
+		tr.Pin(t.Context(), 0, 1002)
 		if r, ok := tr.LastMismatchRound(); !ok || r != 1002 {
 			t.Fatalf("last mismatch round %d %v, want 1002", r, ok)
 		}
-		if !tr.Stopped() || tr.MayPlay(1003) {
+		if !tr.Stopped() || tr.MayPlay(0, 1003) {
 			t.Fatal("the confirmed disagreement did not stop play")
 		}
 	})
@@ -46,7 +46,7 @@ func TestRoundTrackerLastMismatchRound(t *testing.T) {
 		f := &fakeContracts{length: 76}
 		tr := newTracker(f, RoundTrackerOptions{Auto: true, Validate: func(l uint64) error { return ValidateRoundCounts(l, 5, 20) }})
 		learn(t, tr, f, 745, 845)
-		if !tr.Stopped() || tr.MayPlay(11) || tr.Length() != 0 {
+		if !tr.Stopped() || tr.MayPlay(0, 11) || tr.Length() != 0 {
 			t.Fatalf("stopped %v, length %d", tr.Stopped(), tr.Length())
 		}
 		// the second pin, round 11 at block 836, gave the refused length

@@ -272,6 +272,18 @@ func validateVersions(p Profile) []error {
 	if abi, ok := RedistributionABI(c.ABI); ok && len(list) > 1 && abi != list[0].ABI {
 		errs = append(errs, fmt.Errorf("contracts.abi: %q applies only to a one-entry redistribution list; the list on chain %d has later versions, and its version 0 uses %s", c.ABI, p.ChainID, redistributionABIName(list[0].ABI)))
 	}
+	// an entry that starts a new round length must fit both lengths
+	// (rule V4); with auto, epoch 0's length is checked when it is
+	// learned
+	var l0 uint64
+	if !p.StorageIncentives.Auto {
+		l0 = p.StorageIncentives.BlocksPerRound
+	}
+	if len(c.RedistributionVersions) > 0 && config.ValidateContractVersions(c.RedistributionVersions) == nil {
+		if _, err := config.ScheduleOf(l0, c.RedistributionVersions); err != nil {
+			errs = append(errs, fmt.Errorf("contracts.redistribution.versions: %w", err))
+		}
+	}
 	return errs
 }
 

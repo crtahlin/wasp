@@ -16,6 +16,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethersphere/bee/v2/pkg/config"
 	"github.com/ethersphere/bee/v2/pkg/log"
 	"github.com/ethersphere/bee/v2/pkg/storageincentives/redistribution"
 	"github.com/ethersphere/bee/v2/pkg/transaction"
@@ -128,9 +129,13 @@ type Revealer struct {
 	// the revealer runs.
 	stepBlockTime func() time.Duration
 	// roundLength is the round length in use: fixed, or a round
-	// tracker's (UseRoundTracker), 0 while auto has not learned one.
+	// tracker's (UseRoundTracker), 0 while auto has not learned one. With
+	// more than one round length it is epoch 0's (#1026).
 	roundLength func() uint64
-	logger      log.Logger
+	// schedule is the round schedule in use: one epoch of the fixed
+	// length, or a round tracker's (#1026).
+	schedule func() config.Schedule
+	logger   log.Logger
 
 	// cancelAtRemaining is storage-incentives.reveal-guard.cancel-at-
 	// remaining-blocks. Set before the revealer runs.
@@ -234,6 +239,7 @@ func NewRevealer(
 		backend:           backend,
 		blockTime:         blockTime,
 		roundLength:       func() uint64 { return fixed },
+		schedule:          func() config.Schedule { return config.OneEpoch(fixed) },
 		cancelAtRemaining: DefaultCancelAtRemainingBlocks,
 		logger:            logger.WithName(loggerName).Register(),
 		inProgress:        make(map[uint64]struct{}),
@@ -271,6 +277,7 @@ func NewRevealer(
 func (r *Revealer) NewSibling(state *RedistributionState, contract redistribution.Contract, logger log.Logger) *Revealer {
 	s := NewRevealer(state, redistribution.Single(contract), r.txService, r.backend, r.blockTime, 0, logger)
 	s.roundLength = r.roundLength
+	s.schedule = r.schedule
 	s.stepBlockTime = r.stepBlockTime
 	s.startupLength = r.startupLength
 	s.cancelAtRemaining = r.cancelAtRemaining
@@ -312,9 +319,20 @@ func (r *Revealer) roundAddress(round uint64) common.Address {
 		return cs.RedistributionAddress
 	}
 	if confirmed {
-		return r.contracts.AddressForRound(round)
+		return r.contracts.AddressForRoundIn(r.storedEpoch(round), round)
 	}
 	return r.contracts.Version0()
+}
+
+// storedEpoch is the epoch of a stored round: 0 without a RoundLength,
+// otherwise the epoch its first block is in (#1026).
+func (r *Revealer) storedEpoch(round uint64) int {
+	l := r.state.roundLength(round)
+	if l == 0 {
+		return 0
+	}
+	e, _, _ := r.schedule().At(round * l)
+	return e
 }
 
 // revealContract is the contract the round's reveal goes to: the
@@ -395,10 +413,11 @@ func (r *Revealer) CommittingWith() ChainState {
 	return r.chain
 }
 
-// UseRoundTracker makes the revealer take the round length from the
-// tracker, the one the agent plays with.
+// UseRoundTracker makes the revealer take the round length and the round
+// schedule from the tracker, the ones the agent plays with.
 func (r *Revealer) UseRoundTracker(t *RoundTracker) {
 	r.roundLength = t.Length
+	r.schedule = t.Schedule
 }
 
 // UseBlockOrder makes the revealer and the agent follow the block order
@@ -461,10 +480,14 @@ func (r *Revealer) OwedAtStart() (round, lastBlock uint64, ok bool) {
 	return round, cs - 1, true
 }
 
-// length returns the round length of a round: the startup length for a
-// round committed before this start, the length in use otherwise, 0 when
-// auto has not learned one.
+// length returns the round length of a round: the length stored with a
+// round of an epoch other than 0 (#1026); for a round of epoch 0 the
+// startup length when it was committed before this start, epoch 0's
+// length in use otherwise, 0 when auto has not learned one.
 func (r *Revealer) length(round uint64) uint64 {
+	if l := r.state.roundLength(round); l != 0 {
+		return l
+	}
 	cur := r.roundLength()
 	if r.startupLength != 0 && r.startupLength != cur {
 		if _, ok := r.startupRounds[round]; ok {
@@ -475,20 +498,24 @@ func (r *Revealer) length(round uint64) uint64 {
 }
 
 // roundAt returns the round a block is in: a startup round under its own
-// length while its reveal phase can still be open, otherwise the round
-// under the length in use. false: no length is known for the block.
+// length while its reveal phase can still be open, otherwise the round of
+// the round schedule in use (#1026). false: no length is known for the
+// block.
 func (r *Revealer) roundAt(block uint64) (uint64, bool) {
 	cur := r.roundLength()
 	if r.startupLength != 0 && r.startupLength != cur {
 		sr := block / r.startupLength
-		if _, ok := r.startupRounds[sr]; ok && block < r.claimStart(sr) {
+		if _, ok := r.startupRounds[sr]; ok && r.state.roundLength(sr) == 0 && block < r.claimStart(sr) {
 			return sr, true
 		}
 	}
-	if cur == 0 {
-		return 0, false
-	}
-	return block / cur, true
+	_, round, ok := r.schedule().At(block)
+	return round, ok
+}
+
+// firstBlock is the first block of a round, with its own length.
+func (r *Revealer) firstBlock(round uint64) uint64 {
+	return round * r.length(round)
 }
 
 // revealStart is the first block of a round's reveal phase.
@@ -516,18 +543,20 @@ func (r *Revealer) claimEnd(round uint64) uint64 {
 	return (round + 1) * r.length(round)
 }
 
-// recordChain persists the chain state before a commit of round when it
-// differs from what is stored, with the address of the contract that
-// commit goes to (#947), so the record names the newest commit's
-// contract. The caller holds commitGate. Without a chain set
+// recordChain persists the chain state before a commit of round of the
+// epoch when it differs from what is stored, with the address of the
+// contract that commit goes to (#947), so the record names the newest
+// commit's contract. The caller holds commitGate. Without a chain set
 // (SetChain) there is nothing to record; with one and no round length
 // (auto, not learned) the commit is refused. An entry that cannot be read
-// counts as none and is overwritten, as the node ignored it at start.
-func (r *Revealer) recordChain(round uint64) error {
+// counts as none and is overwritten, as the node ignored it at start. The
+// record's round length stays epoch 0's: a round of a later epoch is
+// stored with its own (#1026).
+func (r *Revealer) recordChain(epoch int, round uint64) error {
 	if !r.chainSet {
 		return nil
 	}
-	if addr := r.contracts.AddressForRound(round); addr != (common.Address{}) {
+	if addr := r.contracts.AddressForRoundIn(epoch, round); addr != (common.Address{}) {
 		r.chain.RedistributionAddress = addr
 	}
 	if r.chain.RoundLength == 0 {
@@ -556,13 +585,24 @@ func (r *Revealer) recordChain(round uint64) error {
 // beginCommit stores the commit key, with the anchor of the sample the
 // commit is made with (#933), before the commit is sent and marks the
 // round's commit in progress, unless the node is stopping or the round
-// already has a key.
+// already has a key. It commits a round of epoch 0.
 func (r *Revealer) beginCommit(round uint64, key, anchor []byte) error {
+	return r.beginCommitIn(0, round, r.roundLength(), key, anchor)
+}
+
+// beginCommitIn is beginCommit for round of the epoch, of length l, whose
+// length is stored with its key for an epoch other than 0 (#1026). A
+// round number held by a round of another epoch with a key is refused
+// (errRoundCollision).
+func (r *Revealer) beginCommitIn(epoch int, round, l uint64, key, anchor []byte) error {
 	r.commitGate.Lock()
 	defer r.commitGate.Unlock()
 
 	if r.shuttingDown {
 		return errCommitRefused
+	}
+	if r.state.collides(epoch, round, l) {
+		return errRoundCollision
 	}
 	if _, exists := r.state.CommitKey(round); exists {
 		return errAlreadyCommitted
@@ -570,10 +610,10 @@ func (r *Revealer) beginCommit(round uint64, key, anchor []byte) error {
 	// The round length, chain and contract are persisted before the commit
 	// key: a commit is made only when the early reveal after a restart will
 	// know what it was made with (spec section 5.3).
-	if err := r.recordChain(round); err != nil {
+	if err := r.recordChain(epoch, round); err != nil {
 		return fmt.Errorf("not committing: %w", err)
 	}
-	if err := r.state.setCommitKey(round, key, anchor); err != nil {
+	if err := r.state.setCommitKeyIn(epoch, round, l, key, anchor); err != nil {
 		return fmt.Errorf("storing commit key: %w", err)
 	}
 	r.inProgress[round] = struct{}{}
@@ -1030,25 +1070,29 @@ func (r *Revealer) lastChanceDue(round, block uint64, noneListed bool) bool {
 	return reverted && !used
 }
 
-// forgetRoundsBefore drops the per-round marks of earlier rounds.
+// forgetRoundsBefore drops the per-round marks of rounds that start
+// before round, compared by first block, since round numbers fall when the
+// round length rises (#1026).
 func (r *Revealer) forgetRoundsBefore(round uint64) {
+	first := r.firstBlock(round)
+	earlier := func(old uint64) bool { return r.firstBlock(old) < first }
 	for old := range r.lateCancelled {
-		if old < round {
+		if earlier(old) {
 			delete(r.lateCancelled, old)
 		}
 	}
 	for old := range r.estimateReverted {
-		if old < round {
+		if earlier(old) {
 			delete(r.estimateReverted, old)
 		}
 	}
 	for old := range r.lastChanceUsed {
-		if old < round {
+		if earlier(old) {
 			delete(r.lastChanceUsed, old)
 		}
 	}
 	for old := range r.revealRevertLog {
-		if old < round {
+		if earlier(old) {
 			delete(r.revealRevertLog, old)
 		}
 	}

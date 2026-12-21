@@ -27,7 +27,7 @@ func TestRoundChecksReportToSharedCounter(t *testing.T) {
 			f := &fakeContracts{length: 20, head: 21}
 			fails := chaincheck.NewFailures()
 			tr := newTracker(f, RoundTrackerOptions{Length: testBlocksPerRound, Failures: fails})
-			tr.PhaseSplit(t.Context(), 1, reveal)
+			tr.PhaseSplit(t.Context(), 0, 1, reveal)
 			if fails.Count(chaincheck.PhaseSplit) != 1 || fails.Count(chaincheck.RoundLength) != 0 || tr.mismatches(t) != 1 {
 				t.Fatalf("phase-split %v round-length %v mismatches %v", fails.Count(chaincheck.PhaseSplit), fails.Count(chaincheck.RoundLength), tr.mismatches(t))
 			}
@@ -39,7 +39,7 @@ func TestRoundChecksReportToSharedCounter(t *testing.T) {
 			f := &fakeContracts{length: 20, head: testBlocksPerRound + 3}
 			fails := chaincheck.NewFailures()
 			tr := newTracker(f, RoundTrackerOptions{Length: testBlocksPerRound, Failures: fails})
-			tr.Pin(t.Context(), 1)
+			tr.Pin(t.Context(), 0, 1)
 			if fails.Count(chaincheck.RoundLength) != 1 || fails.Count(chaincheck.PhaseSplit) != 0 {
 				t.Fatalf("round-length %v phase-split %v", fails.Count(chaincheck.RoundLength), fails.Count(chaincheck.PhaseSplit))
 			}

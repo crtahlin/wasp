@@ -17,11 +17,18 @@ import (
 // Contracts selects the redistribution contract a lottery call goes to
 // (wasp #947, the #945 spec, section 2). The names follow Bee v2.8.4.
 type Contracts interface {
-	// ForRound returns the contract of the round a call belongs to.
+	// ForRound returns the contract of the round of epoch 0 a call
+	// belongs to.
 	ForRound(round uint64) Contract
 	// AddressForRound returns the address of ForRound(round); zero for a
 	// Single set built without one.
 	AddressForRound(round uint64) common.Address
+	// ForRoundIn returns the contract of the round of the epoch of the
+	// round schedule (#1026): ForRound in epoch 0, the epoch's from-block
+	// version in a later one.
+	ForRoundIn(epoch int, round uint64) Contract
+	// AddressForRoundIn returns the address of ForRoundIn(epoch, round).
+	AddressForRoundIn(epoch int, round uint64) common.Address
 	// ForAddress returns the contract at addr: the listed version's own
 	// when addr is listed, otherwise one built for addr with version 0's
 	// ABI. It is how a reveal reaches the contract its commit went to.
@@ -49,11 +56,13 @@ func SingleAt(addr common.Address, c Contract) Contracts {
 	return &single{c: c, addr: addr}
 }
 
-func (s *single) ForRound(uint64) Contract              { return s.c }
-func (s *single) AddressForRound(uint64) common.Address { return s.addr }
-func (s *single) ForAddress(common.Address) Contract    { return s.c }
-func (s *single) Version0() common.Address              { return s.addr }
-func (s *single) Addresses() []common.Address           { return []common.Address{s.addr} }
+func (s *single) ForRound(uint64) Contract                     { return s.c }
+func (s *single) AddressForRound(uint64) common.Address        { return s.addr }
+func (s *single) ForRoundIn(int, uint64) Contract              { return s.c }
+func (s *single) AddressForRoundIn(int, uint64) common.Address { return s.addr }
+func (s *single) ForAddress(common.Address) Contract           { return s.c }
+func (s *single) Version0() common.Address                     { return s.addr }
+func (s *single) Addresses() []common.Address                  { return []common.Address{s.addr} }
 
 // Factory builds the contract for an address with an ABI; node.go binds
 // the overlay, owner, logger, transaction service and gas limit.
@@ -114,6 +123,16 @@ func (v *Versioned) AddressForRound(round uint64) common.Address {
 	return v.versions[v.index(round)].Address
 }
 
+// ForRoundIn implements Contracts.
+func (v *Versioned) ForRoundIn(epoch int, round uint64) Contract {
+	return v.contracts[config.VersionIndexIn(v.versions, epoch, round)]
+}
+
+// AddressForRoundIn implements Contracts.
+func (v *Versioned) AddressForRoundIn(epoch int, round uint64) common.Address {
+	return v.versions[config.VersionIndexIn(v.versions, epoch, round)].Address
+}
+
 // Version0 implements Contracts.
 func (v *Versioned) Version0() common.Address {
 	return v.versions[0].Address
@@ -171,7 +190,7 @@ func RoundReaderVersionsOf(cs Contracts) []RoundReaderVersion {
 func (v *Versioned) readerVersions() []RoundReaderVersion {
 	out := make([]RoundReaderVersion, len(v.versions))
 	for j, ver := range v.versions {
-		out[j] = RoundReaderVersion{Address: ver.Address, ABI: v.abis[j], FromRound: ver.FromRound}
+		out[j] = RoundReaderVersion{Address: ver.Address, ABI: v.abis[j], FromRound: ver.FromRound, FromBlock: ver.FromBlock}
 	}
 	return out
 }

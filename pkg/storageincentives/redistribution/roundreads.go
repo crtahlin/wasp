@@ -65,19 +65,24 @@ type RoundReader interface {
 var priceOracleABI = abiutil.MustParseABI(sio.MainnetPriceOracleABI)
 
 // RoundReaderVersion is one version of the Redistribution contract the
-// round reads go to (#947).
+// round reads go to (#947). FromBlock is set for a version that starts a
+// new round length (#1026).
 type RoundReaderVersion struct {
 	Address   common.Address
 	ABI       abi.ABI
 	FromRound uint64
+	FromBlock uint64
 }
 
 type roundReader struct {
 	txService transaction.Service
 	versions  []RoundReaderVersion
-	// roundOf is the round of a block: block / L with the round length in
-	// use; nil with one version.
-	roundOf func(block uint64) uint64
+	// versionAt is the index of the version that plays the round of a
+	// block under the round schedule in use; nil with one version.
+	versionAt func(block uint64) int
+	// pinned, when not negative, is the version every read goes to
+	// (ForVersion).
+	pinned int
 	// configured is contracts.storage-price-oracle, nil when not set.
 	configured *common.Address
 
@@ -96,28 +101,39 @@ func NewRoundReader(txService transaction.Service, address common.Address, redis
 	return NewVersionedRoundReader(txService, []RoundReaderVersion{{Address: address, ABI: redistributionABI}}, nil, oracle)
 }
 
-// NewVersionedRoundReader reads, at a block, from the version of the
-// round roundOf gives for that block (#947, the #945 spec, section 2,
-// "Round-structure reads"). versions are ordered by FromRound, starting
-// at 0. The PriceOracle is the configured oracle, or the one the
+// NewVersionedRoundReader reads, at a block, from the version versionAt
+// gives for that block: the version of the round the block is in under the
+// round schedule (#947, #1026; the #945 spec, section 2, "Round-structure
+// reads"). The PriceOracle is the configured oracle, or the one the
 // version's OracleContract() names, cached per version.
-func NewVersionedRoundReader(txService transaction.Service, versions []RoundReaderVersion, roundOf func(block uint64) uint64, oracle *common.Address) RoundReader {
-	return &roundReader{txService: txService, versions: versions, roundOf: roundOf, configured: oracle, oracles: make(map[int]common.Address)}
+func NewVersionedRoundReader(txService transaction.Service, versions []RoundReaderVersion, versionAt func(block uint64) int, oracle *common.Address) RoundReader {
+	return &roundReader{txService: txService, versions: versions, versionAt: versionAt, pinned: -1, configured: oracle, oracles: make(map[int]common.Address)}
+}
+
+// RoundReaderForVersion returns a reader that reads version i of r at
+// every block, whatever round the block is in: the reads of the next
+// epoch's contracts before that epoch starts (#1026). false when r is not
+// a versioned reader or has no version i.
+func RoundReaderForVersion(r RoundReader, i int) (RoundReader, bool) {
+	rr, ok := r.(*roundReader)
+	if !ok || i < 0 || i >= len(rr.versions) {
+		return nil, false
+	}
+	return &roundReader{txService: rr.txService, versions: rr.versions, pinned: i, configured: rr.configured, oracles: make(map[int]common.Address)}, true
 }
 
 // at is the index of the version that plays the round of block.
 func (r *roundReader) at(block uint64) int {
-	if len(r.versions) == 1 || r.roundOf == nil {
+	if r.pinned >= 0 {
+		return r.pinned
+	}
+	if len(r.versions) == 1 || r.versionAt == nil {
 		return 0
 	}
-	round := r.roundOf(block)
-	i := 0
-	for j := 1; j < len(r.versions); j++ {
-		if r.versions[j].FromRound <= round {
-			i = j
-		}
+	if i := r.versionAt(block); i >= 0 && i < len(r.versions) {
+		return i
 	}
-	return i
+	return 0
 }
 
 func (r *roundReader) call(ctx context.Context, to common.Address, data []byte, block uint64, elsewhere bool) ([]byte, error) {

@@ -49,7 +49,7 @@ func (a *Agent) ReplayCommit(ctx context.Context, round uint64) error {
 // ReplayClaim runs the agent's claim of round, with empty proofs, and its
 // replacements within the claim phase.
 func (a *Agent) ReplayClaim(ctx context.Context, round uint64) (common.Hash, error) {
-	return a.claim(ctx, a.contracts.ForRound(round), round, redistribution.ChunkInclusionProofs{})
+	return a.claim(ctx, a.contracts.ForRoundIn(a.epochOf(round), round), round, redistribution.ChunkInclusionProofs{})
 }
 
 // ReplayReveal stores a commit key for round and the sample of the round

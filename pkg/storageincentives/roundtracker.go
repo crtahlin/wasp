@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/ethersphere/bee/v2/pkg/chaincheck"
+	"github.com/ethersphere/bee/v2/pkg/config"
 	"github.com/ethersphere/bee/v2/pkg/log"
 	m "github.com/ethersphere/bee/v2/pkg/metrics"
 	"github.com/ethersphere/bee/v2/pkg/storageincentives/redistribution"
@@ -34,6 +35,15 @@ import (
 // claim for the rest of the run. A read that fails keeps today's
 // behaviour: the node plays on its length. L never changes while the node runs: a stated
 // L is fixed at start, and a learned one (auto) once two pins agree.
+//
+// A redistribution entry with from-block starts a new epoch with its own
+// stated length (#1026, the contract-set-switch spec, section 4.4). The
+// tracker keeps the round schedule of all epochs: Length is epoch 0's,
+// every check takes its block and its prediction from the schedule, and
+// the reads go to the contracts of the epoch of the block read. A round is
+// named by its epoch and its number, and the per-round state is kept by
+// the round's first block, because round numbers fall when the length
+// rises.
 
 // RoundSource says where the round length comes from (spec section 5.3).
 type RoundSource string
@@ -54,14 +64,25 @@ const (
 // (spec section 5.2).
 const readWindow = 64
 
+// preconfirmRounds is how many rounds before an epoch starts the tracker
+// reads that epoch's contracts (#1026, spec section 4.4).
+const preconfirmRounds = 4
+
 // ErrRoundStructure is returned by CheckAtStart when the contract's round
 // disagrees with the stated length twice.
 var ErrRoundStructure = errors.New("the contract's round structure disagrees with the configured round length")
 
 // RoundTrackerOptions configure a RoundTracker.
 type RoundTrackerOptions struct {
-	// Length is the stated round length; ignored with Auto.
+	// Length is the stated round length of epoch 0; ignored with Auto.
 	Length uint64
+	// Later are the epochs after epoch 0, each with its stated length
+	// (#1026); empty with one round length.
+	Later []config.Epoch
+	// EpochReader returns a reader of the given epoch's contracts at any
+	// block, for the reads before that epoch starts (#1026); nil, or a
+	// nil reader, reads nothing.
+	EpochReader func(epoch int) redistribution.RoundReader
 	// Auto learns the length from the contracts.
 	Auto bool
 	// Reader reads the contracts at explicit blocks; nil turns every
@@ -109,8 +130,11 @@ type RoundTracker struct {
 	logger  log.Logger
 	metrics roundMetrics
 
-	mu          sync.Mutex
-	length      uint64
+	mu     sync.Mutex
+	length uint64
+	// sched is the round schedule with epoch 0's length; rebuilt when
+	// that length is learned
+	sched       config.Schedule
 	source      RoundSource
 	confirmedAt uint64
 	stopped     bool
@@ -118,12 +142,16 @@ type RoundTracker struct {
 	// length that Validate refused; read only by LastMismatchRound (#916)
 	lastMismatch     uint64
 	haveLastMismatch bool
-	noPlay           map[uint64]struct{}
+	// noPlay, logged and split are keyed by the round's first block
+	noPlay map[uint64]struct{}
 	// lastDisagreed: the last check of each kind disagreed, and no other
 	// endpoint agreed; the next disagreement of that kind is confirmed.
 	lastDisagreed map[string]bool
 	logged        map[uint64]struct{}
 	split         map[uint64]map[PhaseType]splitResult
+	// epochStopped: a confirmed disagreement of an epoch's contracts read
+	// before it started; no commit and no claim in it (#1026)
+	epochStopped map[int]bool
 
 	// learning (auto, length unknown)
 	learnPrev struct {
@@ -156,11 +184,34 @@ func NewRoundTracker(o RoundTrackerOptions) *RoundTracker {
 		lastDisagreed: make(map[string]bool),
 		logged:        make(map[uint64]struct{}),
 		split:         make(map[uint64]map[PhaseType]splitResult),
+		epochStopped:  make(map[int]bool),
 	}
 	if !o.Auto {
 		t.length = o.Length
 	}
+	sched, err := t.scheduleOf(t.length)
+	if err != nil {
+		// the profile is checked at load (rule V4); a schedule refused
+		// here means no play rather than play on a wrong one
+		t.stopped = true
+		t.logger.Error(err, "the round schedule is not valid; not playing")
+		sched = config.OneEpoch(t.length)
+	}
+	t.sched = sched
 	return t
+}
+
+// scheduleOf is the schedule with epoch 0's length l and the later epochs.
+func (t *RoundTracker) scheduleOf(l uint64) (config.Schedule, error) {
+	return config.NewSchedule(append([]config.Epoch{{Length: l}}, t.o.Later...)...)
+}
+
+// Schedule is the round schedule in use: epoch 0's length, 0 while auto
+// has not learned it, and every later epoch's stated length.
+func (t *RoundTracker) Schedule() config.Schedule {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.sched
 }
 
 // StatedRoundTracker is a tracker of a stated length with every check off
@@ -172,7 +223,8 @@ func StatedRoundTracker(length uint64, blockTime func() time.Duration) *RoundTra
 // PhaseCheckBlocks is storage-incentives.phase-check-blocks.
 func (t *RoundTracker) PhaseCheckBlocks() uint64 { return t.o.PhaseCheckBlocks }
 
-// Length is the round length in use, 0 while auto has not learned one.
+// Length is epoch 0's round length, 0 while auto has not learned one. With
+// one epoch it is the round length in use.
 func (t *RoundTracker) Length() uint64 {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -188,15 +240,19 @@ func (t *RoundTracker) Source() (RoundSource, uint64) {
 }
 
 // MayPlay reports whether the node may send a new commit or a claim in the
-// round. It reflects the checks that have answered by now; it does not wait
-// for one still running.
-func (t *RoundTracker) MayPlay(round uint64) bool {
+// round of the epoch. It reflects the checks that have answered by now; it
+// does not wait for one still running.
+func (t *RoundTracker) MayPlay(epoch int, round uint64) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.length == 0 || t.stopped {
+	return t.mayPlayLocked(epoch, round)
+}
+
+func (t *RoundTracker) mayPlayLocked(epoch int, round uint64) bool {
+	if t.sched.Length(epoch) == 0 || t.stopped || t.epochStopped[epoch] {
 		return false
 	}
-	_, skip := t.noPlay[round]
+	_, skip := t.noPlay[t.sched.FirstBlock(epoch, round)]
 	return !skip
 }
 
@@ -208,6 +264,15 @@ func (t *RoundTracker) Stopped() bool {
 	return t.stopped
 }
 
+// EpochStopped reports a confirmed disagreement of the epoch's contracts,
+// read before the epoch started: the node sends no commit and no claim in
+// it (#1026).
+func (t *RoundTracker) EpochStopped(epoch int) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.epochStopped[epoch]
+}
+
 // LastMismatchRound is the round of the last disagreement since start,
 // including a learned length that the block counts refused; false when
 // there was none (#916).
@@ -217,21 +282,19 @@ func (t *RoundTracker) LastMismatchRound() (uint64, bool) {
 	return t.lastMismatch, t.haveLastMismatch
 }
 
-// ClaimAllowed reports whether the claim of the round may be sent now. A
-// phase-split read before the claim holds it back only when it has
-// answered and disagrees; one that has not answered by now counts as
+// ClaimAllowed reports whether the claim of the round of the epoch may be
+// sent now. A phase-split read before the claim holds it back only when it
+// has answered and disagrees; one that has not answered by now counts as
 // failed (spec section 5.2).
-func (t *RoundTracker) ClaimAllowed(round uint64) bool {
+func (t *RoundTracker) ClaimAllowed(epoch int, round uint64) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.length == 0 || t.stopped {
+	if !t.mayPlayLocked(epoch, round) {
 		return false
 	}
-	if _, skip := t.noPlay[round]; skip {
-		return false
-	}
-	if t.split[round][claim] == splitPending {
-		t.split[round][claim] = splitFailed
+	key := t.sched.FirstBlock(epoch, round)
+	if t.split[key][claim] == splitPending {
+		t.split[key][claim] = splitFailed
 		t.metrics.RoundCheckFailures.Inc()
 		t.logger.Debug("the phase-split read before the claim has not answered; claiming on the node's own length", "round", round)
 	}
@@ -397,7 +460,7 @@ func describe(answers []answer) string {
 
 // settle runs a check of one kind for a round, records its outcome, and
 // returns it.
-func (t *RoundTracker) settle(ctx context.Context, kind string, round, block uint64, reads []read) outcome {
+func (t *RoundTracker) settle(ctx context.Context, kind string, epoch int, round, block uint64, reads []read) outcome {
 	out, answers := evaluate(ctx, reads)
 	switch out {
 	case outcomeAgreed:
@@ -406,7 +469,7 @@ func (t *RoundTracker) settle(ctx context.Context, kind string, round, block uin
 		t.failed(kind, round, describe(answers))
 	case outcomeDisagreed:
 		confirmed, agreed := elsewhere(ctx, answers)
-		t.disagreed(kind, round, describe(answers), confirmed, agreed)
+		t.disagreed(kind, epoch, round, describe(answers), confirmed, agreed)
 	}
 	return out
 }
@@ -447,12 +510,13 @@ func (t *RoundTracker) failed(kind string, round uint64, why string) {
 // claim in the round, and no commit in it if it was not sent yet; a
 // confirmed disagreement stops every commit and claim for the rest of the
 // run.
-func (t *RoundTracker) disagreed(kind string, round uint64, why string, confirmedElsewhere, agreedElsewhere bool) {
+func (t *RoundTracker) disagreed(kind string, epoch int, round uint64, why string, confirmedElsewhere, agreedElsewhere bool) {
 	t.metrics.RoundStructureMismatch.Inc()
 	t.o.Failures.Fail(checkName(kind))
 
 	t.mu.Lock()
-	t.noPlay[round] = struct{}{}
+	key := t.sched.FirstBlock(epoch, round)
+	t.noPlay[key] = struct{}{}
 	t.lastMismatch, t.haveLastMismatch = round, true
 	confirmed := confirmedElsewhere || (!agreedElsewhere && t.lastDisagreed[kind])
 	if agreedElsewhere {
@@ -464,9 +528,9 @@ func (t *RoundTracker) disagreed(kind string, round uint64, why string, confirme
 	if confirmed {
 		t.stopped = true
 	}
-	_, logged := t.logged[round]
-	t.logged[round] = struct{}{}
-	length := t.length
+	_, logged := t.logged[key]
+	t.logged[key] = struct{}{}
+	length := t.sched.Length(epoch)
 	t.mu.Unlock()
 
 	if logged && !stopsNow {
@@ -498,8 +562,8 @@ func checkName(kind string) string {
 // otherwise at the next real head; only a second disagreement refuses the
 // start. A read that fails keeps today's behaviour: the node starts.
 func (t *RoundTracker) CheckAtStart(ctx context.Context) error {
-	l := t.Length()
-	if l == 0 || !t.checksOn() {
+	sched := t.Schedule()
+	if t.Length() == 0 || !t.checksOn() {
 		return nil
 	}
 	h, err := t.o.Head(ctx)
@@ -507,11 +571,14 @@ func (t *RoundTracker) CheckAtStart(ctx context.Context) error {
 		t.failed("start", 0, fmt.Sprintf("real head: %v", err))
 		return nil
 	}
-	first := t.roundRead(h, h/l)
+	// the head's epoch, its length and its round: block / L of that epoch
+	epoch, want, _ := sched.At(h)
+	l := sched.Length(epoch)
+	first := t.roundRead(h, want)
 	got, err := first.do(ctx, false)
 	switch {
 	case err != nil:
-		t.failed("start", h/l, err.Error())
+		t.failed("start", want, err.Error())
 		return nil
 	case got == first.want:
 		t.agreed("start", h)
@@ -519,24 +586,25 @@ func (t *RoundTracker) CheckAtStart(ctx context.Context) error {
 	}
 	t.metrics.RoundStructureMismatch.Inc()
 	t.o.Failures.Fail(chaincheck.RoundLength)
-	t.logger.Warning("the contract's round disagrees with the configured round length; reading again", "length", l, "head", h, "contract_round", got, "expected_round", h/l)
+	t.logger.Warning("the contract's round disagrees with the configured round length; reading again", "length", l, "head", h, "contract_round", got, "expected_round", want)
 
 	// the second read: another endpoint, or the same at the next head
-	h2 := h
+	h2, want2 := h, want
 	got2, err := first.do(ctx, true)
 	if err != nil {
 		h2, err = t.nextHead(ctx, h)
 		if err != nil {
-			t.failed("start", h/l, fmt.Sprintf("second read: %v", err))
+			t.failed("start", want, fmt.Sprintf("second read: %v", err))
 			return nil
 		}
-		got2, err = t.roundRead(h2, h2/l).do(ctx, false)
+		_, want2, _ = sched.At(h2)
+		got2, err = t.roundRead(h2, want2).do(ctx, false)
 		if err != nil {
-			t.failed("start", h2/l, fmt.Sprintf("second read: %v", err))
+			t.failed("start", want2, fmt.Sprintf("second read: %v", err))
 			return nil
 		}
 	}
-	if got2 == h2/l {
+	if got2 == want2 {
 		t.logger.Warning("the second read agrees with the configured round length; starting", "length", l, "head", h2)
 		t.agreed("start", h2)
 		return nil
@@ -544,7 +612,7 @@ func (t *RoundTracker) CheckAtStart(ctx context.Context) error {
 	t.metrics.RoundStructureMismatch.Inc()
 	t.o.Failures.Fail(chaincheck.RoundLength)
 	msg := fmt.Sprintf("with %d-block rounds the head %d is in round %d, but Redistribution.currentRound() answered %d (and %d at block %d on a second read); set redistribution-blocks-per-round (storage-incentives.blocks-per-round) to the deployment's round length, or to auto",
-		l, h, h/l, got, got2, h2)
+		l, h, want, got, got2, h2)
 	if t.o.OwedAtStart != nil {
 		if round, last, ok := t.o.OwedAtStart(); ok {
 			msg += fmt.Sprintf("; a reveal is owed for round %d and must be mined by block %d", round, last)
@@ -572,72 +640,172 @@ func (t *RoundTracker) nextHead(ctx context.Context, h uint64) (uint64, error) {
 	}
 }
 
-// Pin confirms the length at the first block B = round x L (spec section
-// 5.2): currentRound() at a real head h equals h / L (check 6), and both
-// contracts answer round - 1 at B - 1 and round at B (check 4). It waits
-// for a real head at or past B while B - 1 is still inside the read
-// window, or until ctx ends.
-func (t *RoundTracker) Pin(ctx context.Context, round uint64) {
-	l := t.Length()
-	if l == 0 || round == 0 || !t.checksOn() {
+// Pin confirms the length at the first block B of the round of the epoch
+// (spec section 5.2): currentRound() at a real head h equals the round of
+// h (check 6), and both contracts answer the round of B - 1 at B - 1 and
+// round at B (check 4). The round of a block is the schedule's: at the
+// first round of an epoch, B - 1 is the last round of the epoch before,
+// read on that epoch's contracts (#1026). It waits for a real head at or
+// past B while B - 1 is still inside the read window, or until ctx ends.
+func (t *RoundTracker) Pin(ctx context.Context, epoch int, round uint64) {
+	sched := t.Schedule()
+	l := sched.Length(epoch)
+	b := sched.FirstBlock(epoch, round)
+	if l == 0 || b == 0 || !t.checksOn() {
 		return
 	}
 	ctx, cancel := context.WithTimeout(ctx, t.blockTime()*time.Duration(l))
 	defer cancel()
-	b := round * l
 	// a head at b + readWindow or later has b - 1 outside the read window
 	h, ok := t.waitHead(ctx, b, b+readWindow, l)
 	if !ok {
 		t.failed("pin", round, fmt.Sprintf("no real head from block %d to %d, where block %d is within %d blocks", b, b+readWindow-1, b-1, readWindow))
 		return
 	}
-	t.settle(ctx, "pin", round, h, []read{
-		t.roundRead(h, h/l),
-		t.roundRead(b-1, round-1),
+	_, atHead, _ := sched.At(h)
+	_, before, _ := sched.At(b - 1)
+	t.settle(ctx, "pin", epoch, round, h, []read{
+		t.roundRead(h, atHead),
+		t.roundRead(b-1, before),
 		t.roundRead(b, round),
-		t.oracleRead(b-1, round-1),
+		t.oracleRead(b-1, before),
 		t.oracleRead(b, round),
 	})
 }
 
-// PhaseSplit confirms that the reveal or the claim phase of the round
-// starts where the length puts it (check 5, spec section 5.2). It never
-// holds back a send: the reveal does not ask, and the claim asks
+// PreconfirmNext reads, from preconfirmRounds rounds before the next epoch
+// starts, currentRound() of that epoch's Redistribution and PriceOracle at
+// a real head h and compares it with h / L1 (#1026, spec section 4.4): the
+// contracts are deployed before the epoch and already count rounds with
+// their own length. The agent calls it once per round. A disagreement is
+// logged and counted and does not stop play before the epoch; confirmed,
+// by the next read or by another endpoint, the node sends no commit and no
+// claim in that epoch. A reveal owed is still sent.
+func (t *RoundTracker) PreconfirmNext(ctx context.Context, epoch int, round uint64) {
+	sched := t.Schedule()
+	next := epoch + 1
+	if t.o.EpochReader == nil || t.o.Head == nil || next >= sched.Epochs() || sched.Length(epoch) == 0 {
+		return
+	}
+	start, l1 := sched.Epoch(next).FromBlock, sched.Epoch(next).Length
+	first := sched.FirstBlock(epoch, round)
+	if first >= start || start-first > preconfirmRounds*sched.Length(epoch) {
+		return
+	}
+	reader := t.o.EpochReader(next)
+	if reader == nil {
+		return
+	}
+	h, err := t.o.Head(ctx)
+	if err != nil {
+		t.failed(kindNextEpoch, round, fmt.Sprintf("real head: %v", err))
+		return
+	}
+	if h >= start {
+		// the epoch has started; its pins check it now
+		return
+	}
+	reads := []read{
+		{
+			what: fmt.Sprintf("Redistribution.currentRound() of the contracts from block %d, at block %d", start, h),
+			want: h / l1,
+			do:   func(ctx context.Context, e bool) (uint64, error) { return reader.RoundAt(ctx, h, e) },
+		},
+		{
+			what: fmt.Sprintf("PriceOracle.currentRound() of the contracts from block %d, at block %d", start, h),
+			want: h / l1,
+			do:   func(ctx context.Context, e bool) (uint64, error) { return reader.OracleRoundAt(ctx, h, e) },
+		},
+	}
+	out, answers := evaluate(ctx, reads)
+	switch out {
+	case outcomeAgreed:
+		t.mu.Lock()
+		delete(t.lastDisagreed, nextEpochKind(next))
+		t.mu.Unlock()
+		t.logger.Debug("the next round length's contracts agree", "from_block", start, "length", l1, "block", h)
+	case outcomeFailed:
+		t.failed(kindNextEpoch, round, describe(answers))
+	case outcomeDisagreed:
+		confirmed, agreed := elsewhere(ctx, answers)
+		t.nextEpochDisagreed(next, start, l1, describe(answers), confirmed, agreed)
+	}
+}
+
+// kindNextEpoch is the check kind of the reads of PreconfirmNext.
+const kindNextEpoch = "next-epoch"
+
+func nextEpochKind(epoch int) string { return fmt.Sprintf("%s-%d", kindNextEpoch, epoch) }
+
+// nextEpochDisagreed records a disagreement of the next epoch's contracts:
+// confirmed, no commit and no claim in that epoch.
+func (t *RoundTracker) nextEpochDisagreed(epoch int, start, l1 uint64, why string, confirmedElsewhere, agreedElsewhere bool) {
+	t.metrics.RoundStructureMismatch.Inc()
+	t.o.Failures.Fail(chaincheck.RoundLength)
+
+	kind := nextEpochKind(epoch)
+	t.mu.Lock()
+	confirmed := confirmedElsewhere || (!agreedElsewhere && t.lastDisagreed[kind])
+	if agreedElsewhere {
+		delete(t.lastDisagreed, kind)
+	} else {
+		t.lastDisagreed[kind] = true
+	}
+	if confirmed {
+		t.epochStopped[epoch] = true
+	}
+	t.mu.Unlock()
+
+	if confirmed {
+		t.logger.Error(nil, "the contracts of the next round length disagree with it, confirmed; no commit and no claim from its first block on (an owed reveal is still sent); check the from-block and round-length of the profile's redistribution entry",
+			"from_block", start, "length", l1, "reason", why)
+		return
+	}
+	t.logger.Error(nil, "the contracts of the next round length disagree with it; play continues until its first block, and stops from it if the next read disagrees too",
+		"from_block", start, "length", l1, "reason", why, "another_endpoint_agrees", agreedElsewhere)
+}
+
+// PhaseSplit confirms that the reveal or the claim phase of the round of
+// the epoch starts where the length puts it (check 5, spec section 5.2).
+// It never holds back a send: the reveal does not ask, and the claim asks
 // ClaimAllowed, which waits for nothing.
-func (t *RoundTracker) PhaseSplit(ctx context.Context, round uint64, phase PhaseType) {
-	l := t.Length()
+func (t *RoundTracker) PhaseSplit(ctx context.Context, epoch int, round uint64, phase PhaseType) {
+	sched := t.Schedule()
+	l := sched.Length(epoch)
 	if l == 0 || !t.checksOn() {
 		return
 	}
-	revealOff, claimOff := phaseOffsets(l)
+	revealStart, claimStart := sched.PhaseBlocks(epoch, round)
 	var (
 		b, end      uint64
 		before, now redistribution.Phase
 	)
 	switch phase {
 	case reveal:
-		b, end = round*l+revealOff, round*l+claimOff
+		b, end = revealStart, claimStart
 		before, now = redistribution.PhaseCommit, redistribution.PhaseReveal
 	case claim:
-		b, end = round*l+claimOff, (round+1)*l
+		ne, nr := sched.Next(epoch, round)
+		b, end = claimStart, sched.FirstBlock(ne, nr)
 		before, now = redistribution.PhaseReveal, redistribution.PhaseClaim
 	default:
 		return
 	}
-	t.setSplit(round, phase, splitPending)
+	setSplit := func(r splitResult) bool { return t.setSplit(epoch, round, phase, r) }
+	setSplit(splitPending)
 	ctx, cancel := context.WithTimeout(ctx, t.blockTime()*time.Duration(l))
 	defer cancel()
 
 	kind := "phase-split-" + phase.String()
 	h, ok := t.waitHead(ctx, b, end, l)
 	if !ok {
-		if t.setSplit(round, phase, splitFailed) {
+		if setSplit(splitFailed) {
 			t.failed(kind, round, "no real head at or past the phase start before the phase ended")
 		}
 		return
 	}
 	if h-(b-1) > readWindow {
-		if t.setSplit(round, phase, splitFailed) {
+		if setSplit(splitFailed) {
 			t.failed(kind, round, fmt.Sprintf("block %d is more than %d blocks below the head %d", b-1, readWindow, h))
 		}
 		return
@@ -646,40 +814,42 @@ func (t *RoundTracker) PhaseSplit(ctx context.Context, round uint64, phase Phase
 	out, answers := evaluate(ctx, reads)
 	switch out {
 	case outcomeAgreed:
-		t.setSplit(round, phase, splitAgreed)
+		setSplit(splitAgreed)
 		t.agreed(kind, h)
 	case outcomeFailed:
-		if t.setSplit(round, phase, splitFailed) {
+		if setSplit(splitFailed) {
 			t.failed(kind, round, describe(answers))
 		}
 	case outcomeDisagreed:
-		t.setSplit(round, phase, splitDisagreed)
+		setSplit(splitDisagreed)
 		confirmed, agreed := elsewhere(ctx, answers)
-		t.disagreed(kind, round, describe(answers), confirmed, agreed)
+		t.disagreed(kind, epoch, round, describe(answers), confirmed, agreed)
 	}
 }
 
 // setSplit records a phase-split result. A failure is recorded only while
 // the read is pending, so ClaimAllowed and the read count it once; the
-// result reports whether it was recorded. Old rounds are dropped.
-func (t *RoundTracker) setSplit(round uint64, phase PhaseType, r splitResult) bool {
+// result reports whether it was recorded. Rounds whose first block is more
+// than 2 rounds back are dropped, and their no-play marks more than 8.
+func (t *RoundTracker) setSplit(epoch int, round uint64, phase PhaseType, r splitResult) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	key, l := t.sched.FirstBlock(epoch, round), t.sched.Length(epoch)
 	for old := range t.split {
-		if old+2 < round {
+		if old+2*l < key {
 			delete(t.split, old)
 		}
 	}
 	for old := range t.noPlay {
-		if old+8 < round {
+		if old+8*l < key {
 			delete(t.noPlay, old)
 			delete(t.logged, old)
 		}
 	}
-	m, ok := t.split[round]
+	m, ok := t.split[key]
 	if !ok {
 		m = make(map[PhaseType]splitResult)
-		t.split[round] = m
+		t.split[key] = m
 	}
 	if r == splitFailed && m[phase] != splitPending {
 		return false
@@ -700,6 +870,12 @@ func (t *RoundTracker) LearnTick(ctx context.Context) {
 	h, err := t.o.Head(ctx)
 	if err != nil {
 		t.failed("learn", 0, fmt.Sprintf("real head: %v", err))
+		return
+	}
+	// epoch 0's length is learned in epoch 0 only: at a later epoch's
+	// blocks the contracts count with that epoch's stated length (#1026)
+	if len(t.o.Later) > 0 && h >= t.o.Later[0].FromBlock {
+		t.failed("learn", 0, fmt.Sprintf("the head %d is past block %d, where a stated round length starts; epoch 0's length can no longer be learned", h, t.o.Later[0].FromBlock))
 		return
 	}
 	c, err := t.o.Reader.RoundAt(ctx, h, false)
@@ -773,6 +949,17 @@ func (t *RoundTracker) LearnTick(ctx context.Context) {
 		t.learnDisagreed(c, fmt.Sprintf("rounds %d and %d start at blocks %d and %d, %d blocks apart, but %d / %d gives %d", first.round, c, first.boundary, b, b-first.boundary, b, c, l))
 		return
 	}
+	sched, schedErr := t.scheduleOf(l)
+	if schedErr != nil {
+		t.metrics.RoundStructureMismatch.Inc()
+		t.o.Failures.Fail(chaincheck.RoundLength)
+		t.mu.Lock()
+		t.stopped = true
+		t.lastMismatch, t.haveLastMismatch = c, true
+		t.mu.Unlock()
+		t.logger.Error(schedErr, "the round length learned from the contracts does not fit the profile's later round lengths; not playing for the rest of the run", "length", l)
+		return
+	}
 	if t.o.Validate != nil {
 		if err := t.o.Validate(l); err != nil {
 			t.metrics.RoundStructureMismatch.Inc()
@@ -788,6 +975,7 @@ func (t *RoundTracker) LearnTick(ctx context.Context) {
 
 	t.mu.Lock()
 	t.length = l
+	t.sched = sched
 	t.mu.Unlock()
 	t.logger.Info("round length learned from the contracts", "length", l, "rounds", fmt.Sprintf("%d, %d", first.round, c), "boundaries", fmt.Sprintf("%d, %d", first.boundary, b))
 	if t.o.OnLearned != nil {
