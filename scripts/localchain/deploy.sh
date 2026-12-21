@@ -49,6 +49,18 @@ NETWORK_ID=${NETWORK_ID:-4242}
 CACHE=${LOCALCHAIN_CACHE:-$HOME/.cache/wasp-localchain}/hardhat
 HERE=$(cd "$(dirname "$0")" && pwd)
 SECOND=${LC_SECOND_REDISTRIBUTION:-}
+# LC_GAS_BURN_REVEAL, LC_GAS_BURN_CLAIM (wasp #910): reveal() and claim()
+# write that many fresh storage slots each. Redistribution then does not
+# reproduce the image's bytecode, which the build accepts only with them.
+BURN_REVEAL=${LC_GAS_BURN_REVEAL:-}
+BURN_CLAIM=${LC_GAS_BURN_CLAIM:-}
+for v in "$BURN_REVEAL" "$BURN_CLAIM"; do
+	case $v in *[!0-9]*)
+		echo "LC_GAS_BURN_REVEAL and LC_GAS_BURN_CLAIM must be numbers" >&2
+		exit 2
+		;;
+	esac
+done
 # storage-incentives v0.9.5 (wasp #1001): the archive GitHub serves for
 # the commit, and its sha256 measured on 2026-12-18
 SI_V095_COMMIT=86242daaab637376c5c7e543815f1f0e74ac94e5
@@ -120,6 +132,7 @@ docker run --rm --name "$NAME" --network "$NET" \
 	-v "$OUT:/out" \
 	-v "$HERE/deploy-inner.sh:/lc/deploy-inner.sh:ro" \
 	-v "$HERE/deploy-helpers.js:/lc/deploy-helpers.js:ro" \
+	-e "GAS_BURN_REVEAL=$BURN_REVEAL" -e "GAS_BURN_CLAIM=$BURN_CLAIM" \
 	${SECOND_MOUNT[@]+"${SECOND_MOUNT[@]}"} \
 	--entrypoint sh "$IMG" /lc/deploy-inner.sh "$L" "$URL" "$NETWORK_ID" "$SECOND"
 

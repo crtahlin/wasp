@@ -878,7 +878,7 @@ func NewBee(
 	if runsLottery {
 		// the token service comes after the chain sync wait; the agent
 		// sets it on the state
-		redistributionState, err := storageincentives.NewRedistributionState(logger, overlayEthAddress, stateStore, nil, transactionService)
+		redistributionState, err := newLotteryState(logger, overlayEthAddress, stateStore, transactionService, chainID, chainBackend)
 		if err != nil {
 			return nil, fmt.Errorf("storage incentives state: %w", err)
 		}
@@ -1991,7 +1991,7 @@ func NewBee(
 				saludService,
 				logger,
 				o.ReserveProofMode,
-				drainAgentOptions(joinEarlyDrain)...,
+				lotteryAgentOptions(joinEarlyDrain, *profile)...,
 			)
 			if err != nil {
 				return nil, fmt.Errorf("storage incentives agent: %w", err)

@@ -42,6 +42,15 @@ else
 	edit src/PriceOracle.sol "uint8 private constant ROUND_LENGTH = 152;" "uint8 private constant ROUND_LENGTH = $L;"
 fi
 edit helper-hardhat-config.ts "localhost: { swarmNetworkId: 0," "localhost: { swarmNetworkId: $NETWORK_ID,"
+# GAS_BURN_REVEAL and GAS_BURN_CLAIM (wasp #910): reveal() and claim()
+# write that many fresh storage slots, so Redistribution's bytecode no
+# longer reproduces the image's; the check below accepts that for this
+# build only
+BURN=
+if [ -n "${GAS_BURN_REVEAL:-}${GAS_BURN_CLAIM:-}" ]; then
+	BURN=1
+	node "$H" burn-gas src/Redistribution.sol "${GAS_BURN_REVEAL:-0}" "${GAS_BURN_CLAIM:-0}" >>/out/build.txt
+fi
 node "$H" patch-config "$URL"
 
 for f in Redistribution.sol PriceOracle.sol; do
@@ -56,7 +65,13 @@ if ! npx hardhat compile --force >/out/compile.log 2>&1; then
 	exit 4
 fi
 node "$H" compare-bytecode /app/artifacts /tmp/orig-artifacts >>/out/build.txt
-if [ "$L" = 152 ] && grep -q ' false$' /out/build.txt; then
+if [ -n "$BURN" ]; then
+	# only PriceOracle is unchanged, and it must still reproduce the image
+	if [ "$L" = 152 ] && grep -q '^same_bytecode_as_image_PriceOracle false$' /out/build.txt; then
+		echo "unchanged sources did not reproduce the image bytecode" >&2
+		exit 5
+	fi
+elif [ "$L" = 152 ] && grep -q ' false$' /out/build.txt; then
 	echo "unchanged sources did not reproduce the image bytecode" >&2
 	exit 5
 fi

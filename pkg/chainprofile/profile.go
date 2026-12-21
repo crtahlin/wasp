@@ -232,10 +232,15 @@ type Transactions struct {
 	DebugGasLimit     uint64
 }
 
-// Fees holds the two fee settings that are flags today. #905 adds the rest.
+// Fees holds the two fee settings that are flags today, and
+// fees.funds-check.gas-from-receipts (#910). #905 adds the rest.
 type Fees struct {
 	MinimumTip  uint64
 	GasFallback uint64
+	// FundsCheckGasFromReceipts: the funds check before a round requires
+	// the larger of today's figure and five rounds of the gas the node's
+	// own recent commits, reveals and claims used. false in every preset.
+	FundsCheckGasFromReceipts bool
 }
 
 // SnapshotEmbedded and SnapshotOff are the values of postage.snapshot.

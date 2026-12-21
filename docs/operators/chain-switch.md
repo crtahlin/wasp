@@ -211,7 +211,18 @@ many runs it covers, so treat it as one run). That is above 179 s.
 **4. Check the wallet balance.** In the same response, `minimumGasFunds` is the
 balance in wei the node needs to play a round, and `hasSufficientFunds` says
 whether the wallet has it. The node computes it as 15 transactions of 250,000
-gas at the current fee (Code). After the switch a selected node plays up to
+gas at the current fee (Code). That is the default. With
+`fees.funds-check.gas-from-receipts: true` in a chain profile file, the node
+instead requires the larger of that figure and five rounds of the gas its own
+recent lottery transactions used: the highest gas used of its last five
+commits, plus that of its last five reveals, plus that of its last five
+claims, with 250,000 for a kind it has not sent yet (Code, #910). The same
+response shows those figures as `fundsCheckGas`, with the key on or off, so
+you can see what turning it on would require. The figures are kept per chain:
+after a chain switch to a chain with another chain ID, the records of the old
+chain are ignored and the check uses the fixed figure until new ones are
+recorded. Gnosis EEZ keeps the chain ID of Gnosis Chain, so there the records
+of the old chain stay until newer ones replace them. After the switch a selected node plays up to
 2.5 times more rounds per day, so the same balance lasts up to 2.5 times
 fewer days (Calculated). Fund the wallet for that.
 

@@ -627,6 +627,8 @@ The issue makes it depend on a measurement: #911's Sepolia run records the gas u
 
 #### 10.2 Funds check from used gas (#910)
 
+**Refined by `docs/experiments/funds-check-observed-gas/spec.md`, which is what was built.** The records are in their own state-store key, `redistribution_gas_used`, with the chain ID, not in the persisted status; the check uses the highest of the last five records per kind, not the last one; the records are collected with the key off too; and the API field is `fundsCheckGas`, not `lastGasUsed`. The key name `fees.funds-check.gas-from-receipts` and its default `false` are kept. The outline below is the earlier version.
+
 The node records, from receipts with status 1, the gas used by its last commit, reveal and claim, as a new field of the persisted redistribution status, next to `Fees` (`redistributionstate.go:54`, updated by `AddFee` at `:237-247`). It is not a separate state-store key. A reverted receipt is ignored: a revert is not what the next round will cost.
 
 With `fees.funds-check.gas-from-receipts: true`:

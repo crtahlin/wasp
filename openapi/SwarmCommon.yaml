@@ -1,6 +1,6 @@
 openapi: 3.0.3
 info:
-  version: 5.1.0
+  version: 5.2.0
   title: Common Data Types
   description: Common data structures and types used throughout the Bee API
 
@@ -1424,7 +1424,7 @@ components:
       properties:
         minimumGasFunds:
           $ref: "#/components/schemas/BigInt"
-          description: Minimum native token balance the node needs to take part in a round.
+          description: "Minimum native token balance the node needs to take part in a round, in wei. In Bee and in wasp by default: 15 x 250,000 gas at the price. Wasp, with fees.funds-check.gas-from-receipts on in the chain profile: the larger of that and fundsCheckGas.rounds x fundsCheckGas.perRound gas at the same price."
         hasSufficientFunds:
           type: boolean
           description: Whether the node currently holds enough native token to participate.
@@ -1491,6 +1491,28 @@ components:
         revealAfterRestart:
           type: integer
           description: "Wasp: reveals mined for a commit made before the last start, kept across restarts."
+        fundsCheckGas:
+          type: object
+          description: "Wasp: the gas the node's own recent lottery transactions used, from their receipts with status 1, kept per chain across restarts (#910). Shown whether or not the balance check uses it."
+          properties:
+            active:
+              type: boolean
+              description: Whether fees.funds-check.gas-from-receipts is on, so that minimumGasFunds uses these figures.
+            commit:
+              type: integer
+              description: Highest gas used of the node's last five commits; 0 when none is recorded.
+            reveal:
+              type: integer
+              description: Highest gas used of the node's last five reveals; 0 when none is recorded.
+            claim:
+              type: integer
+              description: Highest gas used of the node's last five claims; 0 when none is recorded.
+            perRound:
+              type: integer
+              description: commit + reveal + claim, with 250,000 for a kind with no record.
+            rounds:
+              type: integer
+              description: How many rounds of perRound the balance must cover when active.
 
     RedistributionEnableRequest:
       type: object

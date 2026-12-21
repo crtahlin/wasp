@@ -133,6 +133,9 @@ type Agent struct {
 	// state left by v0.1.6-rc.2 (#1008); nil when there is none.
 	drain *Revealer
 
+	// gasFromReceipts is fees.funds-check.gas-from-receipts (#910).
+	gasFromReceipts atomic.Bool
+
 	// pos is the current round of the round schedule (#1026).
 	pos position
 }
@@ -1072,6 +1075,7 @@ func (a *Agent) handleClaim(ctx context.Context, round uint64) error {
 	}
 
 	a.state.AddFee(ctx, txHash)
+	a.state.RecordGas(ctx, GasClaim, round, txHash)
 
 	return nil
 }
@@ -1552,6 +1556,7 @@ func (a *Agent) commit(ctx context.Context, sample SampleData, round uint64) err
 	if txHash != (common.Hash{}) {
 		// zero for a commit the contract confirmed at its gas estimate
 		a.state.AddFee(ctx, txHash)
+		a.state.RecordGas(ctx, GasCommit, round, txHash)
 	}
 
 	return nil
@@ -1689,6 +1694,16 @@ func (a *Agent) HasEnoughFundsToPlay(ctx context.Context) (*big.Int, bool, error
 
 	avgTxFee := new(big.Int).Mul(big.NewInt(avgTxGas), price)
 	minBalance := new(big.Int).Mul(avgTxFee, big.NewInt(minTxCountToCover))
+
+	// with fees.funds-check.gas-from-receipts on, the larger of today's
+	// figure and fundsCheckRounds rounds of the recorded gas (#910); off,
+	// today's figure
+	if a.FundsCheckActive() {
+		g := a.fundsCheckGas()
+		if gas := g.Rounds * g.PerRound; gas > minTxCountToCover*avgTxGas {
+			minBalance = new(big.Int).Mul(new(big.Int).SetUint64(gas), price)
+		}
+	}
 
 	return minBalance, balance.Cmp(minBalance) >= 1, nil
 }

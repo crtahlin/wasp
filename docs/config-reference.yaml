@@ -240,13 +240,15 @@
 ## token addresses, postage.confirmation-depth, postage.log-page-max,
 ## postage.log-page-min, postage.snapshot, rpc.endpoints, rpc.block-sync-
 ## interval, block-time.drift-warning, fees.minimum-tip, fees.gas.fallback,
+## fees.funds-check.gas-from-receipts (#910),
 ## storage-incentives.blocks-per-round, storage-incentives.phase-check-blocks,
 ## storage-incentives.reveal-guard.cancel-at-remaining-blocks and
 ## contracts.storage-price-oracle (#903), and block-time.refuse-factor,
 ## contracts.bytecode-hashes and storage-incentives.sample-budget-warning
 ## (#907); it logs a warning listing any other value that differs from
-## today's. The fees.* keys other than fees.minimum-tip and
-## fees.gas.fallback are refused as unknown keys until #905. Percentages
+## today's. The fees.* keys other than fees.minimum-tip, fees.gas.fallback
+## and fees.funds-check.gas-from-receipts are refused as unknown keys until
+## #905. Percentages
 ## (block-time.drift-warning, storage-incentives.sample-budget-warning) are
 ## written with a % sign, such as 20%, from 0% to 100%; a plain number is
 ## refused.
@@ -261,6 +263,23 @@
 ## postage-stamp, redistribution, staking or storage-price-oracle; a contract
 ## whose code differs refuses the start, so after any redeployment the start
 ## is refused until the hashes are updated. No extra RPC call.
+## fees.funds-check.gas-from-receipts (false in every preset and with no
+## profile): with true, the balance check before a lottery round requires the
+## larger of 15 x 250,000 gas and five rounds of the highest gas used of the
+## node's last five commits, reveals and claims (250,000 for a kind not yet
+## recorded), at the same price; with false it is 15 x 250,000 gas, as in Bee.
+## The records are kept, and shown as fundsCheckGas in /redistributionstate,
+## either way. true costs more skipped rounds when the balance is near the
+## requirement. On Gnosis (December 2026, three windows of 100 rounds,
+## docs/experiments/funds-check-observed-gas/measurement.md): replaying each
+## node's own receipts, the requirement was higher than with false in 1.2%
+## to 1.7% of node-rounds, a lower bound, by 12% to 13% (median) and at
+## most 18%; it rises only for a node with a claim among its records. On
+## Sepolia after Glamsterdam it was higher in 92% to 96% of node-rounds, by
+## about 2.3 to 2.4 times. false lets a node start a round on a chain with
+## higher gas that it cannot finish, and a missed reveal freezes the stake.
+## Other nodes pay nothing either way. Remove the key before installing an
+## older build, which refuses it as unknown.
 ## storage-incentives.sample-budget-warning (80%, 0% is off): a warning, once
 ## per round, when the lottery sample took more than this share of the
 ## sampling budget, (L - L/2 + L/4 - 2) blocks times the block time (560 s at

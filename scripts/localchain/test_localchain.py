@@ -9,6 +9,7 @@ The live checks (anvil, contracts, faults on a running chain) are in
 import datetime
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -1029,6 +1030,64 @@ GO_TESTDATA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..
 
 def without_second(deployed):
     return {"contracts": {k: v for k, v in deployed["contracts"].items() if k != "redistribution_v095"}}
+
+
+BURN_SOURCE = """contract Redistribution {
+    uint256 private constant ROUND_LENGTH = 152;
+
+    // Maximum value of the keccack256 hash.
+    bytes32 private constant MAX_H = 0x0;
+
+    function reveal(uint8 _depth, bytes32 _hash, bytes32 _revealNonce) external whenNotPaused {
+        uint64 cr = currentRound();
+    }
+
+    function claim() external whenNotPaused {
+        winnerSelection();
+    }
+}
+"""
+
+
+@unittest.skipUnless(shutil.which("node"), "node is not installed")
+class BurnGasTest(unittest.TestCase):
+    """The contract patch of #910 (deploy-helpers.js burn-gas), which makes
+    reveal() and claim() write a fixed number of fresh storage slots."""
+
+    def burn(self, source, reveal, claim):
+        path = os.path.join(tempfile.mkdtemp(), "Redistribution.sol")
+        with open(path, "w") as f:
+            f.write(source)
+        here = os.path.dirname(os.path.abspath(__file__))
+        p = subprocess.run(["node", os.path.join(here, "deploy-helpers.js"), "burn-gas", path, reveal, claim],
+                           capture_output=True, text=True, timeout=30)
+        with open(path) as f:
+            return p, f.read()
+
+    def test_patch(self):
+        p, out = self.burn(BURN_SOURCE, "60", "7")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.stdout.strip(), "gas_burn_slots reveal 60 claim 7")
+        self.assertEqual(out.count("mapping(uint256 => uint256) private gasBurnSlots; uint256 private gasBurnNext;"), 1)
+        reveal = out.split("function reveal")[1].split("\n")[0]
+        self.assertIn("gasBurnI < 60; gasBurnI++) { gasBurnSlots[++gasBurnNext] = 1; }", reveal)
+        claim = out.split("winnerSelection();")[1].split("\n")[0]
+        self.assertIn("gasBurnI < 7; gasBurnI++) { gasBurnSlots[++gasBurnNext] = 1; }", claim)
+        # everything else is unchanged
+        self.assertIn("uint256 private constant ROUND_LENGTH = 152;", out)
+        self.assertIn("// Maximum value of the keccack256 hash.\n    bytes32 private constant MAX_H = 0x0;", out)
+
+    def test_refusals(self):
+        for source, reveal, claim, want in [
+            (BURN_SOURCE.replace("        winnerSelection();\n", ""), "1", "1", "expected one claim line"),
+            (BURN_SOURCE + BURN_SOURCE, "1", "1", "found 2"),
+            (BURN_SOURCE, "x", "1", "must be numbers"),
+            (BURN_SOURCE, "1", "1001", "must be numbers"),
+        ]:
+            p, out = self.burn(source, reveal, claim)
+            self.assertNotEqual(p.returncode, 0)
+            self.assertIn(want, p.stderr)
+            self.assertNotIn("gasBurnSlots", out)
 
 
 class ProfileTest(unittest.TestCase):
