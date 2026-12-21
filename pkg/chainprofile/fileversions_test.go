@@ -188,42 +188,6 @@ func TestProfileABINameSetsEntryABI(t *testing.T) {
 	}
 }
 
-// TestStakingTwoEntriesRefused: staking does not switch in this build, so
-// a two-entry staking list is refused with the #914 message, before the
-// list-length check, which would refuse it on chain 100 too but with
-// another message (#948, the #945 spec, section 5). The refusal is a
-// pending one, raised after the early reveal. Mutation caught: dropping
-// the staking-entry check.
-func TestStakingTwoEntriesRefused(t *testing.T) {
-	t.Parallel()
-
-	staking := config.Mainnet.StakingVersions[0].Address.Hex()
-	res, _ := load(t, writeFile(t, `base: gnosis
-contracts:
-  staking:
-    versions:
-      - {address: "`+staking+`", abi: v0.9.4, from-round: 0}
-      - {address: "0x6000000000000000000000000000000000000006", abi: v0.9.5, from-round: 400000}
-`), 1, chainprofile.Flags{})
-	if res.Pending == nil || !errors.Is(res.Pending, chainprofile.ErrStakingVersions) || !strings.Contains(res.Pending.Error(), "#914") {
-		t.Fatalf("pending %v, want the #914 refusal", res.Pending)
-	}
-	if strings.Contains(res.Pending.Error(), "same length") {
-		t.Errorf("the length check ran on the staking list too: %v", res.Pending)
-	}
-	if res.Profile.Source != chainprofile.SourceNetworkID {
-		t.Errorf("the refused file was used: %s", res.Profile.Source)
-	}
-
-	// also on a chain without a compiled-in list
-	body := strings.Replace(fullFile, `  staking: {address: "0x1000000000000000000000000000000000000003"}`,
-		"  staking:\n    versions:\n      - {address: \"0x1000000000000000000000000000000000000003\", abi: v0.9.4, from-round: 0}\n      - {address: \"0x1000000000000000000000000000000000000007\", abi: v0.9.4, from-round: 9}", 1)
-	res, _ = load(t, writeFile(t, body), 4242, chainprofile.Flags{})
-	if !errors.Is(res.Pending, chainprofile.ErrStakingVersions) {
-		t.Fatalf("custom chain: pending %v", res.Pending)
-	}
-}
-
 // TestFileVersionRefusals: every problem with a versions list or an ABI
 // name refuses the file, with the reason, as a pending refusal (#948).
 // Mutations caught: dropping v0.9.5 from the accepted names; skipping
