@@ -193,6 +193,7 @@ type Service struct {
 	probe              *Probe
 	metricsRegistry    *prometheus.Registry
 	stakingContract    staking.Contract
+	stakingVersions    *staking.Versions
 	legacyStake        staking.LegacyStakeService
 	Options
 
@@ -313,6 +314,9 @@ type ExtraOptions struct {
 	AccessControl   accesscontrol.Controller
 	PostageContract postagecontract.Interface
 	Staking         staking.Contract
+	// StakingVersions selects the staking contract of a stake request
+	// (#1025); nil means Staking for every request.
+	StakingVersions *staking.Versions
 	LegacyStake     staking.LegacyStakeService
 	Steward         steward.Interface
 	Providers       Providers
@@ -406,6 +410,10 @@ func (s *Service) Configure(signer crypto.Signer, tracer *tracing.Tracer, o Opti
 	s.providers = e.Providers
 	s.localIngestEnabled = e.LocalIngestEnabled
 	s.stakingContract = e.Staking
+	s.stakingVersions = e.StakingVersions
+	if s.stakingVersions == nil {
+		s.stakingVersions = staking.SingleVersions(e.Staking)
+	}
 	s.legacyStake = e.LegacyStake
 
 	s.pingpong = e.Pingpong

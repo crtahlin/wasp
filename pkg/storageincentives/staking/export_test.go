@@ -15,3 +15,7 @@ var NewLegacyStakeServiceWithFactory = newLegacyStakeService
 
 // ContractFactory is the test-visible alias of the client factory type.
 type ContractFactory = contractFactory
+
+// NewLegacyStakeServiceWithVersions is the factory-injected constructor
+// with the node's staking versions as the redeposit target (#1025).
+var NewLegacyStakeServiceWithVersions = newLegacyStakeServiceVersions

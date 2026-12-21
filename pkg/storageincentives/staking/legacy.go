@@ -106,9 +106,11 @@ type legacyEntry struct {
 
 type legacyStakeService struct {
 	entries []legacyEntry
-	current Contract
-	state   storage.StateStorer
-	chainID int64
+	// versions holds the staking contracts the node uses; a migrate
+	// redeposits into its deposit target (#1025)
+	versions *Versions
+	state    storage.StateStorer
+	chainID  int64
 	// nativeBalance reads the node's native-token balance, used to refuse a
 	// recovery gracefully when there is no gas. Nil disables the check.
 	nativeBalance func(ctx context.Context) (*big.Int, error)
@@ -116,8 +118,9 @@ type legacyStakeService struct {
 
 // NewLegacyStakeService builds a service over the given retired deployments,
 // one staking client per deployment sharing the node's owner address, the BZZ
-// token address, and the transaction service. The current contract is used to
-// redeposit when recovering in migrate mode, and the state store persists
+// token address, and the transaction service. A migrate redeposits into the
+// deposit target of versions, under its trust conditions (#914 spec, section
+// 2.3), and the state store persists
 // per-deployment recovery progress. An entry with no ABI of its own falls back
 // to the current chain's staking ABI. It returns an error if any deployment's
 // ABI does not parse, so a misconfigured catalog is caught at startup.
@@ -128,7 +131,7 @@ func NewLegacyStakeService(
 	gasLimit uint64,
 	deployments []config.LegacyStakingDeployment,
 	fallbackABI string,
-	current Contract,
+	versions *Versions,
 	state storage.StateStorer,
 	chainID int64,
 	nativeBalance func(ctx context.Context) (*big.Int, error),
@@ -136,10 +139,16 @@ func NewLegacyStakeService(
 	factory := func(address common.Address, contractABI abi.ABI) Contract {
 		return New(owner, address, contractABI, bzzTokenAddress, transactionService, common.Hash{}, gasLimit, 0)
 	}
-	return newLegacyStakeService(deployments, fallbackABI, factory, current, state, chainID, nativeBalance)
+	return newLegacyStakeServiceVersions(deployments, fallbackABI, factory, versions, state, chainID, nativeBalance)
 }
 
+// newLegacyStakeService is the service with one current contract, the
+// redeposit target of every migrate.
 func newLegacyStakeService(deployments []config.LegacyStakingDeployment, fallbackABI string, factory contractFactory, current Contract, state storage.StateStorer, chainID int64, nativeBalance func(ctx context.Context) (*big.Int, error)) (LegacyStakeService, error) {
+	return newLegacyStakeServiceVersions(deployments, fallbackABI, factory, SingleVersions(current), state, chainID, nativeBalance)
+}
+
+func newLegacyStakeServiceVersions(deployments []config.LegacyStakingDeployment, fallbackABI string, factory contractFactory, versions *Versions, state storage.StateStorer, chainID int64, nativeBalance func(ctx context.Context) (*big.Int, error)) (LegacyStakeService, error) {
 	entries := make([]legacyEntry, 0, len(deployments))
 	for _, d := range deployments {
 		raw := d.ABI
@@ -152,7 +161,7 @@ func newLegacyStakeService(deployments []config.LegacyStakingDeployment, fallbac
 		}
 		entries = append(entries, legacyEntry{cfg: d, client: factory(d.Address, parsed)})
 	}
-	return &legacyStakeService{entries: entries, current: current, state: state, chainID: chainID, nativeBalance: nativeBalance}, nil
+	return &legacyStakeService{entries: entries, versions: versions, state: state, chainID: chainID, nativeBalance: nativeBalance}, nil
 }
 
 func (s *legacyStakeService) stateKey(id string) string {
@@ -188,9 +197,77 @@ func (s *legacyStakeService) entryByID(id string) (legacyEntry, bool) {
 	return legacyEntry{}, false
 }
 
+// listedIndex is the index of e in the staking list the node uses, when it
+// is one of its versions (a profile-staking-v<index> entry) and the list has
+// more than one; a one-version list reads nothing, as before.
+func (s *legacyStakeService) listedIndex(e legacyEntry) (int, bool) {
+	if s.versions == nil || s.versions.Len() < 2 {
+		return 0, false
+	}
+	return s.versions.Index(e.cfg.Address)
+}
+
+// isDepositTarget reports whether e is the version a deposit goes to now.
+func (s *legacyStakeService) isDepositTarget(ctx context.Context, e legacyEntry) (bool, error) {
+	i, ok := s.listedIndex(e)
+	if !ok {
+		return false, nil
+	}
+	target, err := s.versions.TargetIndex(ctx)
+	if err != nil {
+		return false, err
+	}
+	return i == target, nil
+}
+
+// listedVersionGuard refuses a recovery out of a listed staking version that
+// is the deposit target, or while a reveal is owed on a Redistribution
+// contract linked to it (#914 spec, section 2.3).
+func (s *legacyStakeService) listedVersionGuard(ctx context.Context, e legacyEntry) error {
+	i, ok := s.listedIndex(e)
+	if !ok {
+		return nil
+	}
+	isTarget, err := s.isDepositTarget(ctx, e)
+	if err != nil {
+		return err
+	}
+	if isTarget {
+		return fmt.Errorf("%w: version %d (%s)", ErrRecoverFromDepositTarget, i, e.cfg.Address)
+	}
+	return s.versions.MigrateGuard(ctx, i)
+}
+
+// redepositTarget is where a migrate recovery redeposits: the deposit
+// target under its trust conditions, never the contract the stake came
+// from, and not while the node is frozen there, where manageStake would
+// revert. A freeze that cannot be read refuses the redeposit too.
+func (s *legacyStakeService) redepositTarget(ctx context.Context, e legacyEntry) (Target, error) {
+	target, err := s.versions.Deposit(ctx, nil)
+	if err != nil {
+		return Target{}, err
+	}
+	if target.Address == e.cfg.Address && target.Address != (common.Address{}) {
+		return Target{}, fmt.Errorf("%w: version %d (%s)", ErrRecoverFromDepositTarget, target.Index, target.Address)
+	}
+	frozen, err := s.versions.FrozenNow(ctx, target)
+	if err != nil {
+		return Target{}, fmt.Errorf("read the freeze on staking version %d: %w", target.Index, err)
+	}
+	if frozen {
+		return Target{}, fmt.Errorf("%w: version %d (%s)", ErrRedepositFrozen, target.Index, target.Address)
+	}
+	return target, nil
+}
+
 func (s *legacyStakeService) Discover(ctx context.Context) ([]LegacyStakeStatus, error) {
 	out := make([]LegacyStakeStatus, 0, len(s.entries))
 	for _, e := range s.entries {
+		// the deposit target is where stake goes, not a version to recover
+		// from; one that cannot be decided is listed
+		if isTarget, err := s.isDepositTarget(ctx, e); err == nil && isTarget {
+			continue
+		}
 		status := LegacyStakeStatus{
 			DeploymentID:  e.cfg.ID,
 			Address:       e.cfg.Address,
@@ -258,6 +335,9 @@ func (s *legacyStakeService) Recover(ctx context.Context, id string, mode Recove
 
 	// Step one, recover to the wallet, unless a previous migrate already did so.
 	if st.Phase != phaseWithdrawn {
+		if err := s.listedVersionGuard(ctx, e); err != nil {
+			return res, err
+		}
 		amount, err := e.client.GetPotentialStake(ctx)
 		if err != nil {
 			return res, fmt.Errorf("read stake: %w", err)
@@ -294,14 +374,19 @@ func (s *legacyStakeService) Recover(ctx context.Context, id string, mode Recove
 		res.Recovered = st.Amount
 	}
 
-	// Step two, migrate only: redeposit the recovered amount into the current
-	// contract. If this fails the state stays at "withdrawn", so a later call
-	// resumes here without recovering again.
+	// Step two, migrate only: redeposit the recovered amount into the
+	// deposit target. If this fails the state stays at "withdrawn", so a
+	// later call resumes here without recovering again.
 	if err := s.ensureGas(ctx); err != nil {
 		res.Phase = phaseWithdrawn
 		return res, err
 	}
-	depTx, err := s.current.DepositStake(ctx, st.Amount)
+	target, err := s.redepositTarget(ctx, e)
+	if err != nil {
+		res.Phase = phaseWithdrawn
+		return res, fmt.Errorf("redeposit: %w", err)
+	}
+	depTx, err := target.Contract.DepositStake(ctx, st.Amount)
 	if err != nil {
 		res.Phase = phaseWithdrawn
 		return res, fmt.Errorf("redeposit: %w", err)

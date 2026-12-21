@@ -39,7 +39,10 @@ const startChecksTimeout = 30 * time.Second
 // and can refuse the start; every other version is checked warn-only. A
 // pinned contracts.bytecode-hashes.redistribution applies to version 0
 // only. When the head cannot be read, version 0 is the one that can
-// refuse.
+// refuse. Each Redistribution version's links are checked against its own
+// contract set's staking contract, and the staking contract checked as the
+// node's is the active set's (#1025); a pinned
+// contracts.bytecode-hashes.staking applies to staking version 0 only.
 func runStartChecks(ctx context.Context, logger log.Logger, backend chaincheck.Backend, chainCfg config.ChainConfig, profile chainprofile.Profile, explicitBlockTime time.Duration, explicit, lottery bool, roundLength uint64, failures *chaincheck.Failures, report *startCheckReport) (chaincheck.Result, error) {
 	versions := chainCfg.RedistributionVersions
 	var head *types.Header
@@ -49,9 +52,13 @@ func runStartChecks(ctx context.Context, logger log.Logger, backend chaincheck.B
 		}
 	}
 	active := activeVersion(versions, head, roundLength)
+	activeStaking := 0
+	if len(versions) > 0 && len(chainCfg.StakingVersions) > 0 {
+		activeStaking = config.StakingIndex(chainCfg.StakingVersions, versions[active].FromRound)
+	}
 	hashes := make(map[string][32]byte, len(profile.Contracts.BytecodeHashes))
 	for k, v := range profile.Contracts.BytecodeHashes {
-		if k != chaincheck.ContractRedistribution || active == 0 {
+		if (k != chaincheck.ContractRedistribution || active == 0) && (k != chaincheck.ContractStaking || activeStaking == 0) {
 			hashes[k] = v
 		}
 	}
@@ -60,17 +67,22 @@ func runStartChecks(ctx context.Context, logger log.Logger, backend chaincheck.B
 		if i == active {
 			continue
 		}
-		ref := chaincheck.ContractRef{Address: v.Address, ABI: abiutil.MustParseABI(v.ABI)}
+		// each version is checked against the staking contract of its
+		// own contract set (#1025)
+		st := setStaking(chainCfg, v)
+		ref := chaincheck.ContractRef{Address: v.Address, ABI: abiutil.MustParseABI(v.ABI), Staking: st.Address, StakingABI: parseABIOrEmpty(st.ABI)}
 		if pin, ok := profile.Contracts.BytecodeHashes[chaincheck.ContractRedistribution]; ok && i == 0 {
 			ref.BytecodeHash = &pin
 		}
 		others = append(others, ref)
 	}
-	var redistribution config.ContractVersion
+	var redistribution, staking config.ContractVersion
 	if len(versions) > 0 {
 		redistribution = versions[active]
+		staking = setStaking(chainCfg, redistribution)
+	} else if len(chainCfg.StakingVersions) > 0 {
+		staking = chainCfg.StakingVersions[0]
 	}
-	staking := stakingVersion0(chainCfg.StakingVersions)
 	return chaincheck.Start(ctx, chaincheck.StartOptions{
 		Backend:             backend,
 		Head:                head,
@@ -340,6 +352,17 @@ func activeVersion(versions []config.ContractVersion, head *types.Header, roundL
 		roundLength = storageincentives.DefaultBlocksPerRound
 	}
 	return config.VersionIndex(versions, head.Number.Uint64()/roundLength)
+}
+
+// setStaking is the staking version of the contract set that starts with
+// the Redistribution version v: the one of v's switch point, which profile
+// rule V2 makes a staking switch point too (#1025). It is version 0 of an
+// empty list's zero entry.
+func setStaking(cfg config.ChainConfig, v config.ContractVersion) config.ContractVersion {
+	if len(cfg.StakingVersions) == 0 {
+		return config.ContractVersion{}
+	}
+	return cfg.StakingVersions[config.StakingIndex(cfg.StakingVersions, v.FromRound)]
 }
 
 // parseABIOrEmpty parses an ABI; an empty string, as on a chain without

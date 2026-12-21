@@ -22,13 +22,3 @@ func validateContractVersions(cfg config.ChainConfig) error {
 	}
 	return nil
 }
-
-// stakingVersion0 is the staking contract the node uses: version 0 of
-// its list. Staking does not switch; every compiled-in staking list has
-// one entry (#947, the #945 spec, section 5).
-func stakingVersion0(versions []config.ContractVersion) config.ContractVersion {
-	if len(versions) == 0 {
-		return config.ContractVersion{}
-	}
-	return versions[0]
-}

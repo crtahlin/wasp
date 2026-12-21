@@ -41,18 +41,28 @@ func TestValidateContractVersionsAtStart(t *testing.T) {
 	}
 }
 
-// TestStakingVersionZero: staking does not switch; the node builds it
-// from version 0 of the staking list, also when a list had a second
-// entry, and on mainnet from the address and ABI v0.1.6-rc.1 uses (#947,
-// the #945 spec, section 5). Mutation caught: reading version 1.
-func TestStakingVersionZero(t *testing.T) {
+// TestSetStaking: the start checks pair each Redistribution version with
+// the staking version of its own contract set (#1025). On mainnet both
+// Redistribution versions pair with the one compiled-in staking contract,
+// the address and ABI v0.1.6-rc.1 uses; with a second staking entry at the
+// switch point, the later Redistribution version pairs with it. Mutation
+// caught: always pairing with version 0, as before #1025.
+func TestSetStaking(t *testing.T) {
 	t.Parallel()
-	two := []config.ContractVersion{{Address: common.HexToAddress("0x1"), ABI: "a"}, {Address: common.HexToAddress("0x2"), ABI: "b", FromRound: 5}}
-	if v := stakingVersion0(two); v.Address != two[0].Address || v.ABI != "a" {
-		t.Fatalf("two entries: %+v", v)
+	mainnetStaking := common.HexToAddress("0xda2a16EE889E7F04980A8d597b48c8D51B9518F4")
+	for _, v := range config.Mainnet.RedistributionVersions {
+		if got := setStaking(config.Mainnet, v); got.Address != mainnetStaking || got.ABI != config.Mainnet.StakingVersions[0].ABI {
+			t.Fatalf("mainnet redistribution %s pairs with staking %s", v.Address, got.Address)
+		}
 	}
-	if v := stakingVersion0(config.Mainnet.StakingVersions); v.Address != common.HexToAddress("0xda2a16EE889E7F04980A8d597b48c8D51B9518F4") {
-		t.Fatalf("mainnet staking %s", v.Address)
+	cfg := config.Mainnet
+	second := config.ContractVersion{Address: common.HexToAddress("0x2"), ABI: "b", FromRound: config.Mainnet.RedistributionVersions[1].FromRound}
+	cfg.StakingVersions = []config.ContractVersion{config.Mainnet.StakingVersions[0], second}
+	if got := setStaking(cfg, cfg.RedistributionVersions[0]); got.Address != mainnetStaking {
+		t.Fatalf("version 0 pairs with %s", got.Address)
+	}
+	if got := setStaking(cfg, cfg.RedistributionVersions[1]); got.Address != second.Address {
+		t.Fatalf("version 1 pairs with %s", got.Address)
 	}
 }
 

@@ -154,9 +154,25 @@ func (a *Agent) UseOverlayCheck(g OverlayGate) {
 	a.overlayGate.Store(&g)
 }
 
-func (a *Agent) overlayMayPlay(ctx context.Context) bool {
+// RoundGate is an OverlayGate that answers per round: with staking
+// versions the overlay is read on the staking contract of the round
+// played, and a contract set whose links disagree is not played (#1025,
+// the #914 spec, sections 1 and 2.1).
+type RoundGate interface {
+	MayPlayRound(ctx context.Context, round uint64) bool
+}
+
+// overlayMayPlay asks the gate about round, the round the sample, commit
+// or claim is for.
+func (a *Agent) overlayMayPlay(ctx context.Context, round uint64) bool {
 	g := a.overlayGate.Load()
-	return g == nil || (*g).MayPlay(ctx)
+	if g == nil {
+		return true
+	}
+	if rg, ok := (*g).(RoundGate); ok {
+		return rg.MayPlayRound(ctx, round)
+	}
+	return (*g).MayPlay(ctx)
 }
 
 // SetSampleBudgetWarning sets the share of the sampling budget above which
@@ -591,7 +607,7 @@ func (a *Agent) mayCommit(ctx context.Context, round uint64) bool {
 		a.logger.Debug("not committing: block numbers are out of order", "round", round)
 		return false
 	}
-	if !a.overlayMayPlay(ctx) {
+	if !a.overlayMayPlay(ctx, round) {
 		a.logger.Debug("not committing: the staked overlay is not this node's", "round", round)
 		return false
 	}
@@ -913,7 +929,7 @@ func (a *Agent) handleClaim(ctx context.Context, round uint64) error {
 		a.logger.Debug("not claiming: block numbers are out of order", "round", round)
 		return nil
 	}
-	if !a.overlayMayPlay(ctx) {
+	if !a.overlayMayPlay(ctx, round) {
 		a.logger.Debug("not claiming: the staked overlay is not this node's", "round", round)
 		return nil
 	}
@@ -1158,7 +1174,7 @@ func (a *Agent) handleSample(ctx context.Context, round uint64) (bool, error) {
 
 	// the staked overlay is not the node's (check 7, #907); the check logs
 	// why
-	if !a.overlayMayPlay(ctx) {
+	if !a.overlayMayPlay(ctx, round+1) {
 		a.logger.Info("skipping sample: the overlay staked for this node's address is not its own", "round", round)
 		return false, nil
 	}
