@@ -205,13 +205,19 @@ func (a *Agent) fundsCheckGas() FundsCheckGas {
 		perRound += g
 	}
 	return FundsCheckGas{
-		Active:   a.gasFromReceipts.Load(),
+		Active:   a.FundsCheckActive(),
 		Commit:   commit,
 		Reveal:   reveal,
 		Claim:    claim,
 		PerRound: perRound,
 		Rounds:   fundsCheckRounds,
 	}
+}
+
+// FundsCheckActive reports whether fees.funds-check.gas-from-receipts is
+// on, so that the funds check uses the recorded gas.
+func (a *Agent) FundsCheckActive() bool {
+	return a.gasFromReceipts.Load()
 }
 
 // FundsCheckGas returns the gas figures of the funds check, shown with the

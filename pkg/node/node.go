@@ -878,13 +878,10 @@ func NewBee(
 	if runsLottery {
 		// the token service comes after the chain sync wait; the agent
 		// sets it on the state
-		redistributionState, err := storageincentives.NewRedistributionState(logger, overlayEthAddress, stateStore, nil, transactionService)
+		redistributionState, err := newLotteryState(logger, overlayEthAddress, stateStore, transactionService, chainID, chainBackend)
 		if err != nil {
 			return nil, fmt.Errorf("storage incentives state: %w", err)
 		}
-		// the gas records of the funds check, collected whatever
-		// fees.funds-check.gas-from-receipts says (#910)
-		redistributionState.UseGasRecords(chainID, chainBackend)
 		owedRound, owed := redistributionState.OwedRound()
 		plan := planLottery(lotteryInputs{
 			pending:       pending,
@@ -1988,8 +1985,7 @@ func NewBee(
 				saludService,
 				logger,
 				o.ReserveProofMode,
-				append(drainAgentOptions(joinEarlyDrain),
-					storageincentives.WithFundsCheckGasFromReceipts(profile.Fees.FundsCheckGasFromReceipts))...,
+				lotteryAgentOptions(joinEarlyDrain, *profile)...,
 			)
 			if err != nil {
 				return nil, fmt.Errorf("storage incentives agent: %w", err)

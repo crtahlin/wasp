@@ -1572,7 +1572,8 @@ func (a *Agent) HasEnoughFundsToPlay(ctx context.Context) (*big.Int, bool, error
 	// with fees.funds-check.gas-from-receipts on, the larger of today's
 	// figure and fundsCheckRounds rounds of the recorded gas (#910); off,
 	// today's figure
-	if g := a.fundsCheckGas(); g.Active {
+	if a.FundsCheckActive() {
+		g := a.fundsCheckGas()
 		if gas := g.Rounds * g.PerRound; gas > minTxCountToCover*avgTxGas {
 			minBalance = new(big.Int).Mul(new(big.Int).SetUint64(gas), price)
 		}
