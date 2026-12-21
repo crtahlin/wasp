@@ -65,6 +65,14 @@ type rpcPosition interface {
 var _ rpcPosition = (*failover.Backend)(nil)
 
 // setAgent gives the view the agent, once it is built; nil is ignored.
+
+// Sources of the block time in use, as GET /chain reports them.
+const (
+	blockTimeSourceExplicit = "explicit"
+	blockTimeSourceMeasured = "measured"
+	blockTimeSourceFallback = "fallback"
+)
+
 func (v *chainView) setAgent(a *storageincentives.Agent) {
 	if v == nil || a == nil {
 		return
@@ -155,11 +163,11 @@ func (v *chainView) blockTime(checked time.Duration) api.ChainBlockTime {
 	}
 	switch {
 	case v.explicit:
-		bt.InUse, bt.Source = v.configured, "explicit"
+		bt.InUse, bt.Source = v.configured, blockTimeSourceExplicit
 	case span > 0:
-		bt.InUse, bt.Source = span, "measured"
+		bt.InUse, bt.Source = span, blockTimeSourceMeasured
 	default:
-		bt.InUse, bt.Source = v.configured, "fallback"
+		bt.InUse, bt.Source = v.configured, blockTimeSourceFallback
 	}
 	switch {
 	case v.explicit:
