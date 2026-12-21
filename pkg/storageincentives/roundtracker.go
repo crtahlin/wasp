@@ -114,7 +114,11 @@ type RoundTracker struct {
 	source      RoundSource
 	confirmedAt uint64
 	stopped     bool
-	noPlay      map[uint64]struct{}
+	// lastMismatch is the round of the last disagreement, and of a learned
+	// length that Validate refused; read only by LastMismatchRound (#916)
+	lastMismatch     uint64
+	haveLastMismatch bool
+	noPlay           map[uint64]struct{}
 	// lastDisagreed: the last check of each kind disagreed, and no other
 	// endpoint agreed; the next disagreement of that kind is confirmed.
 	lastDisagreed map[string]bool
@@ -202,6 +206,15 @@ func (t *RoundTracker) Stopped() bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.stopped
+}
+
+// LastMismatchRound is the round of the last disagreement since start,
+// including a learned length that the block counts refused; false when
+// there was none (#916).
+func (t *RoundTracker) LastMismatchRound() (uint64, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.lastMismatch, t.haveLastMismatch
 }
 
 // ClaimAllowed reports whether the claim of the round may be sent now. A
@@ -440,6 +453,7 @@ func (t *RoundTracker) disagreed(kind string, round uint64, why string, confirme
 
 	t.mu.Lock()
 	t.noPlay[round] = struct{}{}
+	t.lastMismatch, t.haveLastMismatch = round, true
 	confirmed := confirmedElsewhere || (!agreedElsewhere && t.lastDisagreed[kind])
 	if agreedElsewhere {
 		delete(t.lastDisagreed, kind)
@@ -765,6 +779,7 @@ func (t *RoundTracker) LearnTick(ctx context.Context) {
 			t.o.Failures.Fail(chaincheck.RoundLength)
 			t.mu.Lock()
 			t.stopped = true
+			t.lastMismatch, t.haveLastMismatch = c, true
 			t.mu.Unlock()
 			t.logger.Error(err, "the round length learned from the contracts does not fit the configured block counts; not playing for the rest of the run", "length", l)
 			return
@@ -786,6 +801,7 @@ func (t *RoundTracker) learnDisagreed(round uint64, why string) {
 	t.o.Failures.Fail(chaincheck.RoundLength)
 	t.mu.Lock()
 	t.firstPin.ok = false
+	t.lastMismatch, t.haveLastMismatch = round, true
 	t.mu.Unlock()
 	t.logger.Error(nil, "the contracts' round structure is not one this node can learn; still not playing", "round", round, "reason", why)
 }

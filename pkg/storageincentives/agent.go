@@ -178,6 +178,12 @@ func samplingBudgetBlocks(l uint64) uint64 {
 	return window - 2
 }
 
+// SamplingBudgetBlocks is samplingBudgetBlocks for readers outside the
+// package (#916).
+func SamplingBudgetBlocks(l uint64) uint64 {
+	return samplingBudgetBlocks(l)
+}
+
 // overSampleBudget reports the sampling budget in time and whether a
 // sample that took dur took more than share of it. share 0 is off.
 func overSampleBudget(dur time.Duration, l uint64, blockTime time.Duration, share float64) (time.Duration, bool) {

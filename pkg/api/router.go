@@ -119,6 +119,16 @@ func (s *Service) mountTechnicalDebug() {
 		"GET": http.HandlerFunc(s.chainStateHandler),
 	})
 
+	// wasp #916: the chain the node believes it is on, from memory; it
+	// answers before the node has finished starting
+	s.router.Handle("/chain", web.ChainHandlers(
+		s.checkChainAvailability,
+		httpaccess.NewHTTPAccessSuppressLogHandler(),
+		web.FinalHandler(jsonhttp.MethodHandler{
+			"GET": http.HandlerFunc(s.chainGetHandler),
+		}),
+	))
+
 	s.router.Handle("/debugstore", jsonhttp.MethodHandler{
 		"GET": web.ChainHandlers(
 			httpaccess.NewHTTPAccessSuppressLogHandler(),

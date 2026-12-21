@@ -1,6 +1,6 @@
 openapi: 3.0.3
 info:
-  version: 5.0.1
+  version: 5.1.0
   title: Common Data Types
   description: Common data structures and types used throughout the Bee API
 
@@ -81,6 +81,265 @@ components:
         minimumValidityBlocks:
           type: integer
           description: Minimum number of blocks a new postage batch must remain valid to be usable.
+
+    ChainInfo:
+      description: The chain the node believes it is on (GET /chain, wasp #916). Every field is present; a value the node does not have is null.
+      type: object
+      properties:
+        chainID:
+          type: integer
+          description: The chain ID of the RPC endpoint, checked at start against the profile.
+        networkID:
+          type: integer
+          description: The Swarm network ID.
+        profile:
+          type: object
+          properties:
+            name:
+              type: string
+              description: The chain profile's name; for a profile file without a name, the file's base name without extension. Never a path.
+            source:
+              type: string
+              enum: [preset, file, network-id]
+            status:
+              type: string
+              enum: [accepted, proposed]
+        rpc:
+          type: object
+          description: The RPC endpoints, by count and position only; never a URL.
+          properties:
+            endpoints:
+              type: integer
+              description: Number of RPC endpoints in use.
+            active:
+              type: integer
+              description: 1-based position of the active RPC endpoint; 1 with a single endpoint.
+        blockTime:
+          $ref: "#/components/schemas/ChainBlockTime"
+        round:
+          $ref: "#/components/schemas/ChainRound"
+        lottery:
+          $ref: "#/components/schemas/ChainLottery"
+        contracts:
+          $ref: "#/components/schemas/ChainContracts"
+        postage:
+          type: object
+          properties:
+            confirmationDepth:
+              type: integer
+              description: Postage confirmation depth, in blocks.
+            snapshotUsedAtStart:
+              type: boolean
+              description: True when this start rebuilt the batch store from the embedded postage snapshot; false until the batch service is built, and false when the snapshot was chosen but did not load.
+        checks:
+          $ref: "#/components/schemas/ChainChecks"
+        blockOrder:
+          $ref: "#/components/schemas/ChainBlockOrder"
+
+    ChainBlockTime:
+      type: object
+      description: |
+        The block time in use and its inputs, in seconds. Which part of the node
+        reads which value: the stamp TTL in the API, the agent's phase checks
+        and sampling budget warning, the round tracker, the block order check,
+        the revealer's waits, the postage listeners and the round check at
+        start read inUseSeconds. The steps of a reveal or claim transaction read
+        lotteryStepSeconds. The drift warning compares spanSeconds with
+        configuredSeconds. The block-number estimate between header reads reads
+        windowSeconds, and the transaction watchdog reads spanSeconds, both
+        ignoring an explicit block-time. The transaction monitor polls at the
+        configured value.
+      properties:
+        inUseSeconds:
+          type: number
+          description: The block time in use; the explicit block-time when set, otherwise the measured span value, otherwise the configured value.
+        source:
+          type: string
+          enum: [explicit, measured, fallback]
+        configuredSeconds:
+          type: number
+          description: The chain profile's block-time fallback, or the operator's block-time when set.
+        explicit:
+          type: boolean
+          description: True when the operator set block-time.
+        spanSeconds:
+          type: number
+          nullable: true
+          description: The block time measured over about the last five minutes of headers, by the active RPC endpoint; null while nothing is measured.
+        windowSeconds:
+          type: number
+          nullable: true
+          description: The block time measured between the two last header reads of the active RPC endpoint; null while nothing is measured.
+        lotteryStepSeconds:
+          type: number
+          description: The block time the steps of a lottery transaction use; the explicit block-time when set, otherwise the window value, otherwise the configured value.
+        checkedAtStartSeconds:
+          type: number
+          nullable: true
+          description: The mean block time start check 12 measured; null when it did not measure (it runs only with an explicit block-time and a non-zero refuse-factor).
+
+    ChainRound:
+      type: object
+      nullable: true
+      description: The round length and what follows from it; null when the node does not run the storage incentives.
+      properties:
+        length:
+          type: integer
+          nullable: true
+          description: The round length in blocks; null while auto has not learned one.
+        auto:
+          type: boolean
+        configuredLength:
+          type: integer
+          nullable: true
+          description: The stated round length in blocks; null with auto.
+        source:
+          type: string
+          enum: [unconfirmed, stated, learned]
+        confirmedAtBlock:
+          type: integer
+          nullable: true
+          description: The block of the last read that confirmed the length; null while unconfirmed.
+        stopped:
+          type: boolean
+          description: True when the round checks stopped play for the rest of the run, after a confirmed disagreement or a learned length that does not fit the block counts.
+        lastMismatchRound:
+          type: integer
+          nullable: true
+          description: The round of the last disagreement since start; null when there was none.
+        revealStartOffset:
+          type: integer
+          nullable: true
+          description: Blocks into the round where the reveal phase starts, length / 4; null when length is null.
+        claimStartOffset:
+          type: integer
+          nullable: true
+          description: Blocks into the round where the claim phase starts, length / 2; null when length is null.
+        phaseCheckBlocks:
+          type: integer
+          description: The phase-check interval in blocks. When length / 4 is 10 or less the agent checks every block whatever this says.
+        samplingBudgetBlocks:
+          type: integer
+          nullable: true
+          description: The sampling budget in blocks, from the claim start to the next reveal start less 2 blocks; null when length is null.
+        samplingBudgetSeconds:
+          type: number
+          nullable: true
+          description: samplingBudgetBlocks times blockTime.inUseSeconds; null when length is null.
+        sampleBudgetWarningShare:
+          type: number
+          description: The share of the sampling budget above which a sample's duration is warned about; 0 is off.
+
+    ChainLottery:
+      type: object
+      nullable: true
+      description: The lottery round and its contract version; null when the node does not run the storage incentives.
+      properties:
+        round:
+          type: integer
+          nullable: true
+          description: The agent's round, as GET /redistributionstate reports it. After a restart it is the round persisted before the stop until the agent's first phase change. Null before the agent is built.
+        activeRedistributionVersion:
+          type: integer
+          nullable: true
+          description: Index into contracts.redistribution of the version of round; it follows round. Null when round is null.
+        nextSwitchRound:
+          type: integer
+          nullable: true
+          description: The first round of the next redistribution version; null when the active version is the last one or round is null.
+        committingWith:
+          type: object
+          nullable: true
+          description: What the node commits with, and an owed reveal after a restart uses.
+          properties:
+            roundLength:
+              type: integer
+            chainID:
+              type: integer
+            redistribution:
+              $ref: "#/components/schemas/ChainAddress"
+            confirmedAtBlock:
+              type: integer
+              nullable: true
+
+    ChainAddress:
+      type: string
+      description: 20-byte address as a 0x-prefixed lowercase hex string.
+      pattern: "^0x[a-f0-9]{40}$"
+
+    ChainContractVersion:
+      type: object
+      properties:
+        version:
+          type: integer
+          description: Index in the list.
+        address:
+          $ref: "#/components/schemas/ChainAddress"
+        abi:
+          type: string
+          description: The ABI's name, v0.9.4 or v0.9.5, or unnamed for an ABI no name stands for. Both names stand for the one staking ABI, which is reported as v0.9.4.
+        fromRound:
+          type: integer
+          description: The first round this version is used for.
+
+    ChainContracts:
+      type: object
+      properties:
+        redistribution:
+          type: array
+          items:
+            $ref: "#/components/schemas/ChainContractVersion"
+        staking:
+          type: array
+          items:
+            $ref: "#/components/schemas/ChainContractVersion"
+        postageStamp:
+          $ref: "#/components/schemas/ChainAddress"
+        postageStampStartBlock:
+          type: integer
+        token:
+          $ref: "#/components/schemas/ChainAddress"
+        storagePriceOracle:
+          type: string
+          nullable: true
+          pattern: "^0x[a-f0-9]{40}$"
+          description: The storage-incentive price oracle; null when the profile does not set it and start check 3 did not read it.
+        storagePriceOracleSource:
+          type: string
+          nullable: true
+          enum: [configured, read-at-start]
+          description: configured when the profile sets the address; read-at-start when start check 3 read it from the redistribution contract. Null when storagePriceOracle is null.
+
+    ChainChecks:
+      type: object
+      properties:
+        startComplete:
+          type: boolean
+          description: True once the start report is logged; while false, not-run outcomes can still change.
+        atStart:
+          type: object
+          description: One key per chain check name; the outcome at start. An outcome only moves up, in the order passed, not-read, disagreed, refused.
+          additionalProperties:
+            type: string
+            enum: [passed, not-read, disagreed, refused, not-run]
+        failures:
+          type: object
+          description: One key per chain check name; disagreements since start, the value of bee_chain_check_failures_total.
+          additionalProperties:
+            type: integer
+
+    ChainBlockOrder:
+      type: object
+      nullable: true
+      description: The block order check; null when the node does not run the storage incentives.
+      properties:
+        highestHead:
+          type: integer
+          nullable: true
+          description: The highest confirmed head; null when none is recorded.
+        stepBack:
+          type: string
+          enum: [none, unconfirmed, confirmed]
 
     PeerAccountingData:
       type: object
