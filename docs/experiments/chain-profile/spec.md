@@ -77,7 +77,7 @@ Decisions this spec makes that differ from the issue texts, each explained where
 | #905: the history and watchdog windows may also accept a duration | Block counts only, set per preset, for the same reason as #904's block counts (section 8.3): the four presets have fixed block times, and a duration form would move the effective count with every measurement. | 8.3, 9.4 |
 | #904 row 8: the start-up message names `SepoliaETH` on Sepolia | `ETH`, today's `tokens.native.symbol` for the testnet (`chain.go:59`), so the message uses the profile value without a new symbol. | 8.7 |
 | #903, on a mismatch: only an explicit `redistribution-blocks-per-round` that disagrees refuses the start; otherwise the node starts and does not play | A preset's stated value that disagrees at start also refuses the start. After a redeployment the preset is wrong, and a node that starts and never plays hides that from the operator; the refusal names the stated length and says to set the correct one or `auto`. The refusal runs after `startRevealer`, so an owed reveal is waited for (section 12). | 5.4 |
-| #910: either #910 or #850 can be merged first; #910 refines #905's `gas-each` | #910 is ordered after #905, because #905 creates the `fees.funds-check` block that `gas-from-receipts` belongs to. The order against #850 stays free. | Implementation order |
+| #910: either #910 or #850 can be merged first; #910 refines #905's `gas-each` | #910 adds `fees.funds-check` with `gas-from-receipts` only, to the partial `fees` block that exists already (`pkg/chainprofile/file.go:139-142`); #905 later adds `transactions` and `gas-each` to the same block. Neither waits for the other, and the order against #850 stays free (`docs/experiments/funds-check-observed-gas/spec.md`, section 4). | Implementation order |
 
 ## Problem
 
@@ -835,7 +835,7 @@ From the order in the #900 comments, with the dependency of each step on this sp
 5. **#904** and **#905**, after #902, in either order.
 6. **#907**, the checks (section 12), after #902, #903 and #912 (check 8 reports #912's detection). The checks owned by #904 and #906 follow those issues.
 7. **#906**, after #903 (check 6 needs the round length) and #905 (the L1 data fee is added to the funds check).
-8. **#910**, after #905, which creates the `fees.funds-check` block that `gas-from-receipts` belongs to.
+8. **#910**, at any point after #902: it adds the `fees.funds-check` block with `gas-from-receipts` to the partial `fees` block; #905 adds `transactions` and `gas-each` to it later.
 9. **#909**, after #902, whose pending-refusal mechanism its range refusal uses.
 10. **#916**: the block-time and sample fields at any point; the `profile` and `round.source` fields after #902 and #903.
 
