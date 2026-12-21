@@ -131,6 +131,9 @@ type Agent struct {
 	// drain is the Revealer of a reveal owed in the join-early lane's
 	// state left by v0.1.6-rc.2 (#1008); nil when there is none.
 	drain *Revealer
+
+	// gasFromReceipts is fees.funds-check.gas-from-receipts (#910).
+	gasFromReceipts atomic.Bool
 }
 
 // AgentOption configures an Agent.

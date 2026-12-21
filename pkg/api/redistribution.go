@@ -37,6 +37,21 @@ type redistributionStatusResponse struct {
 	Enabled                   bool           `json:"enabled"`
 	HasCommittedThisRound     bool           `json:"hasCommittedThisRound"`
 	HasRevealedThisRound      bool           `json:"hasRevealedThisRound"`
+	FundsCheckGas             fundsCheckGas  `json:"fundsCheckGas"`
+}
+
+// fundsCheckGas is what the funds check reads from the node's recorded
+// gas (#910): the highest gas used of the last five commits, reveals and
+// claims (0 with none), their sum per round with 250,000 for a kind with
+// none, the rounds the requirement covers, and whether
+// fees.funds-check.gas-from-receipts is on.
+type fundsCheckGas struct {
+	Active   bool   `json:"active"`
+	Commit   uint64 `json:"commit"`
+	Reveal   uint64 `json:"reveal"`
+	Claim    uint64 `json:"claim"`
+	PerRound uint64 `json:"perRound"`
+	Rounds   uint64 `json:"rounds"`
 }
 
 type redistributionToggleRequest struct {
