@@ -8,6 +8,7 @@ import (
 	"context"
 	"math/big"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ethereum/go-ethereum/accounts/abi"
@@ -39,7 +40,7 @@ const startChecksTimeout = 30 * time.Second
 // pinned contracts.bytecode-hashes.redistribution applies to version 0
 // only. When the head cannot be read, version 0 is the one that can
 // refuse.
-func runStartChecks(ctx context.Context, logger log.Logger, backend chaincheck.Backend, chainCfg config.ChainConfig, profile chainprofile.Profile, explicitBlockTime time.Duration, explicit, lottery bool, roundLength uint64, failures *chaincheck.Failures) (chaincheck.Result, error) {
+func runStartChecks(ctx context.Context, logger log.Logger, backend chaincheck.Backend, chainCfg config.ChainConfig, profile chainprofile.Profile, explicitBlockTime time.Duration, explicit, lottery bool, roundLength uint64, failures *chaincheck.Failures, report *startCheckReport) (chaincheck.Result, error) {
 	versions := chainCfg.RedistributionVersions
 	var head *types.Header
 	if len(versions) > 1 {
@@ -97,6 +98,8 @@ func runStartChecks(ctx context.Context, logger log.Logger, backend chaincheck.B
 		MaxHeadAge:        maxDelay,
 		Logger:            logger,
 		Failures:          failures,
+		// each outcome as it happens, for GET /chain (#916)
+		OnOutcome: report.record,
 	})
 }
 
@@ -109,35 +112,164 @@ func refusalWaitBlockTime(configured, network, measured time.Duration) time.Dura
 }
 
 // startCheckReport collects which checks ran and passed at start, for the
-// one info line (spec section 12).
+// one info line (spec section 12), and each check's outcome as it runs,
+// for GET /chain (#916). The node writes it while NewBee runs and the API
+// reads it at the same time, so every access holds mu.
 type startCheckReport struct {
+	mu      sync.Mutex
 	passed  []string
 	notRead []string
 	// warnings are the disagreements of the other listed Redistribution
 	// versions, which do not refuse the start (#947)
 	warnings []string
+	// byCheck is each check's outcome so far; it only moves up, in the
+	// order of outcomeRank
+	byCheck map[string]string
+	// measuredBlockTime is what check 12 measured, 0 when it did not
+	measuredBlockTime time.Duration
+	// storagePriceOracle is what Redistribution.OracleContract() answered
+	// in check 3; nil when it was not read
+	storagePriceOracle *common.Address
+	// complete is set when the report is logged, at the end of the start
+	complete bool
+}
+
+// outcomeRank orders the outcomes; an outcome only moves up, as the start
+// checks order theirs (pkg/chaincheck, run.set).
+var outcomeRank = map[string]int{
+	chaincheck.OutcomePassed:    1,
+	chaincheck.OutcomeNotRead:   2,
+	chaincheck.OutcomeDisagreed: 3,
+	chaincheck.OutcomeRefused:   4,
+}
+
+// setLocked records an outcome; r.mu is held.
+func (r *startCheckReport) setLocked(check, outcome string) {
+	if r.byCheck == nil {
+		r.byCheck = make(map[string]string)
+	}
+	if outcomeRank[outcome] > outcomeRank[r.byCheck[check]] {
+		r.byCheck[check] = outcome
+	}
+}
+
+// record records one check's outcome as it happens; the start checks call
+// it through chaincheck.StartOptions.OnOutcome. A nil report records
+// nothing.
+func (r *startCheckReport) record(check, outcome string) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.setLocked(check, outcome)
 }
 
 func (r *startCheckReport) add(res chaincheck.Result) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	r.passed = append(r.passed, res.Passed...)
 	r.notRead = append(r.notRead, res.NotRead...)
 	r.warnings = append(r.warnings, res.Warnings...)
+	for _, c := range res.Passed {
+		r.setLocked(c, chaincheck.OutcomePassed)
+	}
+	for _, c := range res.NotRead {
+		r.setLocked(c, chaincheck.OutcomeNotRead)
+	}
+	if res.MeasuredBlockTime > 0 {
+		r.measuredBlockTime = res.MeasuredBlockTime
+	}
+	if res.StoragePriceOracle != nil {
+		a := *res.StoragePriceOracle
+		r.storagePriceOracle = &a
+	}
 }
 
-func (r *startCheckReport) pass(checks ...string)   { r.passed = append(r.passed, checks...) }
-func (r *startCheckReport) unread(checks ...string) { r.notRead = append(r.notRead, checks...) }
+func (r *startCheckReport) pass(checks ...string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.passed = append(r.passed, checks...)
+	for _, c := range checks {
+		r.setLocked(c, chaincheck.OutcomePassed)
+	}
+}
+
+func (r *startCheckReport) unread(checks ...string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.notRead = append(r.notRead, checks...)
+	for _, c := range checks {
+		r.setLocked(c, chaincheck.OutcomeNotRead)
+	}
+}
+
+// refuse records a check that answered, disagreed and refused the start;
+// the refusal itself is raised by the caller, as before.
+func (r *startCheckReport) refuse(checks ...string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, c := range checks {
+		r.setLocked(c, chaincheck.OutcomeRefused)
+	}
+}
+
 func (r *startCheckReport) overlay(o chaincheck.OverlayOutcome) {
 	switch o {
 	case chaincheck.OverlayAgrees:
 		r.pass(chaincheck.Overlay)
 	case chaincheck.OverlayNotRead:
 		r.unread(chaincheck.Overlay)
+	case chaincheck.OverlayDisagrees:
+		// the overlay check disagrees without refusing the start; the info
+		// line does not list it, GET /chain does
+		r.record(chaincheck.Overlay, chaincheck.OutcomeDisagreed)
 	}
 }
 
+// outcomes returns a copy of the outcomes so far.
+func (r *startCheckReport) outcomes() map[string]string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make(map[string]string, len(r.byCheck))
+	for k, v := range r.byCheck {
+		out[k] = v
+	}
+	return out
+}
+
+// startCheckState is what GET /chain reads from the report.
+type startCheckState struct {
+	outcomes           map[string]string
+	measuredBlockTime  time.Duration
+	storagePriceOracle *common.Address
+	complete           bool
+}
+
+func (r *startCheckReport) state() startCheckState {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	s := startCheckState{
+		outcomes:          make(map[string]string, len(r.byCheck)),
+		measuredBlockTime: r.measuredBlockTime,
+		complete:          r.complete,
+	}
+	for k, v := range r.byCheck {
+		s.outcomes[k] = v
+	}
+	if r.storagePriceOracle != nil {
+		a := *r.storagePriceOracle
+		s.storagePriceOracle = &a
+	}
+	return s
+}
+
 // log writes the one info line that lists the checks that ran and passed,
-// and those whose reads failed.
+// and those whose reads failed, and marks the start checks complete.
 func (r *startCheckReport) log(logger log.Logger) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.complete = true
 	if len(r.passed) == 0 && len(r.notRead) == 0 {
 		return
 	}

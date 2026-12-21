@@ -74,7 +74,7 @@ func TestRunStartChecksAddresses(t *testing.T) {
 	} {
 		b := &codeRecorder{}
 		fails := chaincheck.NewFailures()
-		_, err := runStartChecks(t.Context(), log.Noop, b, cfg, chainprofile.Gnosis(), 0, false, tc.lottery, 152, fails)
+		_, err := runStartChecks(t.Context(), log.Noop, b, cfg, chainprofile.Gnosis(), 0, false, tc.lottery, 152, fails, nil)
 		if len(b.asked) != len(tc.want) {
 			t.Fatalf("lottery %v: code asked at %v, want %v", tc.lottery, b.asked, tc.want)
 		}
@@ -119,7 +119,7 @@ func TestStartChecksOtherVersionWarnsOnly(t *testing.T) {
 	} {
 		cfg.RedistributionVersions = []config.ContractVersion{{Address: oldAddr, ABI: ver[0].ABI}, {Address: newAddr, ABI: ver[1].ABI, FromRound: tc.from}}
 		b := &codeRecorder{}
-		res, err := runStartChecks(t.Context(), log.Noop, b, cfg, chainprofile.Gnosis(), 0, false, true, 1, chaincheck.NewFailures())
+		res, err := runStartChecks(t.Context(), log.Noop, b, cfg, chainprofile.Gnosis(), 0, false, true, 1, chaincheck.NewFailures(), nil)
 		if err == nil || !strings.Contains(err.Error(), tc.active.Hex()) {
 			t.Fatalf("%s: refusal %v does not name the active version %s", tc.name, err, tc.active)
 		}
@@ -151,7 +151,7 @@ func TestPinnedHashAppliesToVersionZero(t *testing.T) {
 	profile := chainprofile.Gnosis()
 	profile.Contracts.BytecodeHashes = map[string][32]byte{chaincheck.ContractRedistribution: {1}}
 	b := &codedRecorder{code: map[common.Address][]byte{newAddr: {0x60, 0x80}, oldAddr: {0x60, 0x81}}}
-	res, err := runStartChecks(t.Context(), log.Noop, b, cfg, profile, 0, false, true, 1, chaincheck.NewFailures())
+	res, err := runStartChecks(t.Context(), log.Noop, b, cfg, profile, 0, false, true, 1, chaincheck.NewFailures(), nil)
 	if err != nil && strings.Contains(err.Error(), "bytecode-hashes.redistribution") {
 		t.Fatalf("the pin refused the active version 1: %v", err)
 	}
@@ -396,8 +396,8 @@ func TestNewBeeWiresChainChecks(t *testing.T) {
 		"profile.Contracts.StoragePriceOracle), checkFailures)",
 		"Failures: checkFailures,",
 		"listener.WithCheckFailures(checkFailures)",
-		"runStartChecks(cctx, logger, chainBackend, chainCfg, *profile, o.BlockTime, o.BlockTimeSet, runsLottery, startCheckRoundLength(roundTracker, persistedChain, havePersistedChain), checkFailures)",
-		"if errors.Is(err, ErrWrongNetwork) || chainRefusal != nil { checkFailures.Fail(chaincheck.ChainID) }",
+		"runStartChecks(cctx, logger, chainBackend, chainCfg, *profile, o.BlockTime, o.BlockTimeSet, runsLottery, startCheckRoundLength(roundTracker, persistedChain, havePersistedChain), checkFailures, &startChecks)",
+		"if errors.Is(err, ErrWrongNetwork) || chainRefusal != nil { checkFailures.Fail(chaincheck.ChainID) startChecks.refuse(chaincheck.ChainID) }",
 		"agent.SetSampleBudgetWarning(profile.StorageIncentives.SampleBudgetWarning)",
 	} {
 		if !strings.Contains(s, want) {
@@ -502,7 +502,7 @@ func TestRunStartChecksOnSyncingEndpoint(t *testing.T) {
 	t.Parallel()
 
 	b := &codeRecorder{headAge: 2 * maxDelay}
-	res, err := runStartChecks(t.Context(), log.Noop, b, config.Mainnet, chainprofile.Gnosis(), 0, false, true, 152, chaincheck.NewFailures())
+	res, err := runStartChecks(t.Context(), log.Noop, b, config.Mainnet, chainprofile.Gnosis(), 0, false, true, 152, chaincheck.NewFailures(), nil)
 	if err != nil {
 		t.Fatalf("a syncing endpoint refused the start: %v", err)
 	}

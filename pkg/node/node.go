@@ -817,6 +817,7 @@ func NewBee(
 	)
 	if errors.Is(err, ErrWrongNetwork) || chainRefusal != nil {
 		checkFailures.Fail(chaincheck.ChainID)
+		startChecks.refuse(chaincheck.ChainID)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("init chain: %w", err)
@@ -869,6 +870,7 @@ func NewBee(
 		revealer                *storageincentives.Revealer
 		roundTracker            *storageincentives.RoundTracker
 		joinEarlyDrain          *storageincentives.Revealer
+		blockOrder              *storageincentives.BlockOrder
 	)
 	runsLottery := o.FullNodeMode && !o.BootnodeMode && o.EnableStorageIncentives
 	pending = withLotteryRefusal(pending, o.ChainProfileLotteryRefusal, runsLottery)
@@ -925,13 +927,15 @@ func NewBee(
 		roundTracker = newRoundTracker(logger, profile.StorageIncentives, plan.roundLength, chainBackend, blockTime, o.BlockSyncInterval, revealer,
 			redistribution.NewVersionedRoundReader(transactionService, redistribution.RoundReaderVersionsOf(redistributionContracts), roundOf, profile.Contracts.StoragePriceOracle), checkFailures)
 		revealer.UseRoundTracker(roundTracker)
-		revealer.UseBlockOrder(storageincentives.NewBlockOrder(storageincentives.BlockOrderOptions{
+		// kept for GET /chain (#916)
+		blockOrder = storageincentives.NewBlockOrder(storageincentives.BlockOrderOptions{
 			Store:     stateStore,
 			BlockTime: blockTime,
 			Length:    roundTracker.Length,
 			Logger:    logger,
 			Failures:  checkFailures,
-		}))
+		})
+		revealer.UseBlockOrder(blockOrder)
 		if plan.startEarlyReveal {
 			b.startRevealer(revealer, o.StopWaitForReveal)
 			// a reveal owed in the join-early state of v0.1.6-rc.2 (#1008):
@@ -963,6 +967,13 @@ func NewBee(
 				startChecks.pass(chaincheck.RoundLength, chaincheck.BlockNumber)
 			} else if pending == nil {
 				startChecks.unread(chaincheck.RoundLength, chaincheck.BlockNumber)
+			} else {
+				// CheckAtStart refuses only on the contract's round
+				// (check 4, counted as round-length); this refusal is
+				// raised below, before the API exists, so GET /chain
+				// never shows it, and it is recorded only to keep the
+				// report complete (#916)
+				startChecks.refuse(chaincheck.RoundLength)
 			}
 		}
 	}
@@ -1058,6 +1069,28 @@ func NewBee(
 		b.apiCloser = apiServer
 	}
 
+	// GET /chain answers from here on, before the chain sync wait and the
+	// start checks, whose outcomes it shows as they run (#916). The view
+	// only reads values the node holds.
+	chainInfo := &chainView{
+		networkID:         networkID,
+		chainID:           chainID,
+		profile:           *profile,
+		chainCfg:          chainCfg,
+		backend:           chainBackend,
+		configured:        o.BlockTime,
+		explicit:          o.BlockTimeSet,
+		confirmationDepth: o.PostageConfirmationDepth,
+		rounds:            roundTracker,
+		blockOrder:        blockOrder,
+		revealer:          revealer,
+		failures:          checkFailures,
+		report:            &startChecks,
+	}
+	if apiService != nil {
+		apiService.SetChainInfo(chainInfo)
+	}
+
 	if chainEnabled {
 		// Sync the with the given Ethereum backend:
 		isSynced, _, err := transaction.IsSynced(ctx, chainBackend, maxDelay)
@@ -1082,7 +1115,7 @@ func NewBee(
 	// owed reveal, bounded as above.
 	if chainEnabled {
 		cctx, cancel := context.WithTimeout(ctx, startChecksTimeout)
-		res, err := runStartChecks(cctx, logger, chainBackend, chainCfg, *profile, o.BlockTime, o.BlockTimeSet, runsLottery, startCheckRoundLength(roundTracker, persistedChain, havePersistedChain), checkFailures)
+		res, err := runStartChecks(cctx, logger, chainBackend, chainCfg, *profile, o.BlockTime, o.BlockTimeSet, runsLottery, startCheckRoundLength(roundTracker, persistedChain, havePersistedChain), checkFailures, &startChecks)
 		cancel()
 		startChecks.add(res)
 		if err != nil {
@@ -1458,6 +1491,7 @@ func NewBee(
 	if err != nil {
 		return nil, fmt.Errorf("init batch service: %w", err)
 	}
+	chainInfo.setSnapshotUsed(snapshotLoaded)
 	if snapshotLoaded {
 		// The snapshot rebuilt the store up to its block height, so the node can
 		// already serve postage requests while the remaining gap syncs live.
@@ -1511,6 +1545,7 @@ func NewBee(
 				startChecks.unread(chaincheck.BlockContinuity)
 			case cs.Block > blockHeight:
 				checkFailures.Fail(chaincheck.BlockContinuity)
+				startChecks.refuse(chaincheck.BlockContinuity)
 				return nil, postageAheadOfHeadError(blockHeight, startupBlockHeightChecks, cs.Block)
 			default:
 				startChecks.pass(chaincheck.BlockContinuity)
@@ -2095,6 +2130,7 @@ func NewBee(
 		apiService.EnableFullAPI()
 
 		apiService.SetRedistributionAgent(agent)
+		chainInfo.setAgent(agent)
 
 		// api metrics are constructed on api.Service.Configure
 		apiService.MustRegisterMetrics(apiService.Metrics()...)

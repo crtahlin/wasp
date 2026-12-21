@@ -138,7 +138,9 @@ func TestNewBeeWiresBlockOrder(t *testing.T) {
 	s := strings.Join(strings.Fields(src.String()), " ")
 	order := []string{
 		"clearHighestHeadOnResync(logger, stateStore, o.Resync)",
-		"revealer.UseBlockOrder(storageincentives.NewBlockOrder(",
+		// kept in a variable for GET /chain (#916)
+		"blockOrder = storageincentives.NewBlockOrder(",
+		"revealer.UseBlockOrder(blockOrder)",
 		"b.startRevealer(revealer, o.StopWaitForReveal)",
 	}
 	last := -1

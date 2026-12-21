@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -259,6 +260,9 @@ type Service struct {
 	validate                 *validator.Validate
 
 	redistributionAgent *storageincentives.Agent
+
+	// chainInfo is GET /chain's source, set while the API serves (#916)
+	chainInfo atomic.Pointer[chainInfoSource]
 
 	statusService *status.Service
 	isWarmingUp   bool

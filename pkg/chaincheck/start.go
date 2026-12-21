@@ -90,7 +90,25 @@ type StartOptions struct {
 	OtherRedistribution []ContractRef
 	Logger              log.Logger
 	Failures            *Failures
+	// OnOutcome, when not nil, is called as a check's outcome moves up in
+	// the run of the active version, with OutcomePassed, OutcomeNotRead or
+	// OutcomeRefused, in the order the checks run and before Start
+	// returns. It is not called from the warn-only runs of the other
+	// Redistribution versions. GET /chain shows the outcomes while the
+	// checks run (#916).
+	OnOutcome func(check, outcome string)
 }
+
+// The outcomes of a check, as OnOutcome and GET /chain name them (#916).
+// OutcomeDisagreed is the overlay check's (check 7), which disagrees
+// without refusing; OutcomeNotRun is a check that has not run (yet).
+const (
+	OutcomePassed    = "passed"
+	OutcomeNotRead   = "not-read"
+	OutcomeDisagreed = "disagreed"
+	OutcomeRefused   = "refused"
+	OutcomeNotRun    = "not-run"
+)
 
 // ContractRef is one more Redistribution version to check warn-only.
 type ContractRef struct {
@@ -114,6 +132,10 @@ type Result struct {
 	// Warnings are the disagreements of the warn-only checks of the other
 	// Redistribution versions (#947).
 	Warnings []string
+	// StoragePriceOracle is the address Redistribution.OracleContract()
+	// answered in check 3 of the active version; nil when the read was not
+	// made or failed (#916).
+	StoragePriceOracle *common.Address
 }
 
 // RefusalError is a start refusal of one check.
@@ -140,11 +162,29 @@ type run struct {
 	// failure and an entry in warnings, never a refusal (#947).
 	warnOnly bool
 	warnings []string
+	// oracle is what Redistribution.OracleContract() answered in links
+	oracle *common.Address
 }
 
 func (r *run) set(check string, o outcome) {
 	if o > r.state[check] {
 		r.state[check] = o
+		if !r.warnOnly && r.o.OnOutcome != nil {
+			r.o.OnOutcome(check, o.name())
+		}
+	}
+}
+
+// name is the outcome's name for OnOutcome; a disagreement in a run that
+// is not warn-only refuses the start.
+func (o outcome) name() string {
+	switch o {
+	case passed:
+		return OutcomePassed
+	case notRead:
+		return OutcomeNotRead
+	default:
+		return OutcomeRefused
 	}
 }
 
@@ -213,7 +253,7 @@ func Start(ctx context.Context, o StartOptions) (Result, error) {
 		}
 	}
 
-	res := Result{MeasuredBlockTime: measured, Warnings: warnings}
+	res := Result{MeasuredBlockTime: measured, Warnings: warnings, StoragePriceOracle: r.oracle}
 	for _, n := range Names() {
 		switch r.state[n] {
 		case passed:
@@ -407,6 +447,10 @@ func (r *run) links(ctx context.Context) {
 		expect("Redistribution.Stakes()", got, a.Staking, settingOf(ContractStaking))
 	}
 	rOracle, rOK := read("Redistribution.OracleContract()", a.Redistribution, abis.Redistribution, "OracleContract")
+	if rOK {
+		got := rOracle
+		r.oracle = &got
+	}
 	sOracle, sOK := read("Staking.OracleContract()", a.Staking, abis.Staking, "OracleContract")
 	if rOK && sOK {
 		if rOracle != sOracle {

@@ -100,7 +100,7 @@ func (f *Failures) Metrics() []prometheus.Collector {
 	return []prometheus.Collector{f.vec}
 }
 
-// Count returns the count of the named check; for tests.
+// Count returns the count of the named check; for tests and the API.
 func (f *Failures) Count(check string) float64 {
 	if f == nil {
 		return 0

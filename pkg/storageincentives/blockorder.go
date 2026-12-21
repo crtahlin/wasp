@@ -326,6 +326,24 @@ func (b *BlockOrder) SteppedBack() bool {
 	return b.state != stepNone
 }
 
+// StepBackState names the step-back state: "none", "unconfirmed" or
+// "confirmed"; "none" for an inert block order (#916).
+func (b *BlockOrder) StepBackState() string {
+	if !b.active {
+		return "none"
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	switch b.state {
+	case stepUnconfirmed:
+		return "unconfirmed"
+	case stepConfirmed:
+		return "confirmed"
+	default:
+		return "none"
+	}
+}
+
 // suspect reports whether the block the node estimates, or an unresolved
 // step back, calls for a real head to be read.
 func (b *BlockOrder) suspect(estimate uint64) bool {
