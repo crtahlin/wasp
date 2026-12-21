@@ -37,7 +37,7 @@ Every lottery transaction is sent through `sendAndWait` (`pkg/storageincentives/
 
 `AddFee` (`pkg/storageincentives/redistributionstate.go:451-462`) asks `TransactionFee` (`pkg/transaction/transaction.go:1132-1138`) and adds the answer to `Status.Fees`. **No per-kind gas figure is kept anywhere.**
 
-`TransactionFee` returns `trx.Cost()`, which for an EIP-1559 transaction is gas limit × fee cap plus value: the most the transaction could have cost, not what it paid (read from code; the size of the difference is not measured). This does not affect the funds check and is not changed here; see "Upstream portability".
+Whether `Status.Fees` counts the fee paid or the maximum cost is [#1020](https://github.com/crtahlin/wasp/issues/1020); it does not affect the funds check and is not changed here.
 
 ### What a lottery transaction's gas limit is (read from code)
 
@@ -62,10 +62,11 @@ The commit spends from the balance the check approved; the reveal must still be 
 
 ## Hypothesis
 
-If the node remembers the gas its own recent commits, reveals and claims used, from their receipts, and the check requires the larger of today's figure and five rounds of that gas, then:
+If the node remembers the gas its own recent commits, reveals and claims used, from their receipts, and, where the chain profile turns it on, the check requires the larger of today's figure and five rounds of that gas, then:
 
-1. on a chain whose gas schedule or contract makes the lottery more expensive, the node stops starting rounds it cannot finish after it has seen one round's real gas, instead of committing and then failing its reveal;
-2. on Gnosis today, the required balance stays exactly today's for a node whose commit plus reveal plus claim stays at or below 750,000 gas per round, and is never lower than today's.
+1. on a chain whose gas schedule or contract makes the lottery more expensive, a node with the key on stops starting rounds it cannot finish after it has seen one round's real gas, instead of committing and then failing its reveal;
+2. with the key on, the required balance is never lower than today's, and equals today's for a node whose commit plus reveal plus claim stays at or below 750,000 gas per round;
+3. with no profile and in the `gnosis` preset the key is off, so a Gnosis node decides exactly as today. The records are still collected and shown, so an operator, and Part A of the measurement, can see what the check would require.
 
 What this does not cover: the very first round on a new gas schedule (no receipt from it yet), and a claim on a node that has never won (no claim receipt). Both keep today's fixed figure for the missing part. See "Remaining risks".
 
@@ -81,7 +82,7 @@ What this does not cover: the very first round on a new gas schedule (no receipt
 
 **E. Use the gas limit the node sent instead of the gas used.** Each lottery transaction is sent with at least 800,000 (read from code, above), so five rounds would be at least 12,000,000 gas, 3.2 times today's (calculated). That changes behaviour on Gnosis for every node, which rule 8's "defaults equal today" excludes.
 
-**Chosen: B, with N = 5.** It follows the issue's intent, adds one small persisted record, and is robust to the round-to-round variation that A is not. N = 5 is a compiled-in constant, not a setting: it only decides how long an expensive receipt is remembered, and nothing measured says another value is better (rule 8). The fallback for a kind with no record is today's 250,000, so a node that has not played is exactly where it is today.
+**Chosen: B, with N = 5.** It follows the issue's intent, adds one small persisted record, and is robust to the round-to-round variation that A is not. N = 5 is a compiled-in constant, not a setting: it only decides how long an expensive receipt is remembered, and nothing measured says another value is better (rule 8). The fallback for a kind with no record is today's 250,000, so a node that has not played is exactly where it is today. Whether the check uses the records at all is the chain-profile key of section 4, off by default.
 
 ## Design
 
@@ -140,42 +141,56 @@ P is unchanged: today's fee cap with the history tip (`agent.go:1546-1556`). `ro
 
 **Combination with #905.** #905 makes 15 and 250,000 the chain-profile parameters `fees.funds-check.transactions` and `fees.funds-check.gas-each`. With them, `rounds = transactions / 3` and the fallback per kind is `gas-each`. Integer division counts only whole rounds: a value that is not a multiple of 3 rounds down. Until #905 lands, the compiled-in constants are used.
 
-### 4. What changes on Gnosis
+### 4. The switch, and what changes on Gnosis
 
-- **A node that has not played, or whose records are low:** required balance exactly today's. Before a claim is recorded, the claim counts as 250,000, so the requirement rises only when the highest commit plus the highest reveal of the last five exceeds 500,000 gas (calculated: 750,000 − 250,000). With the replay's medians (160,000 + 200,000 = 360,000) it does not.
-- **A node that has won at least once in its last five claims:** the requirement rises above today's when the highest commit, reveal and claim of the last five add up to more than 750,000. With the replay's medians that sum is 810,000, so the required balance is 4,050,000 × P instead of 3,750,000 × P, 8 % higher (calculated from model inputs over two rounds; the measurement below decides the real figure).
-- **The requirement is never lower than today's.**
-- **What a node deciding not to play sees.** A node whose balance lies between today's requirement and the new one skips the round where today it plays. It logs the same `insufficient funds to play in next round` line and increments the same counter. `GET /redistributionstate` shows `hasSufficientFunds: false`, the higher `minimumGasFunds`, and the gas figures behind it (section 5). That node could today afford the round in most cases, because a round where it does not win costs 360,000 gas (calculated from the medians). This is the behaviour change, and it is the cost of the protection: the stricter check is the side that never freezes a stake.
+**The key.** `fees.funds-check.gas-from-receipts`, a boolean in the chain profile, the name chain-profile spec section 10.2 gave it. It sits in the `fees.funds-check` block that #905 creates, so #910 is implemented after #905 (chain-profile spec, "Implementation order", item 8).
 
-No new setting. The rule 8 question is whether this behaviour change needs a switch. Chain-profile spec section 10.2 proposed `fees.funds-check.gas-from-receipts`, default `false`. This spec proposes no switch, because:
-- the change can only raise the requirement, and only after the node has seen its own transactions use more gas than the fixed figure assumes;
-- a switch that is off by default on Gnosis would be off at the moment it is needed, when Gnosis adopts Glamsterdam on a date not announced;
-- the measurement below states how many Gnosis nodes the 8 % case reaches before the change merges. If it shows that many nodes would skip rounds they can afford, the switch from section 10.2 is added instead, with the cost table below.
-
-If the switch is added, raising and lowering cost as follows:
-
-| Value | Raising it costs | Lowering it costs |
+| Profile | Value | Why |
 |---|---|---|
-| `gas-from-receipts` (on) | the node skips rounds when its balance is between today's figure and five rounds of its observed gas | (off) the node can commit on a balance that does not pay its reveal after a gas increase, and a missed reveal freezes its stake |
-| N, records kept (5, compiled in) | an expensive round keeps the requirement high for longer | a cheap round lowers the requirement sooner, possibly before an expensive round |
+| no profile | `false` | the epic's constraint: defaults keep today's Gnosis behaviour |
+| `gnosis` | `false` | same |
+| `gnosis-eez` | `false` | no measurement of gas on that chain exists |
+| `sepolia` | `false` until Part B | Part B measures commit, reveal and claim gas after Glamsterdam; turning it on is a later, separate change gated on that measurement |
+| `ethereum` | `false` until measured | same shape: measure first, then change the preset (rule 8) |
 
-None of this costs other nodes anything. The added receipt reads cost the RPC provider at most three calls per round.
+**Records are collected in every case.** Sections 1 and 2 run whatever the key says: the receipt read costs at most three RPC calls per round, and the records make `fundsCheckGas` (section 5) and Part A of the measurement useful on a node with the key off. Only the formula of section 3 depends on the key. With the key off, `required = minTxCountToCover × avgTxGas × P`, today's formula, unchanged.
+
+**What changes on Gnosis.**
+
+- **By default: nothing.** No profile, or the `gnosis` preset, leaves the key off. The required balance is today's 3,750,000 × P in every case. The only visible difference is the new `fundsCheckGas` object in `GET /redistributionstate`, with `active: false`.
+- **With the key turned on by the operator:**
+  - a node that has not played, or whose records are low, has exactly today's requirement. Before a claim is recorded, the claim counts as 250,000, so the requirement rises only when the highest commit plus the highest reveal of the last five exceeds 500,000 gas (calculated: 750,000 − 250,000). With the replay's medians (160,000 + 200,000 = 360,000) it does not;
+  - a node that has won at least once in its last five claims has a higher requirement when its highest commit, reveal and claim of the last five add up to more than 750,000. With the replay's medians that sum is 810,000, so the requirement is 4,050,000 × P instead of 3,750,000 × P, **8 % higher** (calculated from model inputs over two rounds; Part A gives the real figure);
+  - the requirement is never lower than today's;
+  - a node whose balance lies between today's requirement and the new one skips a round it plays today. It logs the same `insufficient funds to play in next round` line and increments the same counter; the API shows `hasSufficientFunds: false` and the higher `minimumGasFunds`.
+
+**Rule 8: what each value of the key costs.**
+
+| Value | What it costs |
+|---|---|
+| `true` | more skipped rounds when the balance is near the requirement. On Gnosis, about 8 % more balance is needed after a win (calculated from the replay's medians), and a node in that gap skips rounds that, when it does not win, would cost it only 360,000 gas (calculated) |
+| `false` | on a chain whose gas is above what the fixed figure assumes, as after Glamsterdam, the node can start a round it cannot finish. If commit plus reveal exceed the balance, the reveal is refused and the missed reveal freezes the stake. If commit and reveal are mined but the claim is not affordable, the node loses that round's reward |
+
+None of this costs other nodes anything. The receipt reads cost the RPC provider at most three calls per round, with the key on or off.
+
+**N = 5 is compiled in, not a setting.** Raising it would keep an expensive round in the requirement for longer; lowering it would let a cheap round lower the requirement sooner. No measurement says another value is better.
 
 ### 5. API
 
 `GET /redistributionstate` gains one object:
 
 ```json
-"fundsCheckGas": {"commit": 160123, "reveal": 201456, "claim": 0, "perRound": 611579, "rounds": 5}
+"fundsCheckGas": {"active": false, "commit": 160123, "reveal": 201456, "claim": 0, "perRound": 611579, "rounds": 5}
 ```
 
-`commit`, `reveal` and `claim` are the highest recorded gas used of the last five, 0 when none is recorded; `perRound` is the sum used by the formula, with 250,000 for each kind with no record; `rounds` is the multiplier. `minimumGasFunds` keeps its meaning (the required balance in wei) and its name; its value is now the formula's. The field is additive, so the API version takes a minor increase (`openapi/Swarm.yaml:4`, and the schema in `openapi/SwarmCommon.yaml:1140`).
+`commit`, `reveal` and `claim` are the highest recorded gas used of the last five, 0 when none is recorded; `perRound` is the sum used by the formula, with 250,000 for each kind with no record; `rounds` is the multiplier; `active` is the value of `gas-from-receipts`. The figures are shown with the key off too, so an operator can see what turning it on would require. `minimumGasFunds` keeps its meaning (the required balance in wei) and its name; with the key on, its value is the formula's. The field is additive, so the API version takes a minor increase (`openapi/Swarm.yaml:4`, and the schema in `openapi/SwarmCommon.yaml:1140`).
 
 The name differs from chain-profile spec section 10.2's `lastGasUsed`, because the values are the highest of five, not the last.
 
 ### 6. Remaining risks
 
-- **The first round after a gas increase** runs on old records or on the floor. It is the round that records the new gas. If the increase is large enough that the floor does not cover commit plus reveal, that round can still fail its reveal. Only a figure from outside the node (option D, or a per-chain preset value through #905's `gas-each`) closes this.
+- **With the key off** (the default everywhere until a measurement changes a preset), none of the protection applies: the node behaves as today, with the exposure described in the rule 8 table of section 4.
+- **The first round after a gas increase** runs on old records or on the floor. It is the round that records the new gas. If the increase is large enough that the floor does not cover commit plus reveal, that round can still fail its reveal. Only a figure from outside the node closes this, for example option D, or a per-chain `gas-each` value, which #905 owns and this spec does not decide.
 - **A claim before the first win** counts as 250,000. A claim that fails for lack of funds loses that round's reward but does not freeze the stake: the contract freezes commits without a reveal (`docs/experiments/reveal-owed/spec.md`, "a commit without a reveal freezes the stake"); nothing is owed after a reveal.
 - **Price changes between the check and the reveal** are outside this change; P is today's.
 
@@ -185,11 +200,13 @@ The name differs from chain-profile spec section 10.2's `lastGasUsed`, because t
 
 ### 8. Tests (written first; each must fail on `main` where marked)
 
-Package `storageincentives`, external test package, with the existing transaction and backend mocks. P is fixed in each test through the mock backend's `SuggestedFeeAndTip` and a history tip equal to the tip.
+Package `storageincentives`, external test package, with the existing transaction and backend mocks. T1 to T13 run with the key on, except where marked; T0b is in `pkg/chainprofile`. P is fixed in each test through the mock backend's `SuggestedFeeAndTip` and a history tip equal to the tip.
 
 | # | Test | Expected | On `main` |
 |---|---|---|---|
-| T1 | No record | `minimumGasFunds` = 3,750,000 × P | passes (guards today's value) |
+| T0 | Key off (no profile), records commit 400,000, reveal 500,000, claim 900,000 | `minimumGasFunds` = 3,750,000 × P; `fundsCheckGas.active` false and the records shown | the requirement part passes (guards today's default); the API part **fails** |
+| T0b | `gnosis` preset and no profile | `gas-from-receipts` is `false` | **fails** (no such key on main) |
+| T1 | Key on, no record | `minimumGasFunds` = 3,750,000 × P | passes (guards today's value) |
 | T2 | Records commit 160,000, reveal 200,000, claim 300,000 | 3,750,000 × P (5 × 660,000 = 3,300,000 is below the floor) | passes (guard) |
 | T3 | Records commit 400,000, reveal 500,000, claim 900,000 | 9,000,000 × P | **fails** (main gives 3,750,000 × P; on main the record call does not compile) |
 | T3b | Only a commit of 700,000 recorded | 5 × (700,000 + 250,000 + 250,000) × P = 6,000,000 × P | **fails** |
@@ -201,13 +218,16 @@ Package `storageincentives`, external test package, with the existing transactio
 | T9 | Key holds bytes that do not decode | floor; one Warning; no error from the check | **fails** |
 | T10 | Receipt read returns an error | nothing recorded; the commit, reveal or claim path returns as today | **fails** |
 | T11 | Balance exactly equal to the requirement | `hasSufficientFunds` false | passes (guards `>`) |
-| T12a/b/c | Commit, reveal and claim paths with a mock receipt of 400,000 gas used | the record of that kind holds 400,000 after the path returns | **fails** |
+| T12a/b/c | Commit, reveal and claim paths with a mock receipt of 400,000 gas used, key **off** | the record of that kind holds 400,000 after the path returns (records are collected with the key off) | **fails** |
 | T13 | `GET /redistributionstate` with records | `fundsCheckGas` as in section 5, `minimumGasFunds` from the formula | **fails** |
 
 **Mutation table.** Each mutation is applied by hand, checked to compile, and checked to be in the file before the tests run (experiment-lifecycle, "Mutation checks that actually prove something").
 
 | Mutation | Caught by |
 |---|---|
+| Ignore the key (always use the records) | T0 |
+| Default the key to `true` in the `gnosis` preset or with no profile | T0b, T0 |
+| Collect records only when the key is on | T12a/b/c |
 | Remove the `max` with the floor (observed gas only) | T2 |
 | Use the last record instead of the highest | T4 |
 | Never drop records beyond five | T4 (second step) |
@@ -224,23 +244,25 @@ Package `storageincentives`, external test package, with the existing transactio
 
 ## Protocol impact
 
-None. The check reads the node's own balance, its own receipts and its own state store. No peer message, protocol ID, overlay derivation or constant fingerprinted in `.github/protocol-freeze.lock` changes. The node sends the same transactions with the same gas limits and fees; it only decides differently, in some cases, whether to start a round. Calls to the redistribution contract are unchanged.
+None. The check reads the node's own balance, its own receipts and its own state store. No peer message, protocol ID, overlay derivation or constant fingerprinted in `.github/protocol-freeze.lock` changes. The node sends the same transactions with the same gas limits and fees; with the key on, it only decides differently, in some cases, whether to start a round; with the key off it decides as today. Calls to the redistribution contract are unchanged.
 
 ## Measurement
 
 Nothing here runs on `bench-1`: its mainnet and testnet nodes are in use by others. All chain data below is read-only and public.
 
-### Part A: gas used on Gnosis, read-only (decides the Gnosis default)
+### Part A: gas used on Gnosis, read-only (what turning the key on would do there)
 
 A script reads the receipts of commit, reveal and claim transactions to the Gnosis redistribution contract over at least 100 consecutive rounds, in **three windows on different days** (rule 7: three runs, with the spread). It reports, per kind: count, median, 90th percentile, maximum. Then, for each node address seen, the formula of section 3 replayed over its own receipts in order, giving the fraction of that node's rounds in which the new requirement exceeds today's, and by how much.
 
 Recorded in `measurement.md` as aggregates only: no node addresses, no transaction hashes of other operators (rule 10). The contract address is in the compiled-in configuration already and may be named.
 
-Pass for "Gnosis behaviour as described in section 4": the reported distributions agree with the replay's medians within the spread, and the fraction of rounds where the requirement rises is stated. Whether that fraction is acceptable without a switch is the operator's decision before merge (section 4).
+Pass for "Gnosis behaviour as described in section 4": the reported distributions agree with the replay's medians within the spread, and the fraction of rounds where the requirement would rise with the key on is stated. The default stays off whatever the fraction; the figure tells an operator what turning it on costs.
 
 ### Part B: gas used on Sepolia after Glamsterdam, read-only
 
 The same script against the Swarm testnet's redistribution contract on Sepolia, three windows after 2026-10-06. This gives the first real figure for commit, reveal and claim under state gas, which #911 also asks for. Reported against Part A per kind: the ratio post-fork Sepolia to Gnosis, and whether the per-round sum exceeds 750,000.
+
+Part B is the gate for turning the key on in the `sepolia` preset. That preset change is a later, separate pull request with Part B's figures in its description; it is not part of this change. The same applies to `ethereum`, with figures from that chain.
 
 ### Part C: the change on a local test chain (shows it works)
 
@@ -248,23 +270,24 @@ The same script against the Swarm testnet's redistribution contract on Sepolia, 
 
 1. **Raising the gas.** First check whether the installed anvil can run with EIP-8037 (`anvil --hardfork` with an Amsterdam fork name). The anvil 1.5.1 installed on 2026-12-21 (built 2025-12-22) lists only `prague` and older in its help text; that list is given as examples, so support is not established either way. If it cannot, the harness applies a contract patch that writes a fixed number of fresh storage slots in `reveal()` and `claim()`, so that each uses a known, larger amount of gas. That needs a harness option to accept a build that does not reproduce the image's bytecode (step 4 of "How the contracts are built" stops on that today); the option is part of the measurement pull request, not of this change.
 2. **Conditions,** three runs each:
-   - (i) change build, balance set with `anvil_setBalance` just below the new requirement after one round has been recorded: the node logs `insufficient funds to play in next round` and does not commit;
-   - (ii) change build, balance just above it: the node commits, reveals, and claims when selected;
+   - (i) change build with `gas-from-receipts: true` in a file profile, balance set with `anvil_setBalance` just below the new requirement after one round has been recorded: the node logs `insufficient funds to play in next round` and does not commit;
+   - (ii) change build with the key on, balance just above it: the node commits, reveals, and claims when selected;
    - (iii) `main` build, same balance as (i): it commits. With the patch large enough that the balance does not cover commit plus reveal, its reveal is refused with `insufficient funds` and the stake is frozen. That shows the failure this change prevents. If the patch cannot be made large enough within the 17,000,000 block gas limit, (iii) is reported as not shown.
 3. Recorded per run: the receipts' gas used per kind, `fundsCheckGas` and `minimumGasFunds` from the API before and after the first recorded round, the balance, and whether the node played.
 4. One run also restarts the node between rounds and checks that `fundsCheckGas` is unchanged afterwards.
+5. (iv) change build with the key off (no profile), same balance as (i), three runs: it commits, as `main` does, and `fundsCheckGas` shows the records with `active: false`.
 
 ### Negative result
 
 - **Part A shows no Gnosis node whose per-round sum exceeds 750,000:** the change does nothing on Gnosis today. That is not a failure: its purpose is a chain with higher gas. Reported as such.
-- **Part B also shows per-round sums below 750,000 on Sepolia after Glamsterdam:** the fixed figure still covers the known chains, and the case for the change rests on future chains alone. The operator decides whether to proceed; the evidence is kept.
-- **Part C (i) plays, or (ii) skips:** the change does not do what it claims. Not merged.
+- **Part B also shows per-round sums below 750,000 on Sepolia after Glamsterdam:** the fixed figure still covers the known chains. The `sepolia` preset keeps the key off, and the evidence is kept for a later chain.
+- **Part C (i) plays, or (ii) skips, or (iv) skips:** the change does not do what it claims. Not merged.
 
 ## Rollout and rollback
 
-No setting. The change is active after the upgrade. A node keeps today's requirement until it has recorded receipts above the fixed figure.
+After the upgrade, every node collects records and shows them in the API; none changes its decision, because the key is off with no profile and in every preset. An operator turns it on with `fees.funds-check.gas-from-receipts: true` in a file profile (chain-profile spec section 2) and restarts. Turning it off again is the same edit; the records stay and are used again if it is turned back on.
 
-Rollback: install the previous build. It never reads `redistribution_gas_used`, so the key is ignored and stays; `fundsCheckGas` disappears from the API; `minimumGasFunds` returns to 3,750,000 × P. A later upgrade on the same chain reads the key again, which is still valid. Deleting the key by hand is never needed.
+Rollback: install the previous build. It never reads `redistribution_gas_used`, so the key is ignored and stays; `fundsCheckGas` disappears from the API; `minimumGasFunds` is 3,750,000 × P, as it is with the key off. An older build treats the profile key as the chain-profile spec's rules for unknown keys say. A later upgrade on the same chain reads the key again, which is still valid. Deleting the key by hand is never needed.
 
 ## Upstream portability
 
@@ -278,28 +301,26 @@ What Ethersphere would need: the new key, one record call at each of its three `
 
 **Not tagged `affects-upstream`.** The fixed figure is not shown to be wrong on any chain Bee runs on: on Gnosis it is above the replay's medians. Part B is the evidence that would justify the tag: if the Swarm testnet's commit plus reveal on Sepolia after Glamsterdam needs more than today's requirement covers, upstream testnet nodes can pass the check and fail their reveal.
 
-**A separate candidate, also not tagged:** `TransactionFee` returns `trx.Cost()`, gas limit × fee cap plus value, in wasp (`transaction.go:1132-1138`), `upstream/v2.8.3` (`transaction.go:607-613`) and `upstream/v2.8.5` (`transaction.go:810-826`). So `fees` in `/redistributionstate` counts the most each lottery transaction could have cost, not what it paid. Read from code only. The evidence for an issue and a tag: one lottery transaction's increment of `fees` compared with its receipt's `gasUsed × effectiveGasPrice`. Out of scope here; worth its own issue.
-
 ## Configuration
 
-None. No new option and no changed default (rule 8). `minTxCountToCover` and `avgTxGas` remain the floor; #905 makes them profile parameters. N = 5 is compiled in (section 4 gives the cost table if a switch is added after Part A).
+One new chain-profile key, `fees.funds-check.gas-from-receipts`, default `false` with no profile and in every preset (section 4 has the table and what each value costs). It is not a command-line flag: like the rest of `fees.*`, it is set in the chain profile. Turning it on in a preset is a separate later change, gated on a measurement of that chain (Part B for `sepolia`). `minTxCountToCover` and `avgTxGas` remain the floor; #905 makes them profile parameters and owns any per-chain value of `gas-each`. N = 5 is compiled in.
 
 ## Documentation in the same pull request
 
-- `docs/DIFFERENCES.md`: a new row, "Balance check before a storage-lottery round": Bee requires 15 × 250,000 gas at the price; wasp requires the larger of that and five rounds of the highest gas used of the node's last five commits, reveals and claims, per chain, shown as `fundsCheckGas`; `main` in the *In wasp* column; no setting and no wire change.
-- `docs/operators/chain-switch.md:211-215` says the node computes `minimumGasFunds` "as 15 transactions of 250,000 gas at the current fee (Code)". Rewritten to the formula, with the note that after a chain switch the records of the old chain are ignored and the first rounds use the floor.
-- `openapi/SwarmCommon.yaml`: `fundsCheckGas` in `RedistributionStatusResponse`; `minimumGasFunds`' description names the formula.
-- `docs/experiments/chain-profile/spec.md` section 10.2: a note that this spec replaces its outline (separate key, highest of five, no switch, `fundsCheckGas`).
+- `docs/DIFFERENCES.md`: a new row, "Balance check before a storage-lottery round": Bee requires 15 × 250,000 gas at the price; wasp shows, as `fundsCheckGas`, the highest gas used of the node's last five commits, reveals and claims, per chain; with `fees.funds-check.gas-from-receipts: true` in the chain profile (default `false`), it requires the larger of Bee's figure and five rounds of that gas; `main` in the *In wasp* column; no wire change.
+- `docs/operators/chain-switch.md:211-215` says the node computes `minimumGasFunds` "as 15 transactions of 250,000 gas at the current fee (Code)". Kept as the default, with a sentence on the key, the formula it turns on, and the note that after a chain switch the records of the old chain are ignored.
+- `openapi/SwarmCommon.yaml`: `fundsCheckGas` in `RedistributionStatusResponse`; `minimumGasFunds`' description names both formulas.
+- The chain-profile configuration reference: the key, its default, and the cost table.
+- `docs/experiments/chain-profile/spec.md` section 10.2: a note that this spec refines its outline (separate state-store key, highest of five, records collected with the key off, `fundsCheckGas`); the key name and its `false` default are kept.
 
 ## Corrections to earlier documents
 
 - Issue #910 cites `agent.go:43`, `:46`, `:1009-1031`, `:716` and `redistributionstate.go:237-247`. On `e88036997` these are `agent.go:55`, `:58`, `:1540-1562`, `:1193` and `redistributionstate.go:451-462`.
-- Chain-profile spec section 10.2 places the records in the persisted status ("It is not a separate state-store key"). This spec uses a separate key, for the downgrade reason `chainstate.go:16-20` gives. It also keeps the last value per kind and proposes a switch defaulting to `false`; this spec keeps the highest of five and proposes no switch, subject to Part A.
+- Chain-profile spec section 10.2 places the records in the persisted status ("It is not a separate state-store key"). This spec uses a separate key, for the downgrade reason `chainstate.go:16-20` gives. It also keeps the last value per kind; this spec keeps the highest of five. Its key `gas-from-receipts`, default `false`, is kept.
 
 ## Open questions
 
-1. Is the behaviour change of section 4 acceptable without a switch once Part A gives the fraction of Gnosis rounds affected? (Operator decision before the implementation merges.)
-2. Should the first-round exposure after a gas increase be closed with a per-chain `gas-each` in #905's presets (for example a higher value for Sepolia once Part B measures it)? That is #905's decision; Part B gives it the number.
-3. Should `fees` in `/redistributionstate` report the fee paid instead of the maximum cost? A separate issue, with the evidence named above.
+1. With Part A's figures, should the `gnosis` preset ever turn the key on, for example once Gnosis adopts Glamsterdam? That is a later preset change with its own measurement, not part of this change.
+2. Per-chain values of `gas-each`, which would cover the first round after a gas increase, belong to #905 and are not decided here.
 
 Generated with help of AI.
