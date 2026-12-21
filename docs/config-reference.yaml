@@ -192,9 +192,13 @@
 # block-sync-interval: 10
 
 ## chain block time, as a duration (250ms, 2s) or a plain number of seconds,
-## from 100ms to 30s; 0 means not set. If set, used as is; if unset, the chain
-## profile's fallback block time is used until the node has measured the
-## chain's block time. Raising it above the chain's real block time makes the
+## from 100ms to 30s; 0 means not set. If set, the stamp TTL, the
+## storage-incentive phase checks and waits, the steps of a lottery transaction
+## and the postage listener use it, while the block-number estimate between
+## header reads and the transaction watchdog still follow the block time
+## measured from the chain; if unset, the chain profile's fallback block time is
+## used until the node has measured the chain's block time. GET /chain shows the
+## value in use and its source. Raising it above the chain's real block time makes the
 ## node notice phase changes and receipts later and report stamp TTLs too long;
 ## lowering it below makes the node poll more often, which costs its RPC
 ## provider more calls, and report stamp TTLs too short. A value outside the

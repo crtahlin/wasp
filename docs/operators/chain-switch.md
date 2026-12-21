@@ -279,8 +279,9 @@ endpoints, so a read fails over when one of them lags or stops at the switch
 - **Without an explicit `block-time`, the node needs no action.** It reads a
   real block header every 10 blocks (`block-sync-interval`) and measures the
   block time from it. Within a few header reads after the switch,
-  `bee_eth_backend_average_block_time_seconds` moves from about 5 to about 2
-  (Code). Until then the node's estimate of the current block runs behind the
+  `blockTime.windowSeconds` in `GET /chain` moves from about 5 to about 2, and
+  `blockTime.spanSeconds` and `blockTime.inUseSeconds` follow over about five
+  minutes (Code). Until then the node's estimate of the current block runs behind the
   chain, so it notices phases a few blocks late (Code).
 - **A round may be missed at the switch, and that is expected.** The round in
   progress keeps its block count, so its remaining phases get shorter in time.
@@ -304,9 +305,16 @@ endpoints, so a read fails over when one of them lags or stops at the switch
 **1. Watch the node** for at least three rounds (about 16 minutes) with the
 table in Part 3. The most important signs:
 
-- `bee_eth_backend_average_block_time_seconds` is near 2.
+- In `GET /chain`, `blockTime.inUseSeconds` is near 2 with `blockTime.source`
+  `measured`. `explicit` with 5 means the node still uses a `block-time`
+  setting: remove it (step 2 of "Before the switch") (Code).
+- In `GET /chain`, `round.length` is 152, `round.source` is `stated`,
+  `round.confirmedAtBlock` keeps rising at every agreeing round check (several
+  times per round), and `round.stopped` is `false` (Code; Measured on the local
+  test chain, `docs/experiments/chain-state-api/measurement.md`).
 - `lastPlayedRound` advances in rounds in which the node is selected.
-- `bee_chain_check_failures_total` stays 0 for every `check` label, with one
+- `bee_chain_check_failures_total`, which `checks.failures` in `GET /chain`
+  shows with the same numbers, stays 0 for every `check` label, with one
   exception: `check="block-continuity"` rising together with
   `bee_storageincentives_block_forward_jumps_total` at the switch is a forward
   jump in block numbers and is expected (Code).
@@ -648,13 +656,20 @@ lists every check that ran, and lists as `not_read` those whose reads failed
 ## Part 3: what to watch
 
 The metrics are on the node's `/metrics` endpoint. The API fields are on the
-node's API.
+node's API. `GET /chain` answers from memory, without a call to the RPC
+endpoint, and from the moment the API server starts, so it can be polled while
+the node restarts (Code).
 
 **Table: what to watch through a chain switch**
 
 | Metric or API field | Normal | Needs action | Action |
 |---|---|---|---|
-| `bee_eth_backend_average_block_time_seconds` | Near the chain's block time: about 5 on Gnosis today, about 2 after the switch | Stays near 5 for more than a few minutes after the switch | Check that the endpoints follow the new chain. This value is measured even with an explicit `block-time`, so compare it with your setting |
+| `blockTime.source` and `blockTime.inUseSeconds` in `GET /chain` | `measured`, about 5 on Gnosis today and about 2 after the switch | `explicit` with 5 after the switch | Remove `block-time` (Part 1, step 2), restart at a safe moment |
+| `round.source`, `round.confirmedAtBlock` and `round.stopped` in `GET /chain` | `stated`, `confirmedAtBlock` rising at every agreeing round check, `stopped` `false` | `stopped` `true`, or `lastMismatchRound` set | "If Swarm deploys new contracts at the switch" |
+| `lottery.activeRedistributionVersion` and `lottery.nextSwitchRound` in `GET /chain` | On Gnosis, 0 and 329983 before round 329983, then 1 and `null` | Version 0 after round 329983, or a `nextSwitchRound` you did not expect | Check "Which wasp version" and the chain profile's redistribution versions |
+| `checks.failures` in `GET /chain` | The same numbers as `bee_chain_check_failures_total` below | As in that row | As in that row |
+| `blockOrder.stepBack` in `GET /chain` | `none` | `unconfirmed` or `confirmed` | "If block numbers did not continue" |
+| `bee_eth_backend_average_block_time_seconds` | Near the chain's block time: about 5 on Gnosis today, about 2 after the switch | Stays near 5 for more than a few minutes after the switch | Check that the endpoints follow the new chain. This value is measured even with an explicit `block-time`, so compare it with your setting. The metric is the window value: it shows the configured value while nothing is measured, and it is missing when more than one RPC endpoint is configured ([#1024](https://github.com/crtahlin/wasp/issues/1024)). `blockTime` in `GET /chain` replaces it for this check (Code) |
 | Warning `the chain's observed block time differs from the block-time setting` | Absent | Present | Remove `block-time` (Part 1, step 2), restart at a safe moment |
 | Warning `the chain's observed block time differs from the default for this network; the observed value is used` | Absent before the switch; once, about 10 minutes after the switch, on a node without `block-time` on the `gnosis` profile | Nothing: it is expected and harmless | Select `gnosis-eez` at a safe restart; the warning then stops |
 | `lastPlayedRound` in `GET /redistributionstate` | Advances in rounds in which the node is selected | Does not advance for several selected rounds | Check `lastSampleDurationSeconds`, funds and the log for the reason |
@@ -664,7 +679,7 @@ node's API.
 | `phase` and `round` in `GET /redistributionstate` | Change with the chain; a round of 152 blocks takes about 5.1 minutes at 2 s blocks (Calculated) | A phase that lasts much longer than its block count times the block time | Check the endpoints and the block time |
 | `batchTTL` in `GET /stamps` | About 2 in 5 of its value before the switch, unless the stamp price changes (Calculated) | Unchanged after the switch | The node uses an explicit `block-time`: remove it |
 | `chainTip` and `block` in `GET /chainstate` | `block` close behind `chainTip` | `block` stops moving while `chainTip` moves | Check the postage listener's errors and the endpoints' log limits (Part 2) |
-| `bee_chain_check_failures_total{check}` | 0 for every check; `check="block-continuity"` rising at the switch together with `bee_storageincentives_block_forward_jumps_total` is an expected forward jump | Above 0 for any other label, or `block-continuity` rising with `bee_storageincentives_block_order_errors_total` (a step back) | The `check` label names the check; the log has the error. For a step back, "If block numbers did not continue" |
+| `bee_chain_check_failures_total{check}` | 0 for every check; `check="block-continuity"` rising at the switch together with `bee_storageincentives_block_forward_jumps_total` is an expected forward jump | Above 0 for any other label, or `block-continuity` rising with `bee_storageincentives_block_order_errors_total` (a step back) | The `check` label names the check; the log has the error. For a step back, "If block numbers did not continue". `checks.failures` in `GET /chain` has the same numbers, and `checks.atStart` the outcome of each check at start |
 | `bee_storageincentives_round_structure_mismatch_total` | 0 | Above 0 | The contracts' round length differs from the node's; see "If Swarm deploys new contracts at the switch" |
 | `bee_storageincentives_round_check_failures_total` | 0, or rising slowly | Rising every round | The endpoint cannot answer calls at past blocks; add an endpoint that can |
 | `bee_storageincentives_block_order_errors_total` and `bee_postage_listener_block_order_errors_total` | 0 | Above 0 | "If block numbers did not continue" |

@@ -23,6 +23,12 @@ func phaseOffsets(l uint64) (revealStart, claimStart uint64) {
 	return l / 4, l / 2
 }
 
+// PhaseOffsets is phaseOffsets for readers outside the package, so they
+// compute the phase boundaries with the same code (#916).
+func PhaseOffsets(l uint64) (revealStart, claimStart uint64) {
+	return phaseOffsets(l)
+}
+
 // LastRevealBlock is the last block of a round's reveal phase in rounds of
 // length l: a reveal owed for the round must be mined by it.
 func LastRevealBlock(round, l uint64) uint64 {

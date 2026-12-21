@@ -437,6 +437,18 @@ func (b *Backend) Active() string {
 	return ep.name
 }
 
+// ActiveIndex is the position of the endpoint currently serving, from 0,
+// in the configured order. GET /chain reports it instead of a URL, which
+// can carry a secret (#916).
+func (b *Backend) ActiveIndex() int {
+	return int(b.active.Load())
+}
+
+// Len is the number of endpoints, connected or not.
+func (b *Backend) Len() int {
+	return len(b.endpoints)
+}
+
 // ActivePublicName names the endpoint currently serving by its position,
 // scheme and host only, without the user information, path or query a
 // configured URL can carry as a secret. See transaction.ActiveEndpointNamer.

@@ -1,7 +1,7 @@
 openapi: 3.0.3
 
 info:
-  version: 8.6.0
+  version: 8.7.0
   title: Wasp API
   description: "API endpoints for interacting with the Swarm network, supporting file operations, messaging, and node management. Wasp is an unofficial experimental distribution of Bee; it is wire-compatible with stock Bee but its HTTP API may diverge where a defect is fixed. Divergences are listed under each affected endpoint."
 
@@ -1906,6 +1906,52 @@ paths:
             application/json:
               schema:
                 $ref: "SwarmCommon.yaml#/components/schemas/ChainState"
+        default:
+          description: Default response
+
+  "/chain":
+    get:
+      summary: Get the chain the node believes it is on
+      description: |
+        Wasp only, not in Bee (wasp #916). Reports, from memory and without a
+        call to the blockchain RPC endpoint, the chain the node uses: chain and
+        network ID, the chain profile and its source, the block time in use
+        with its source and the measured values, the round length with its
+        source and last confirmation, the phase offsets and the sampling
+        budget, the redistribution contract versions with the active one and
+        the next switch round, the staking and postage contracts, the postage
+        confirmation depth, the start checks' outcomes and failure counts, and
+        the highest head with the step-back state. Every field is always
+        present; a value the node does not have is `null`. Durations are
+        numbers of seconds. No RPC endpoint URL, host or key is reported, only
+        the number of endpoints and the position of the active one.
+
+        This endpoint is at the root path only, like `/chainstate`. It answers
+        from the moment the node hands it the chain information, right after
+        the API server starts and before the start checks, and fills in each
+        start check's outcome as it runs. The only local read per request is
+        the lottery round from the node's state store.
+      tags:
+        - Status
+      responses:
+        "200":
+          description: The node's chain information
+          content:
+            application/json:
+              schema:
+                $ref: "SwarmCommon.yaml#/components/schemas/ChainInfo"
+        "403":
+          description: The node runs without a chain (ultra-light node). Message "Chain is disabled. This endpoint is unavailable."
+          content:
+            application/problem+json:
+              schema:
+                $ref: "SwarmCommon.yaml#/components/schemas/ProblemDetails"
+        "503":
+          description: The chain information is not available yet, during the start of the API server. Message "chain information is not available yet".
+          content:
+            application/problem+json:
+              schema:
+                $ref: "SwarmCommon.yaml#/components/schemas/ProblemDetails"
         default:
           description: Default response
 

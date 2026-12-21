@@ -134,6 +134,7 @@ type testServerOptions struct {
 	SyncStatus func() (bool, error)
 
 	BackendOpts                 []backendmock.Option
+	ChainBackend                transaction.Backend // when set, replaces the mock built from BackendOpts
 	Erc20Opts                   []erc20mock.Option
 	BeeMode                     api.BeeNodeMode
 	RedistributionAgent         *storageincentives.Agent
@@ -208,6 +209,9 @@ func newTestServer(t *testing.T, o testServerOptions) (*http.Client, *websocket.
 		erc20APIService = erc20
 	}
 	backend := backendmock.New(o.BackendOpts...)
+	if o.ChainBackend != nil {
+		backend = o.ChainBackend
+	}
 
 	extraOpts := api.ExtraOptions{
 		TopologyDriver:     topologyDriver,

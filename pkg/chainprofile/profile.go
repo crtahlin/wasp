@@ -90,6 +90,33 @@ func redistributionABIName(abi string) string {
 	return "an ABI that has no name in this build"
 }
 
+// ABINameUnnamed is what RedistributionABIName and StakingABIName give
+// for an ABI no name stands for.
+const ABINameUnnamed = "unnamed"
+
+// RedistributionABIName is the name of a Redistribution ABI, or
+// ABINameUnnamed when no name stands for it; GET /chain reports it (#916).
+func RedistributionABIName(abi string) string {
+	for _, n := range ABINames() {
+		if a, _ := RedistributionABI(n); a == abi {
+			return n
+		}
+	}
+	return ABINameUnnamed
+}
+
+// StakingABIName is the name of a staking ABI, or ABINameUnnamed when no
+// name stands for it. Both names stand for the one staking ABI, so it
+// gives the first, v0.9.4 (#916).
+func StakingABIName(abi string) string {
+	for _, n := range ABINames() {
+		if a, _ := StakingABI(n); a == abi {
+			return n
+		}
+	}
+	return ABINameUnnamed
+}
+
 // DefaultBlocksPerRound is the round length of the v0.9.4 contracts.
 const DefaultBlocksPerRound = 152
 
