@@ -80,6 +80,7 @@ type fakeLotteryContract struct {
 	// round answers CurrentRound; nil fails it.
 	round     func() uint64
 	commitAt  []uint64 // blocks the commits were sent at
+	playAt    []uint64 // blocks the play checks were made at
 	claimErr  error
 	saltReads int
 }
@@ -95,6 +96,7 @@ func (c *fakeLotteryContract) ReserveSalt(context.Context) ([]byte, error) {
 func (c *fakeLotteryContract) IsPlaying(ctx context.Context, _ uint8) (bool, error) {
 	c.log.add("play:" + c.name)
 	c.mu.Lock()
+	c.playAt = append(c.playAt, c.chain.block())
 	hang := c.playHang
 	c.playHang = false // only the first call hangs
 	c.mu.Unlock()

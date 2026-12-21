@@ -175,7 +175,10 @@ func TestNewBeeReadsProfileKeys(t *testing.T) {
 		"storageincentives.NewRevealer(redistributionState, redistributionContracts, transactionService, chainBackend, blockTime, plan.roundLength, logger)",
 		"revealer.SetCancelAtRemainingBlocks(profile.StorageIncentives.CancelAtRemainingBlocks)",
 		"roundTracker = newRoundTracker(logger, profile.StorageIncentives, plan.roundLength, chainBackend, blockTime, o.BlockSyncInterval, revealer,",
-		"redistribution.NewVersionedRoundReader(transactionService, redistribution.RoundReaderVersionsOf(redistributionContracts), roundOf, profile.Contracts.StoragePriceOracle)",
+		"roundReader := redistribution.NewVersionedRoundReader(transactionService, redistribution.RoundReaderVersionsOf(redistributionContracts), versionAt, profile.Contracts.StoragePriceOracle)",
+		// #1026: the round reads and the tracker follow the round schedule
+		"roundReader, checkFailures, plan.versions)",
+		"return config.VersionIndexAt(plan.versions, sched, block)",
 		"revealer.UseRoundTracker(roundTracker)",
 		"if pending == nil && !profile.StorageIncentives.Auto {",
 		"pending = roundTracker.CheckAtStart(cctx)",

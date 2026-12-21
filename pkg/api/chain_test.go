@@ -158,15 +158,16 @@ const fullChainJSON = `{
     "round": 329890,
     "activeRedistributionVersion": 0,
     "nextSwitchRound": 329983,
+    "nextSwitchBlock": null,
     "committingWith": {"roundLength": 152, "chainID": 100, "redistribution": "0x5069cdfb3d9e56d23b1caee83ce6109a7e4fd62d", "confirmedAtBlock": 50143280}
   },
   "contracts": {
     "redistribution": [
-      {"version": 0, "address": "0x5069cdfb3d9e56d23b1caee83ce6109a7e4fd62d", "abi": "v0.9.4", "fromRound": 0},
-      {"version": 1, "address": "0xf33a7b949c077b5c88534180b84876e07f8a4d06", "abi": "v0.9.5", "fromRound": 329983}
+      {"version": 0, "address": "0x5069cdfb3d9e56d23b1caee83ce6109a7e4fd62d", "abi": "v0.9.4", "fromRound": 0, "fromBlock": null, "roundLength": null},
+      {"version": 1, "address": "0xf33a7b949c077b5c88534180b84876e07f8a4d06", "abi": "v0.9.5", "fromRound": 329983, "fromBlock": null, "roundLength": null}
     ],
     "staking": [
-      {"version": 0, "address": "0x0000000000000000000000000000000000000a01", "abi": "v0.9.4", "fromRound": 0}
+      {"version": 0, "address": "0x0000000000000000000000000000000000000a01", "abi": "v0.9.4", "fromRound": 0, "fromBlock": null, "roundLength": null}
     ],
     "postageStamp": "0x0000000000000000000000000000000000000a02",
     "postageStampStartBlock": 31305656,
@@ -230,8 +231,8 @@ const lightChainJSON = `{
   "round": null,
   "lottery": null,
   "contracts": {
-    "redistribution": [{"version": 0, "address": "0x5069cdfb3d9e56d23b1caee83ce6109a7e4fd62d", "abi": "v0.9.4", "fromRound": 0}],
-    "staking": [{"version": 0, "address": "0x0000000000000000000000000000000000000a01", "abi": "unnamed", "fromRound": 0}],
+    "redistribution": [{"version": 0, "address": "0x5069cdfb3d9e56d23b1caee83ce6109a7e4fd62d", "abi": "v0.9.4", "fromRound": 0, "fromBlock": null, "roundLength": null}],
+    "staking": [{"version": 0, "address": "0x0000000000000000000000000000000000000a01", "abi": "unnamed", "fromRound": 0, "fromBlock": null, "roundLength": null}],
     "postageStamp": "0x0000000000000000000000000000000000000a02",
     "postageStampStartBlock": 31305656,
     "token": "0x0000000000000000000000000000000000000a03",
@@ -266,7 +267,7 @@ const autoRoundJSON = `{
 }`
 
 const earlyLotteryJSON = `{
-  "round": null, "activeRedistributionVersion": null, "nextSwitchRound": null,
+  "round": null, "activeRedistributionVersion": null, "nextSwitchRound": null, "nextSwitchBlock": null,
   "committingWith": {"roundLength": 0, "chainID": 100, "redistribution": "0x5069cdfb3d9e56d23b1caee83ce6109a7e4fd62d", "confirmedAtBlock": null}
 }`
 

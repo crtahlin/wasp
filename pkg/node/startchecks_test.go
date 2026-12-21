@@ -393,7 +393,7 @@ func TestNewBeeWiresChainChecks(t *testing.T) {
 	}
 	s := strings.Join(strings.Fields(src.String()), " ")
 	for _, want := range []string{
-		"profile.Contracts.StoragePriceOracle), checkFailures)",
+		"roundReader, checkFailures, plan.versions)",
 		"Failures: checkFailures,",
 		"listener.WithCheckFailures(checkFailures)",
 		"runStartChecks(cctx, logger, chainBackend, chainCfg, *profile, o.BlockTime, o.BlockTimeSet, runsLottery, startCheckRoundLength(roundTracker, persistedChain, havePersistedChain), checkFailures, &startChecks)",

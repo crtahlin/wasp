@@ -195,9 +195,9 @@ func TestPinAgrees(t *testing.T) {
 	if src, _ := tr.Source(); src != RoundSourceUnconfirmed {
 		t.Fatalf("source before any check %s", src)
 	}
-	tr.Pin(t.Context(), 10)
-	if !tr.MayPlay(10) || tr.mismatches(t) != 0 || tr.failures(t) != 0 {
-		t.Fatalf("may play %v, mismatches %v, failures %v", tr.MayPlay(10), tr.mismatches(t), tr.failures(t))
+	tr.Pin(t.Context(), 0, 10)
+	if !tr.MayPlay(0, 10) || tr.mismatches(t) != 0 || tr.failures(t) != 0 {
+		t.Fatalf("may play %v, mismatches %v, failures %v", tr.MayPlay(0, 10), tr.mismatches(t), tr.failures(t))
 	}
 	if src, at := tr.Source(); src != RoundSourceStated || at != f.head || confirmed != f.head {
 		t.Fatalf("source %s at %d, confirmed %d; want stated at %d", src, at, confirmed, f.head)
@@ -222,11 +222,11 @@ func TestPinWindow(t *testing.T) {
 	} {
 		f := &fakeContracts{length: 152, head: 10*152 + tc.offset}
 		tr := newTracker(f, RoundTrackerOptions{Length: 152})
-		tr.Pin(t.Context(), 10)
+		tr.Pin(t.Context(), 0, 10)
 		if got := tr.failures(t) == 1; got != tc.failed {
 			t.Errorf("head B+%d: failed %v, want %v", tc.offset, got, tc.failed)
 		}
-		if tr.mismatches(t) != 0 || !tr.MayPlay(10) {
+		if tr.mismatches(t) != 0 || !tr.MayPlay(0, 10) {
 			t.Errorf("head B+%d: a window miss stopped play", tc.offset)
 		}
 		if tc.failed && f.readCount() != 0 {
@@ -251,11 +251,11 @@ func TestPinAgainstOtherDeployments(t *testing.T) {
 		name := fmt.Sprintf("length %d origin %d oracle %d", f.length, f.origin, f.oracleLength)
 		f.head = 1000*152 + 2
 		tr := newTracker(f, RoundTrackerOptions{Length: 152})
-		tr.Pin(t.Context(), 1000)
-		if tr.MayPlay(1000) || tr.mismatches(t) != 1 {
-			t.Errorf("%s: may play %v, mismatches %v; want a disagreement", name, tr.MayPlay(1000), tr.mismatches(t))
+		tr.Pin(t.Context(), 0, 1000)
+		if tr.MayPlay(0, 1000) || tr.mismatches(t) != 1 {
+			t.Errorf("%s: may play %v, mismatches %v; want a disagreement", name, tr.MayPlay(0, 1000), tr.mismatches(t))
 		}
-		if !tr.MayPlay(1001) || tr.Stopped() {
+		if !tr.MayPlay(0, 1001) || tr.Stopped() {
 			t.Errorf("%s: one unconfirmed disagreement stopped play", name)
 		}
 	}
@@ -268,10 +268,10 @@ func TestFailedReadKeepsPlay(t *testing.T) {
 
 	f := &fakeContracts{length: 152, head: 10*152 + 1, fail: func(string, uint64) error { return errReadFailed }}
 	tr := newTracker(f, RoundTrackerOptions{Length: 152})
-	tr.Pin(t.Context(), 10)
-	tr.Pin(t.Context(), 10)
-	if !tr.MayPlay(10) || tr.Stopped() || tr.mismatches(t) != 0 || tr.failures(t) != 2 {
-		t.Fatalf("may play %v stopped %v mismatches %v failures %v", tr.MayPlay(10), tr.Stopped(), tr.mismatches(t), tr.failures(t))
+	tr.Pin(t.Context(), 0, 10)
+	tr.Pin(t.Context(), 0, 10)
+	if !tr.MayPlay(0, 10) || tr.Stopped() || tr.mismatches(t) != 0 || tr.failures(t) != 2 {
+		t.Fatalf("may play %v stopped %v mismatches %v failures %v", tr.MayPlay(0, 10), tr.Stopped(), tr.mismatches(t), tr.failures(t))
 	}
 	if err := tr.CheckAtStart(t.Context()); err != nil {
 		t.Fatalf("a failed read refused the start: %v", err)
@@ -290,8 +290,8 @@ func TestDisagreementOneFailedReadStillDisagrees(t *testing.T) {
 		return nil
 	}}
 	tr := newTracker(f, RoundTrackerOptions{Length: 152})
-	tr.Pin(t.Context(), 1000)
-	if tr.MayPlay(1000) {
+	tr.Pin(t.Context(), 0, 1000)
+	if tr.MayPlay(0, 1000) {
 		t.Fatal("played a round whose pin disagreed")
 	}
 }
@@ -307,13 +307,13 @@ func TestConfirmation(t *testing.T) {
 		t.Parallel()
 		f := &fakeContracts{length: 76, head: 1000*152 + 2}
 		tr := newTracker(f, RoundTrackerOptions{Length: 152})
-		tr.Pin(t.Context(), 1000)
+		tr.Pin(t.Context(), 0, 1000)
 		if tr.Stopped() {
 			t.Fatal("stopped on the first disagreement")
 		}
 		f.setHead(1001*152 + 2)
-		tr.Pin(t.Context(), 1001)
-		if !tr.Stopped() || tr.MayPlay(1002) {
+		tr.Pin(t.Context(), 0, 1001)
+		if !tr.Stopped() || tr.MayPlay(0, 1002) {
 			t.Fatal("the same disagreement at the next pin did not stop play")
 		}
 	})
@@ -324,14 +324,14 @@ func TestConfirmation(t *testing.T) {
 		tr := newTracker(f, RoundTrackerOptions{Length: 152})
 		wrong := uint64(7)
 		f.wrongOnce = &wrong
-		tr.Pin(t.Context(), 1000)
+		tr.Pin(t.Context(), 0, 1000)
 		f.setHead(1001*152 + 2)
-		tr.Pin(t.Context(), 1001)
+		tr.Pin(t.Context(), 0, 1001)
 		wrong2 := uint64(7)
 		f.wrongOnce = &wrong2
 		f.setHead(1002*152 + 2)
-		tr.Pin(t.Context(), 1002)
-		if tr.Stopped() || !tr.MayPlay(1003) || tr.MayPlay(1002) || !tr.MayPlay(1001) {
+		tr.Pin(t.Context(), 0, 1002)
+		if tr.Stopped() || !tr.MayPlay(0, 1003) || tr.MayPlay(0, 1002) || !tr.MayPlay(0, 1001) {
 			t.Fatal("two disagreements with an agreement between were taken as confirmed")
 		}
 	})
@@ -340,7 +340,7 @@ func TestConfirmation(t *testing.T) {
 		t.Parallel()
 		f := &fakeContracts{length: 76, head: 1000*152 + 2, other: &fakeContracts{length: 76}}
 		tr := newTracker(f, RoundTrackerOptions{Length: 152})
-		tr.Pin(t.Context(), 1000)
+		tr.Pin(t.Context(), 0, 1000)
 		if !tr.Stopped() {
 			t.Fatal("the same answer from a second endpoint did not stop play")
 		}
@@ -350,13 +350,13 @@ func TestConfirmation(t *testing.T) {
 		t.Parallel()
 		f := &fakeContracts{length: 76, head: 1000*152 + 2, other: &fakeContracts{length: 152}}
 		tr := newTracker(f, RoundTrackerOptions{Length: 152})
-		tr.Pin(t.Context(), 1000)
+		tr.Pin(t.Context(), 0, 1000)
 		f.setHead(1001*152 + 2)
-		tr.Pin(t.Context(), 1001)
-		if tr.Stopped() || !tr.MayPlay(1002) {
+		tr.Pin(t.Context(), 0, 1001)
+		if tr.Stopped() || !tr.MayPlay(0, 1002) {
 			t.Fatal("play stopped although a second endpoint agreed with the length")
 		}
-		if tr.MayPlay(1000) {
+		if tr.MayPlay(0, 1000) {
 			t.Fatal("the round of the disagreement was played")
 		}
 	})
@@ -366,13 +366,13 @@ func TestConfirmation(t *testing.T) {
 		other := &fakeContracts{length: 152, fail: func(string, uint64) error { return errReadFailed }}
 		f := &fakeContracts{length: 76, head: 1000*152 + 2, other: other}
 		tr := newTracker(f, RoundTrackerOptions{Length: 152})
-		tr.Pin(t.Context(), 1000)
+		tr.Pin(t.Context(), 0, 1000)
 		other.mu.Lock()
 		other.fail = nil
 		other.mu.Unlock()
 		f.setHead(1001*152 + 2)
-		tr.Pin(t.Context(), 1001)
-		if tr.Stopped() || !tr.MayPlay(1002) {
+		tr.Pin(t.Context(), 0, 1001)
+		if tr.Stopped() || !tr.MayPlay(0, 1002) {
 			t.Fatal("play stopped for the run although the second endpoint agreed at the second disagreement")
 		}
 	})
@@ -382,10 +382,10 @@ func TestConfirmation(t *testing.T) {
 		other := &fakeContracts{length: 152}
 		f := &fakeContracts{length: 76, head: 1000*152 + 2, other: other}
 		tr := newTracker(f, RoundTrackerOptions{Length: 152})
-		tr.Pin(t.Context(), 1000)
+		tr.Pin(t.Context(), 0, 1000)
 		other.fail = func(string, uint64) error { return errReadFailed }
 		f.setHead(1001*152 + 2)
-		tr.Pin(t.Context(), 1001)
+		tr.Pin(t.Context(), 0, 1001)
 		if tr.Stopped() {
 			t.Fatal("the active endpoint alone confirmed a disagreement the second endpoint had contradicted")
 		}
@@ -498,12 +498,12 @@ func TestAutoLearnsAfterTwoPins(t *testing.T) {
 	f := &fakeContracts{length: 76}
 	var learned uint64
 	tr := newTracker(f, RoundTrackerOptions{Auto: true, OnLearned: func(l uint64) { learned = l }})
-	if tr.Length() != 0 || tr.MayPlay(10) {
+	if tr.Length() != 0 || tr.MayPlay(0, 10) {
 		t.Fatal("auto plays before it knows the length")
 	}
 	// the first change, round 9 to 10 at block 760
 	learn(t, tr, f, 745, 765)
-	if tr.Length() != 0 || tr.MayPlay(10) {
+	if tr.Length() != 0 || tr.MayPlay(0, 10) {
 		t.Fatal("learned from one pin")
 	}
 	before := f.readCount()
@@ -511,8 +511,8 @@ func TestAutoLearnsAfterTwoPins(t *testing.T) {
 	if tr.Length() != 76 || learned != 76 {
 		t.Fatalf("length %d, learned %d, want 76", tr.Length(), learned)
 	}
-	if src, _ := tr.Source(); src != RoundSourceLearned || !tr.MayPlay(11) {
-		t.Fatalf("source %s, may play %v", src, tr.MayPlay(11))
+	if src, _ := tr.Source(); src != RoundSourceLearned || !tr.MayPlay(0, 11) {
+		t.Fatalf("source %s, may play %v", src, tr.MayPlay(0, 11))
 	}
 	// 8 heads, a halving of a 10-block interval (at most 4 reads) and 2
 	// PriceOracle reads
@@ -588,7 +588,7 @@ func TestAutoDoesNotLearn(t *testing.T) {
 	f := &fakeContracts{length: 76}
 	tr := newTracker(f, RoundTrackerOptions{Auto: true, Validate: func(l uint64) error { return ValidateRoundCounts(l, 5, 20) }})
 	learn(t, tr, f, 745, 845)
-	if tr.Length() != 0 || !tr.Stopped() || tr.MayPlay(11) {
+	if tr.Length() != 0 || !tr.Stopped() || tr.MayPlay(0, 11) {
 		t.Fatalf("length %d stopped %v: a learned length that a count does not fit was used", tr.Length(), tr.Stopped())
 	}
 }
@@ -603,11 +603,11 @@ func TestPhaseSplit(t *testing.T) {
 		t.Parallel()
 		f := &fakeContracts{length: 152, head: 10*152 + 38}
 		tr := newTracker(f, RoundTrackerOptions{Length: 152})
-		tr.PhaseSplit(t.Context(), 10, reveal)
+		tr.PhaseSplit(t.Context(), 0, 10, reveal)
 		f.setHead(10*152 + 76)
-		tr.PhaseSplit(t.Context(), 10, claim)
-		if !tr.MayPlay(10) || !tr.ClaimAllowed(10) || tr.mismatches(t) != 0 || tr.failures(t) != 0 {
-			t.Fatalf("may play %v mismatches %v failures %v", tr.MayPlay(10), tr.mismatches(t), tr.failures(t))
+		tr.PhaseSplit(t.Context(), 0, 10, claim)
+		if !tr.MayPlay(0, 10) || !tr.ClaimAllowed(0, 10) || tr.mismatches(t) != 0 || tr.failures(t) != 0 {
+			t.Fatalf("may play %v mismatches %v failures %v", tr.MayPlay(0, 10), tr.mismatches(t), tr.failures(t))
 		}
 	})
 
@@ -615,8 +615,8 @@ func TestPhaseSplit(t *testing.T) {
 		t.Parallel()
 		f := &fakeContracts{length: 150, head: 10*150 + 75}
 		tr := newTracker(f, RoundTrackerOptions{Length: 150})
-		tr.PhaseSplit(t.Context(), 10, claim)
-		if tr.mismatches(t) != 0 || !tr.ClaimAllowed(10) {
+		tr.PhaseSplit(t.Context(), 0, 10, claim)
+		if tr.mismatches(t) != 0 || !tr.ClaimAllowed(0, 10) {
 			t.Fatal("the claim phase of 150-block rounds is not at block 75")
 		}
 	})
@@ -625,8 +625,8 @@ func TestPhaseSplit(t *testing.T) {
 		t.Parallel()
 		f := &fakeContracts{length: 160, head: 10*152 + 38}
 		tr := newTracker(f, RoundTrackerOptions{Length: 152})
-		tr.PhaseSplit(t.Context(), 10, reveal)
-		if tr.MayPlay(10) || tr.ClaimAllowed(10) || tr.mismatches(t) != 1 {
+		tr.PhaseSplit(t.Context(), 0, 10, reveal)
+		if tr.MayPlay(0, 10) || tr.ClaimAllowed(0, 10) || tr.mismatches(t) != 1 {
 			t.Fatal("a disagreeing phase split before the reveal did not stop the claim")
 		}
 	})
@@ -638,7 +638,7 @@ func TestPhaseSplit(t *testing.T) {
 			tr := newTracker(f, RoundTrackerOptions{Length: 152})
 			done := make(chan struct{})
 			go func() {
-				tr.PhaseSplit(t.Context(), 10, reveal)
+				tr.PhaseSplit(t.Context(), 0, 10, reveal)
 				close(done)
 			}()
 			time.Sleep(3 * time.Second)
@@ -667,11 +667,11 @@ func TestClaimNotHeldBackByAPendingRead(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		done := make(chan struct{})
 		go func() {
-			tr.PhaseSplit(ctx, 10, claim)
+			tr.PhaseSplit(ctx, 0, 10, claim)
 			close(done)
 		}()
 		synctest.Wait()
-		if !tr.ClaimAllowed(10) {
+		if !tr.ClaimAllowed(0, 10) {
 			t.Fatal("a pending read held back the claim")
 		}
 		cancel()
@@ -705,8 +705,8 @@ func TestChecksEndWithTheirContext(t *testing.T) {
 				done := make(chan struct{})
 				go func() {
 					var wg sync.WaitGroup
-					wg.Go(func() { tr.Pin(ctx, 10) })
-					wg.Go(func() { tr.PhaseSplit(ctx, 10, reveal) })
+					wg.Go(func() { tr.Pin(ctx, 0, 10) })
+					wg.Go(func() { tr.PhaseSplit(ctx, 0, 10, reveal) })
 					wg.Wait()
 					close(done)
 				}()
@@ -733,7 +733,7 @@ func TestPhaseSplitEndsWithItsPhase(t *testing.T) {
 		tr := newTracker(f, RoundTrackerOptions{Length: 152})
 		done := make(chan struct{})
 		go func() {
-			tr.PhaseSplit(t.Context(), 10, reveal)
+			tr.PhaseSplit(t.Context(), 0, 10, reveal)
 			close(done)
 		}()
 		time.Sleep(2 * time.Second)
@@ -744,7 +744,7 @@ func TestPhaseSplitEndsWithItsPhase(t *testing.T) {
 		case <-time.After(10 * time.Second):
 			t.Fatal("the phase split outlived its phase")
 		}
-		if f.readCount() != 0 || tr.failures(t) != 1 || !tr.ClaimAllowed(10) {
+		if f.readCount() != 0 || tr.failures(t) != 1 || !tr.ClaimAllowed(0, 10) {
 			t.Fatalf("reads %d failures %v", f.readCount(), tr.failures(t))
 		}
 	})
@@ -756,9 +756,9 @@ func TestTrackerWithoutChecks(t *testing.T) {
 	t.Parallel()
 
 	tr := StatedRoundTracker(152, nil)
-	tr.Pin(t.Context(), 5)
-	tr.PhaseSplit(t.Context(), 5, claim)
-	if err := tr.CheckAtStart(t.Context()); err != nil || tr.Length() != 152 || !tr.MayPlay(5) || !tr.ClaimAllowed(5) {
+	tr.Pin(t.Context(), 0, 5)
+	tr.PhaseSplit(t.Context(), 0, 5, claim)
+	if err := tr.CheckAtStart(t.Context()); err != nil || tr.Length() != 152 || !tr.MayPlay(0, 5) || !tr.ClaimAllowed(0, 5) {
 		t.Fatal("a tracker without checks does not play its length")
 	}
 }

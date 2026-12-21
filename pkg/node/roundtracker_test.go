@@ -83,11 +83,11 @@ func TestNewRoundTrackerWiring(t *testing.T) {
 	t.Run("learns", func(t *testing.T) {
 		r := newRevealer(t, false)
 		si := chainprofile.StorageIncentives{Auto: true, PhaseCheckBlocks: 5, CancelAtRemainingBlocks: 10}
-		tr := newRoundTracker(log.Noop, si, 0, backend, blockTime, 4, r, contractsOfLength(76), nil)
+		tr := newRoundTracker(log.Noop, si, 0, backend, blockTime, 4, r, contractsOfLength(76), nil, nil)
 		if got := tr.LearnInterval(); got != 4*bt {
 			t.Fatalf("learn interval %v with block-sync-interval 4, want %v", got, 4*bt)
 		}
-		if got := newRoundTracker(log.Noop, si, 0, backend, blockTime, 50, r, contractsOfLength(76), nil).LearnInterval(); got != 10*bt {
+		if got := newRoundTracker(log.Noop, si, 0, backend, blockTime, 50, r, contractsOfLength(76), nil, nil).LearnInterval(); got != 10*bt {
 			t.Fatalf("learn interval %v with block-sync-interval 50, want %v", got, 10*bt)
 		}
 		learn(tr)
@@ -108,7 +108,7 @@ func TestNewRoundTrackerWiring(t *testing.T) {
 	t.Run("a learned length the counts do not fit", func(t *testing.T) {
 		r := newRevealer(t, false)
 		si := chainprofile.StorageIncentives{Auto: true, PhaseCheckBlocks: 5, CancelAtRemainingBlocks: 20}
-		tr := newRoundTracker(log.Noop, si, 0, backend, blockTime, 4, r, contractsOfLength(76), nil)
+		tr := newRoundTracker(log.Noop, si, 0, backend, blockTime, 4, r, contractsOfLength(76), nil, nil)
 		learn(tr)
 		if tr.Length() != 0 || !tr.Stopped() {
 			t.Fatalf("length %d stopped %v: 76 with cancel-at 20 was used", tr.Length(), tr.Stopped())
@@ -118,7 +118,7 @@ func TestNewRoundTrackerWiring(t *testing.T) {
 	t.Run("a start refusal names the owed reveal", func(t *testing.T) {
 		r := newRevealer(t, true)
 		si := chainprofile.StorageIncentives{BlocksPerRound: 152, PhaseCheckBlocks: 5, CancelAtRemainingBlocks: 20}
-		tr := newRoundTracker(log.Noop, si, 152, backend, blockTime, 10, r, contractsOfLength(76), nil)
+		tr := newRoundTracker(log.Noop, si, 152, backend, blockTime, 10, r, contractsOfLength(76), nil, nil)
 		head.Store(800)
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()
@@ -153,7 +153,7 @@ func TestRoundTrackerHeadsReachBlockOrder(t *testing.T) {
 	bo := storageincentives.NewBlockOrder(storageincentives.BlockOrderOptions{Store: store, BlockTime: blockTime})
 	r.UseBlockOrder(bo)
 	si := chainprofile.StorageIncentives{BlocksPerRound: 152, PhaseCheckBlocks: 5, CancelAtRemainingBlocks: 20}
-	tr := newRoundTracker(log.Noop, si, 152, backend, blockTime, 10, r, contractsOfLength(152), nil)
+	tr := newRoundTracker(log.Noop, si, 152, backend, blockTime, 10, r, contractsOfLength(152), nil, nil)
 
 	for _, h := range []uint64{1520, 1525} {
 		head.Store(h)

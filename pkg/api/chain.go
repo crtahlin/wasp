@@ -85,7 +85,10 @@ type ChainLottery struct {
 	Round                       *uint64
 	ActiveRedistributionVersion *int
 	NextSwitchRound             *uint64
-	CommittingWith              *ChainCommittingWith
+	// NextSwitchBlock is the first block of the next version when it
+	// starts a new round length (#1026).
+	NextSwitchBlock *uint64
+	CommittingWith  *ChainCommittingWith
 }
 
 // ChainCommittingWith is what the node commits with.
@@ -102,6 +105,10 @@ type ChainContractVersion struct {
 	Address   common.Address
 	ABI       string
 	FromRound uint64
+	// FromBlock and RoundLength are set for a version that starts a new
+	// round length (#1026).
+	FromBlock   *uint64
+	RoundLength *uint64
 }
 
 // ChainContracts are the contracts the node uses.
@@ -198,14 +205,17 @@ type chainLotteryResponse struct {
 	Round                       *uint64                      `json:"round"`
 	ActiveRedistributionVersion *int                         `json:"activeRedistributionVersion"`
 	NextSwitchRound             *uint64                      `json:"nextSwitchRound"`
+	NextSwitchBlock             *uint64                      `json:"nextSwitchBlock"`
 	CommittingWith              *chainCommittingWithResponse `json:"committingWith"`
 }
 
 type chainContractVersionResponse struct {
-	Version   int            `json:"version"`
-	Address   common.Address `json:"address"`
-	ABI       string         `json:"abi"`
-	FromRound uint64         `json:"fromRound"`
+	Version     int            `json:"version"`
+	Address     common.Address `json:"address"`
+	ABI         string         `json:"abi"`
+	FromRound   uint64         `json:"fromRound"`
+	FromBlock   *uint64        `json:"fromBlock"`
+	RoundLength *uint64        `json:"roundLength"`
 }
 
 type chainContractsResponse struct {
@@ -318,6 +328,7 @@ func newChainResponse(c ChainInfo) chainResponse {
 			Round:                       l.Round,
 			ActiveRedistributionVersion: l.ActiveRedistributionVersion,
 			NextSwitchRound:             l.NextSwitchRound,
+			NextSwitchBlock:             l.NextSwitchBlock,
 		}
 		if cw := l.CommittingWith; cw != nil {
 			v := chainCommittingWithResponse(*cw)

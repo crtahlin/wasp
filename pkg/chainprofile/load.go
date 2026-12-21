@@ -272,8 +272,27 @@ func validateVersions(p Profile) []error {
 	if abi, ok := RedistributionABI(c.ABI); ok && len(list) > 1 && abi != list[0].ABI {
 		errs = append(errs, fmt.Errorf("contracts.abi: %q applies only to a one-entry redistribution list; the list on chain %d has later versions, and its version 0 uses %s", c.ABI, p.ChainID, redistributionABIName(list[0].ABI)))
 	}
+	// an entry that starts a new round length must fit both lengths
+	// (rule V4), and needs a stated epoch 0 length (ErrAutoWithEpochs)
+	if len(c.RedistributionVersions) > 0 && config.ValidateContractVersions(c.RedistributionVersions) == nil {
+		switch {
+		case p.StorageIncentives.Auto && len(config.LaterEpochs(c.RedistributionVersions)) > 0:
+			errs = append(errs, ErrAutoWithEpochs)
+		case !p.StorageIncentives.Auto:
+			if _, err := config.ScheduleOf(p.StorageIncentives.BlocksPerRound, c.RedistributionVersions); err != nil {
+				errs = append(errs, fmt.Errorf("contracts.redistribution.versions: %w", err))
+			}
+		}
+	}
 	return errs
 }
+
+// ErrAutoWithEpochs refuses blocks-per-round auto next to a redistribution
+// entry with from-block (#1026). A node started after such an entry's
+// block could not learn epoch 0's length from the contracts any more, and
+// without it the node does not know the length of the rounds it committed
+// before, so it would not commit at all; a stated length has no such gap.
+var ErrAutoWithEpochs = errors.New("storage-incentives.blocks-per-round: auto is refused when a contracts.redistribution entry gives from-block; state the round length of the rounds before the first from-block (#1026)")
 
 // BytecodeHashNames are the contract names contracts.bytecode-hashes
 // takes: the contracts the start check scans (#907, spec section 12).

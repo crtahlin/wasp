@@ -19,6 +19,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethersphere/bee/v2/pkg/config"
 	"github.com/ethersphere/bee/v2/pkg/crypto"
 	"github.com/ethersphere/bee/v2/pkg/log"
 	"github.com/ethersphere/bee/v2/pkg/postage"
@@ -134,6 +135,9 @@ type Agent struct {
 
 	// gasFromReceipts is fees.funds-check.gas-from-receipts (#910).
 	gasFromReceipts atomic.Bool
+
+	// pos is the current round of the round schedule (#1026).
+	pos position
 }
 
 // AgentOption configures an Agent.
@@ -190,22 +194,33 @@ func SamplingBudgetBlocks(l uint64) uint64 {
 // overSampleBudget reports the sampling budget in time and whether a
 // sample that took dur took more than share of it. share 0 is off.
 func overSampleBudget(dur time.Duration, l uint64, blockTime time.Duration, share float64) (time.Duration, bool) {
-	if share <= 0 || l == 0 || blockTime <= 0 {
+	if l == 0 {
 		return 0, false
 	}
-	budget := time.Duration(samplingBudgetBlocks(l)) * blockTime
+	return overSampleBudgetBlocks(dur, samplingBudgetBlocks(l), blockTime, share)
+}
+
+// overSampleBudgetBlocks is overSampleBudget with a budget in blocks.
+func overSampleBudgetBlocks(dur time.Duration, budgetBlocks uint64, blockTime time.Duration, share float64) (time.Duration, bool) {
+	if share <= 0 || budgetBlocks == 0 || blockTime <= 0 {
+		return 0, false
+	}
+	budget := time.Duration(budgetBlocks) * blockTime
 	return budget, float64(dur) > share*float64(budget)
 }
 
 // warnSampleBudget warns, once per round since it runs once per sample,
 // when the round's sample took more than the configured share of the
-// sampling budget (spec section 12, proposal W3). Warning only.
+// sampling budget (spec section 12, proposal W3). Warning only. The budget
+// is the round's epoch's, and the shorter one of the first round of a new
+// epoch from 4 rounds before it (#1026).
 func (a *Agent) warnSampleBudget(round uint64, dur time.Duration) {
 	share := math.Float64frombits(a.sampleBudgetShare.Load())
 	if share <= 0 || a.blockTime == nil {
 		return
 	}
-	budget, over := overSampleBudget(dur, a.rounds.Length(), a.blockTime(), share)
+	s := a.schedule()
+	budget, over := overSampleBudgetBlocks(dur, sampleBudgetBlocksFor(s, a.epochOf(round), round), a.blockTime(), share)
 	if !over {
 		return
 	}
@@ -333,9 +348,11 @@ func (a *Agent) start(blockTime func() time.Duration) {
 		// phase of next round. When that case happens commit event needs to be triggered once more
 		// in order to handle commit phase with delay.
 		currentRound, currentPhase := a.state.currentRoundAndPhase()
+		ne, nr := a.schedule().Next(a.epochOf(round), round)
+		cur, _ := a.pos.load()
 		if isPhasePlayed &&
 			currentPhase == commit &&
-			currentRound-1 == round {
+			currentRound == nr && cur.epoch == ne {
 			phaseEvents.Publish(commit)
 		}
 	})
@@ -344,6 +361,7 @@ func (a *Agent) start(blockTime func() time.Duration) {
 		prevPhase    PhaseType = -1
 		currentPhase PhaseType
 		prevRound    uint64
+		prevEpoch    int
 		haveRound    bool
 	)
 
@@ -363,16 +381,24 @@ func (a *Agent) start(blockTime func() time.Duration) {
 		}()
 	}
 
+	learn := func(ctx context.Context) {
+		// auto, not learned yet: no phase can be computed
+		lctx, cancel := context.WithTimeout(ctx, 10*a.rounds.LearnInterval())
+		defer cancel()
+		a.rounds.LearnTick(lctx)
+	}
+
 	phaseCheck := func(ctx context.Context) {
-		blocksPerRound := a.rounds.Length()
-		if blocksPerRound == 0 {
-			// auto, not learned yet: no phase can be computed
-			lctx, cancel := context.WithTimeout(ctx, 10*a.rounds.LearnInterval())
-			defer cancel()
-			a.rounds.LearnTick(lctx)
+		// the round schedule: the length of the epoch of the last block
+		// seen bounds the check; with no length known at all, learn
+		sched := a.rounds.Schedule()
+		timeoutLength := a.timeoutLength(sched)
+		if timeoutLength == 0 {
+			learn(ctx)
 			return
 		}
-		ctx, cancel := context.WithTimeout(ctx, blockTime()*time.Duration(blocksPerRound))
+		outer := ctx
+		ctx, cancel := context.WithTimeout(ctx, blockTime()*time.Duration(timeoutLength))
 		defer cancel()
 
 		a.metrics.BackendCalls.Inc()
@@ -395,18 +421,33 @@ func (a *Agent) start(blockTime func() time.Duration) {
 
 		a.state.SetCurrentBlock(block)
 
-		// for 152-block rounds: commit [0, 37], reveal [38, 75], claim [76, 151]
+		// the epoch of the block, and the round and phase in it with that
+		// epoch's length (#1026); for 152-block rounds: commit [0, 37],
+		// reveal [38, 75], claim [76, 151]
+		epoch, _, known := sched.At(block)
+		if !known {
+			// auto, epoch 0's length not learned yet
+			learn(outer)
+			return
+		}
 		var round uint64
-		round, currentPhase = phaseOf(block, blocksPerRound)
+		round, currentPhase = phaseOf(block, sched.Length(epoch))
 
 		a.metrics.Round.Set(float64(round))
 
+		newRound := !haveRound || round != prevRound || epoch != prevEpoch
 		// a new round: pin its first block (spec section 5.2); not at
 		// start, where the boundary can be far behind
-		if haveRound && round != prevRound {
-			check(func(ctx context.Context) { a.rounds.Pin(ctx, round) })
+		if haveRound && newRound {
+			check(func(ctx context.Context) { a.rounds.Pin(ctx, epoch, round) })
 		}
-		prevRound, haveRound = round, true
+		// once per round, from 4 rounds before a new round length, read
+		// its contracts (#1026)
+		if newRound && sched.Epochs() > 1 {
+			check(func(ctx context.Context) { a.rounds.PreconfirmNext(ctx, epoch, round) })
+		}
+		prevRound, prevEpoch, haveRound = round, epoch, true
+		a.pos.store(roundPos{epoch: epoch, round: round})
 
 		// write the current phase only once
 		if currentPhase == prevPhase {
@@ -420,7 +461,7 @@ func (a *Agent) start(blockTime func() time.Duration) {
 		// the phase split of a reveal or claim phase the node saw start
 		if !first && (currentPhase == reveal || currentPhase == claim) {
 			phase := currentPhase
-			check(func(ctx context.Context) { a.rounds.PhaseSplit(ctx, round, phase) })
+			check(func(ctx context.Context) { a.rounds.PhaseSplit(ctx, epoch, round, phase) })
 		}
 
 		a.logger.Info("entered new phase", "phase", currentPhase.String(), "round", round, "block", block)
@@ -430,7 +471,7 @@ func (a *Agent) start(blockTime func() time.Duration) {
 		a.state.SetFullySynced(a.fullSyncedFunc())
 		a.state.SetHealthy(a.health.IsHealthy())
 		safe.Go(a.logger, "storageincentives-purge-stale-round-data", func() {
-			a.state.purgeStaleRoundData(a.revealer.stillOwed)
+			a.state.purgeStaleRoundData(sched, a.revealer.stillOwed)
 		})
 
 		// check if node is frozen starting from the next block
@@ -450,7 +491,7 @@ func (a *Agent) start(blockTime func() time.Duration) {
 	for {
 		// optimization, we do not need to check the phase change at every new block
 		interval := a.rounds.LearnInterval()
-		if l := a.rounds.Length(); l != 0 {
+		if l := a.currentLength(); l != 0 {
 			interval = phaseCheckInterval(l, a.rounds.PhaseCheckBlocks(), blockTime())
 		}
 
@@ -471,6 +512,20 @@ func (a *Agent) handleCommit(ctx context.Context, round uint64) error {
 
 	if !a.IsEnabled() {
 		a.logger.Info("skipping commit because redistribution is disabled", "round", round)
+		return nil
+	}
+
+	// the round's epoch and length, and the round before it, which holds
+	// the sample (#1026)
+	sched := a.schedule()
+	epoch := a.epochOf(round)
+	if a.state.collides(epoch, round, sched.Length(epoch)) {
+		a.roundCollision(round, "a stored round of another round length has a commit key")
+		return nil
+	}
+	prevEpoch, prevRound, hasPrev := sched.Prev(epoch, round)
+	if hasPrev && prevRound == round && prevEpoch != epoch {
+		a.roundCollision(round, "the round before it has the same number")
 		return nil
 	}
 
@@ -511,12 +566,12 @@ func (a *Agent) handleCommit(ctx context.Context, round uint64) error {
 
 	// no sample is taken for rounds 0 and 1 (handleSample); round 0 has no
 	// previous round
-	if round == 0 {
+	if !hasPrev {
 		return nil
 	}
 
 	// the sample has to come from previous round to be able to commit it
-	sample, exists := a.state.SampleData(round - 1)
+	sample, exists := a.state.SampleData(prevRound)
 	if !exists {
 		// In absence of sample, phase is skipped
 		return nil
@@ -533,7 +588,7 @@ func (a *Agent) handleCommit(ctx context.Context, round uint64) error {
 		case anchorCancelled:
 			return nil
 		case anchorUnanswered:
-			if a.state.sampleUnchecked(round - 1) {
+			if a.state.sampleUnchecked(prevRound) {
 				a.staleRoundData("sample_unverified", round, func() {
 					a.logger.Warning("not committing: the round anchor of a sample from before a restart or step back could not be read", "round", round)
 				})
@@ -545,7 +600,7 @@ func (a *Agent) handleCommit(ctx context.Context, round uint64) error {
 		}
 	}
 	if anchored && !bytes.Equal(sample.Anchor1, contractAnchor) {
-		if err := a.state.clearSample(round - 1); err != nil {
+		if err := a.state.clearSample(prevRound); err != nil {
 			a.logger.Error(err, "removing the stale sample", "round", round)
 		}
 		a.staleRoundData("sample", round, func() {
@@ -585,12 +640,13 @@ func (a *Agent) mayCommit(ctx context.Context, round uint64) bool {
 	// next to it: a pin that answers after the commit is sent stops only
 	// the round's claim. The commit's own guard is waitForCommitRound
 	// below.
-	if !a.rounds.MayPlay(round) {
+	epoch := a.epochOf(round)
+	if !a.rounds.MayPlay(epoch, round) {
 		a.logger.Debug("not committing: the round structure check disagrees", "round", round)
 		return false
 	}
 	// block numbers stepped back (#912); the check logs why
-	if !a.order().MayPlay(round) {
+	if !a.order().MayPlay(epoch, round) {
 		a.logger.Debug("not committing: block numbers are out of order", "round", round)
 		return false
 	}
@@ -692,16 +748,19 @@ const (
 // with ctx at the reveal phase as anchorCancelled, and no commit is sent,
 // as main's commit could not be sent through those endpoints either.
 func (a *Agent) readRoundAnchor(ctx context.Context, round uint64) ([]byte, anchorResult) {
-	return a.readRoundAnchorOn(ctx, a.contracts.ForRound(round), round)
+	return a.readRoundAnchorOn(ctx, a.contracts.ForRoundIn(a.epochOf(round), round), round)
 }
 
-// readRoundAnchorOn is readRoundAnchor on contract c.
+// readRoundAnchorOn is readRoundAnchor on contract c. The round's first
+// block and the deadline come from its epoch's length (#1026).
 func (a *Agent) readRoundAnchorOn(ctx context.Context, c redistribution.Contract, round uint64) ([]byte, anchorResult) {
-	l := a.rounds.Length()
+	sched := a.schedule()
+	epoch := a.epochOf(round)
+	l := sched.Length(epoch)
 	if l == 0 {
 		return nil, anchorUnanswered
 	}
-	block := round * l
+	block := sched.FirstBlock(epoch, round)
 	deadline := block + l/8
 	for attempt := 1; ; attempt++ {
 		anchor, err := c.RoundAnchorAt(ctx, block)
@@ -822,7 +881,7 @@ func (a *Agent) transactionService() transaction.Service {
 // warning: an endpoint lagging that long, not an early node, is the likely
 // cause, and the commit can still be mined in the right round.
 func (a *Agent) waitForCommitRound(ctx context.Context, round uint64) (contractRound uint64, send bool, err error) {
-	return a.waitForCommitRoundOn(ctx, a.contracts.ForRound(round), round)
+	return a.waitForCommitRoundOn(ctx, a.contracts.ForRoundIn(a.epochOf(round), round), round)
 }
 
 // waitForCommitRoundOn is waitForCommitRound on contract c.
@@ -908,11 +967,13 @@ func (a *Agent) handleClaim(ctx context.Context, round uint64) error {
 
 	// not played after a round check disagreed (#903); the reveal was
 	// already sent, which is what protects the stake
-	if !a.rounds.MayPlay(round) {
+	sched := a.schedule()
+	epoch := a.epochOf(round)
+	if !a.rounds.MayPlay(epoch, round) {
 		a.logger.Debug("not claiming: the round structure check disagrees", "round", round)
 		return nil
 	}
-	if !a.order().MayPlay(round) {
+	if !a.order().MayPlay(epoch, round) {
 		a.logger.Debug("not claiming: block numbers are out of order", "round", round)
 		return nil
 	}
@@ -957,8 +1018,9 @@ func (a *Agent) handleClaim(ctx context.Context, round uint64) error {
 		a.logger.Info("could not set balance", "err", err)
 	}
 
-	sampleData, exists := a.state.SampleData(round - 1)
-	if !exists {
+	_, prevRound, hasPrev := sched.Prev(epoch, round)
+	sampleData, exists := a.state.SampleData(prevRound)
+	if !hasPrev || !exists {
 		return fmt.Errorf("sample not found")
 	}
 
@@ -975,7 +1037,7 @@ func (a *Agent) handleClaim(ctx context.Context, round uint64) error {
 	// The phase-split read before the claim runs next to the preparation
 	// above; it holds the claim back only if it has answered and disagrees
 	// (spec section 5.2).
-	if !a.rounds.ClaimAllowed(round) {
+	if !a.rounds.ClaimAllowed(epoch, round) {
 		a.logger.Debug("not claiming: the round structure check disagrees", "round", round)
 		return nil
 	}
@@ -1077,10 +1139,41 @@ func (a *Agent) isWinnerOn(ctx context.Context, c redistribution.Contract) (bool
 // asked again; any other error is returned as before.
 //
 // round is the round whose claim phase the check runs in: it prepares the
-// commit of round+1, so it asks that round's contract, ForRound(round+1),
-// as Bee v2.8.4 does (#947).
+// commit of the round after it, so it asks that round's contract,
+// ForRound(round+1) as in Bee v2.8.4 (#947), and at the end of an epoch the
+// contract of the next epoch's first round (#1026).
 func (a *Agent) isPlaying(ctx context.Context, round uint64, depth uint8) (bool, error) {
-	return a.isPlayingOn(ctx, a.contracts.ForRound(round+1), depth)
+	return a.isPlayingOn(ctx, a.nextContract(round), depth)
+}
+
+// nextContract is the contract of the round after round.
+func (a *Agent) nextContract(round uint64) redistribution.Contract {
+	ne, nr := a.schedule().Next(a.epochOf(round), round)
+	return a.contracts.ForRoundIn(ne, nr)
+}
+
+// timeoutLength is the round length that bounds a phase check: that of
+// the epoch of the last block seen, or the largest stated one while epoch
+// 0's is not known; 0 when none is known.
+func (a *Agent) timeoutLength(s config.Schedule) uint64 {
+	if e, _, ok := s.At(a.state.currentBlock()); ok {
+		return s.Length(e)
+	}
+	var l uint64
+	for i := 0; i < s.Epochs(); i++ {
+		l = max(l, s.Length(i))
+	}
+	return l
+}
+
+// currentLength is the round length of the current round: its epoch's, or
+// epoch 0's before the main loop has placed it.
+func (a *Agent) currentLength() uint64 {
+	s := a.schedule()
+	if cur, ok := a.pos.load(); ok {
+		return s.Length(cur.epoch)
+	}
+	return s.Length(0)
 }
 
 // isPlayingOn is isPlaying on contract c.
@@ -1137,9 +1230,16 @@ func (a *Agent) handleSample(ctx context.Context, round uint64) (bool, error) {
 		return false, nil
 	}
 
+	// the round's epoch and the next round, which the sample is for; at
+	// the end of an epoch the first round of the next one (#1026)
+	sched := a.schedule()
+	epoch := a.epochOf(round)
+	nextEpoch, nextRound := sched.Next(epoch, round)
+
 	// a confirmed round-structure disagreement stops play for the run
-	// (#903): a sample it could never commit is not taken
-	if a.rounds.Stopped() {
+	// (#903), and one of the next epoch's contracts stops play in it
+	// (#1026): a sample it could never commit is not taken
+	if a.rounds.Stopped() || a.rounds.EpochStopped(nextEpoch) {
 		a.logger.Info("skipping sample: the contracts' round structure disagrees with the node's", "round", round)
 		return false, nil
 	}
@@ -1147,15 +1247,19 @@ func (a *Agent) handleSample(ctx context.Context, round uint64) (bool, error) {
 	// The sample is for the commit of the next round. No commit can
 	// succeed before round 2 (spec section 7), so none is prepared: the
 	// gate is on the round the node would commit to.
-	if round+1 < firstPlayableRound {
+	if nextEpoch == 0 && nextRound < firstPlayableRound {
 		a.tooYoungLogged.Do(func() {
-			a.logger.Info("the chain is too young to play: no commit can succeed before round 2", "round", round+1)
+			a.logger.Info("the chain is too young to play: no commit can succeed before round 2", "round", nextRound)
 		})
+		return false, nil
+	}
+	if nextRound == round && nextEpoch != epoch {
+		a.roundCollision(nextRound, "the round before it has the same number")
 		return false, nil
 	}
 
 	// block numbers stepped back (#912); the check logs why
-	if !a.order().MayPlay(round + 1) {
+	if !a.order().MayPlay(nextEpoch, nextRound) {
 		a.logger.Info("skipping sample: block numbers are out of order", "round", round)
 		return false, nil
 	}
@@ -1164,6 +1268,12 @@ func (a *Agent) handleSample(ctx context.Context, round uint64) (bool, error) {
 	// why
 	if !a.overlayMayPlay(ctx) {
 		a.logger.Info("skipping sample: the overlay staked for this node's address is not its own", "round", round)
+		return false, nil
+	}
+
+	// the first round of a new epoch: its contract answers the next
+	// anchor only in its own claim phase (spec section 4.5)
+	if !a.waitForSampleWindow(ctx, sched, epoch, round) {
 		return false, nil
 	}
 
@@ -1176,7 +1286,7 @@ func (a *Agent) handleSample(ctx context.Context, round uint64) (bool, error) {
 		a.logger.Info("not playing in this round")
 		return false, nil
 	}
-	a.state.SetLastSelectedRound(round + 1)
+	a.state.SetLastSelectedRound(nextRound)
 	a.metrics.NeighborhoodSelected.Inc()
 	a.logger.Info("neighbourhood chosen", "round", round)
 
@@ -1239,7 +1349,10 @@ func (a *Agent) handleSample(ctx context.Context, round uint64) (bool, error) {
 
 	a.logger.Info("produced sample", "hash", sample.ReserveSampleHash, "radius", committedDepth, "round", round)
 
-	a.state.SetSampleData(round, sample, dur)
+	if err := a.state.setSampleDataIn(epoch, round, sched.Length(epoch), sample, dur); err != nil {
+		a.roundCollision(round, err.Error())
+		return false, nil
+	}
 
 	return true, nil
 }
@@ -1300,7 +1413,7 @@ func (a *Agent) reserveSampleAndHash(ctx context.Context, anchor []byte, depth u
 }
 
 func (a *Agent) makeSample(ctx context.Context, round uint64, committedDepth uint8) (SampleData, error) {
-	return a.makeSampleOn(ctx, a.contracts.ForRound(round+1), committedDepth)
+	return a.makeSampleOn(ctx, a.nextContract(round), committedDepth)
 }
 
 // makeSampleOn is makeSample with the anchor of contract c.
@@ -1334,11 +1447,16 @@ func (a *Agent) makeSampleOn(ctx context.Context, c redistribution.Contract, com
 // gets the error only, as it plays no round.
 func (a *Agent) minBatchBalance(lottery bool) (*big.Int, error) {
 	cs := a.chainStateGetter.GetChainState()
-	l := a.rounds.Length()
-	if l == 0 {
+	// the first block of the round after next, from the schedule, so it
+	// is right across a change of the round length (#1026)
+	sched := a.schedule()
+	e, r, ok := sched.At(a.state.currentBlock())
+	if !ok {
 		return nil, errRoundLengthUnknown
 	}
-	nextRoundBlockNumber := ((a.state.currentBlock() / l) + 2) * l
+	e, r = sched.Next(e, r)
+	e, r = sched.Next(e, r)
+	nextRoundBlockNumber := sched.FirstBlock(e, r)
 	if cs.Block > nextRoundBlockNumber && !lottery {
 		return nil, fmt.Errorf("%w: postage block %d, next round start %d", errBlockOrder, cs.Block, nextRoundBlockNumber)
 	}
@@ -1358,13 +1476,19 @@ func (a *Agent) minBatchBalance(lottery bool) (*big.Int, error) {
 // of the first block of the previous round, or of block 0 in round 0,
 // where there is no previous round (spec section 7).
 func (a *Agent) getPreviousRoundTime(ctx context.Context) (time.Duration, error) {
-	l := a.rounds.Length()
-	if l == 0 {
+	// the previous round from the schedule, so it is right across a
+	// change of the round length (#1026)
+	sched := a.schedule()
+	e, r, ok := sched.At(a.state.currentBlock())
+	if !ok {
 		return 0, errRoundLengthUnknown
 	}
 	var previousRoundBlockNumber uint64
-	if round := a.state.currentBlock() / l; round > 0 {
-		previousRoundBlockNumber = (round - 1) * l
+	if pe, pr, ok := sched.Prev(e, r); ok {
+		previousRoundBlockNumber = sched.FirstBlock(pe, pr)
+	} else if e != 0 || r != 0 {
+		// the previous epoch's length is not known
+		return 0, errRoundLengthUnknown
 	}
 
 	a.metrics.BackendCalls.Inc()
@@ -1392,9 +1516,11 @@ func (a *Agent) commit(ctx context.Context, sample SampleData, round uint64) err
 	}
 
 	// The key is stored, with a synced write, before the commit is sent:
-	// a mined commit without its key can never be revealed.
-	if err := a.revealer.beginCommit(round, key, sample.Anchor1); err != nil {
-		if errors.Is(err, errCommitRefused) || errors.Is(err, errAlreadyCommitted) || errors.Is(err, errRoundLengthUnknown) {
+	// a mined commit without its key can never be revealed. A round of an
+	// epoch other than 0 is stored with its length (#1026).
+	epoch := a.epochOf(round)
+	if err := a.revealer.beginCommitIn(epoch, round, a.schedule().Length(epoch), key, sample.Anchor1); err != nil {
+		if errors.Is(err, errCommitRefused) || errors.Is(err, errAlreadyCommitted) || errors.Is(err, errRoundLengthUnknown) || errors.Is(err, errRoundCollision) {
 			a.logger.Info("not committing", "round", round, "reason", err)
 			return errSkipCommit
 		}
@@ -1408,7 +1534,7 @@ func (a *Agent) commit(ctx context.Context, sample SampleData, round uint64) err
 	r := a.revealer
 	txHash, err := r.sendInPhase(ctx, "commit", round, r.revealStart(round),
 		func(ctx context.Context, hook transaction.BeforeBroadcastFunc) (common.Hash, error) {
-			return a.contracts.ForRound(round).Commit(ctx, obfuscatedHash, round, hook)
+			return a.contracts.ForRoundIn(epoch, round).Commit(ctx, obfuscatedHash, round, hook)
 		},
 		func(txHash common.Hash) error {
 			return a.state.SetCommitTx(round, txHash)

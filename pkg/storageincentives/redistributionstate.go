@@ -7,12 +7,14 @@ package storageincentives
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math/big"
 	"slices"
 	"sync"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethersphere/bee/v2/pkg/config"
 	"github.com/ethersphere/bee/v2/pkg/log"
 	"github.com/ethersphere/bee/v2/pkg/settlement/swap/erc20"
 	"github.com/ethersphere/bee/v2/pkg/storage"
@@ -125,6 +127,48 @@ type RoundData struct {
 	// ChainID is the chain of that commit; an owed lane reveal is sent
 	// only on it (#1001, #1008).
 	ChainID *int64 `json:"ChainID,omitempty"`
+	// RoundLength is the round length of a round of an epoch other than
+	// 0, written with its sample or its commit key (#1026). It is never
+	// written for epoch 0, so that before a length change the bytes are
+	// those a build without the round schedule writes; a round without it
+	// has epoch 0's length. With it, round x RoundLength is the round's
+	// first block, which orders rounds across a fall in round numbers.
+	RoundLength uint64 `json:",omitempty"`
+}
+
+// errRoundCollision: a round number of one epoch is held by a stored round
+// of another epoch that has a commit key (#1026). The node does not play
+// the round rather than overwrite that key.
+var errRoundCollision = errors.New("the round number is held by a round of another round length with a commit key")
+
+// lengthField is the RoundLength a round of the epoch is stored with: 0
+// for epoch 0, l otherwise.
+func lengthField(epoch int, l uint64) uint64 {
+	if epoch == 0 {
+		return 0
+	}
+	return l
+}
+
+// firstBlockKey orders stored rounds by first block without knowing epoch
+// 0's length: a round of a later epoch (RoundLength set) is after every
+// round of epoch 0, rounds of epoch 0 are ordered by number, and rounds of
+// later epochs by round x RoundLength.
+func firstBlockKey(round uint64, rd RoundData) (later bool, key uint64) {
+	if rd.RoundLength == 0 {
+		return false, round
+	}
+	return true, round * rd.RoundLength
+}
+
+// firstBlockBefore reports whether stored round a starts before b.
+func firstBlockBefore(a uint64, ra RoundData, b uint64, rb RoundData) bool {
+	la, ka := firstBlockKey(a, ra)
+	lb, kb := firstBlockKey(b, rb)
+	if la != lb {
+		return lb
+	}
+	return ka < kb
 }
 
 type SampleData struct {
@@ -295,6 +339,9 @@ func NewJoinEarlyState(main *RedistributionState) (*RedistributionState, error) 
 type JoinEarlyRound struct {
 	Round    uint64
 	Revealed bool
+	// Length is the round's length: its RoundLength, or the l the lane
+	// rounds were read with (#1026).
+	Length uint64
 	// ChainID is the chain the commit was made on; nil when not stored.
 	ChainID *int64
 }
@@ -303,7 +350,8 @@ type JoinEarlyRound struct {
 // block, with rounds of length l (#1001): a round with a commit key and no
 // reveal whose reveal phase has not ended (the deadline OwedAtStart and
 // stillOwed use), and a revealed round whose claim phase has not ended.
-// With block 0 (not known) or l 0 every round with a commit key counts.
+// With block 0 (not known) or l 0 every round with a commit key counts. A
+// round stored with its own RoundLength is placed with it (#1026).
 func JoinEarlyLiveRounds(store storage.StateStorer, block, l uint64) ([]JoinEarlyRound, error) {
 	status := NewStatus()
 	if err := store.Get(joinEarlyStatusKey, status); err != nil {
@@ -317,17 +365,21 @@ func JoinEarlyLiveRounds(store storage.StateStorer, block, l uint64) ([]JoinEarl
 		if rd.CommitKey == nil {
 			continue
 		}
-		if block != 0 && l != 0 {
-			_, claimStart := phaseOffsets(l)
-			end := round*l + claimStart
+		rl := l
+		if rd.RoundLength != 0 {
+			rl = rd.RoundLength
+		}
+		if block != 0 && rl != 0 {
+			_, claimStart := phaseOffsets(rl)
+			end := round*rl + claimStart
 			if rd.HasRevealed {
-				end = (round + 1) * l
+				end = (round + 1) * rl
 			}
 			if block >= end {
 				continue
 			}
 		}
-		out = append(out, JoinEarlyRound{Round: round, Revealed: rd.HasRevealed, ChainID: rd.ChainID})
+		out = append(out, JoinEarlyRound{Round: round, Revealed: rd.HasRevealed, ChainID: rd.ChainID, Length: rl})
 	}
 	slices.SortFunc(out, func(a, b JoinEarlyRound) int {
 		switch {
@@ -514,16 +566,72 @@ func (r *RedistributionState) SampleData(round uint64) (SampleData, bool) {
 }
 
 func (r *RedistributionState) SetSampleData(round uint64, sd SampleData, dur time.Duration) {
+	if err := r.setSampleDataIn(0, round, 0, sd, dur); err != nil {
+		r.logger.Error(err, "not storing the sample", "round", round)
+	}
+}
+
+// setSampleDataIn stores the sample taken in the claim phase of round of
+// the epoch, of length l, with the round's length for an epoch other than
+// 0 (#1026). A stored round of another epoch that has a commit key is not
+// written over (errRoundCollision); one without a key is replaced.
+func (r *RedistributionState) setSampleDataIn(epoch int, round, l uint64, sd SampleData, dur time.Duration) error {
 	r.mtx.Lock()
 	defer r.mtx.Unlock()
 
-	rd := r.status.RoundData[round]
+	rd, err := r.roundForWriteLocked(epoch, round, l)
+	if err != nil {
+		return err
+	}
 	rd.SampleData = &sd
 	r.status.RoundData[round] = rd
 	r.status.SampleDuration = dur
 	delete(r.uncheckedSamples, round)
 
 	r.save()
+	return nil
+}
+
+// roundForWriteLocked returns the stored data of round of the epoch to be
+// written, with its RoundLength set. Data of another epoch under the same
+// number is a collision when it has a commit key, and dropped otherwise.
+func (r *RedistributionState) roundForWriteLocked(epoch int, round, l uint64) (RoundData, error) {
+	want := lengthField(epoch, l)
+	rd, ok := r.status.RoundData[round]
+	if ok && rd.RoundLength != want {
+		if rd.CommitKey != nil {
+			return RoundData{}, fmt.Errorf("%w: round %d, stored with round length %d, written with %d", errRoundCollision, round, rd.RoundLength, want)
+		}
+		rd = RoundData{}
+		delete(r.uncheckedSamples, round)
+		delete(r.uncheckedKeys, round)
+	}
+	rd.RoundLength = want
+	return rd, nil
+}
+
+// roundLength is the stored round's RoundLength: 0 for a round of epoch 0
+// or a round not stored.
+func (r *RedistributionState) roundLength(round uint64) uint64 {
+	r.mtx.Lock()
+	defer r.mtx.Unlock()
+	return r.status.RoundData[round].RoundLength
+}
+
+// StoredRoundLength is the round length stored with a round of an epoch
+// other than 0; 0 for a round of epoch 0, which has epoch 0's length
+// (#1026).
+func (r *RedistributionState) StoredRoundLength(round uint64) uint64 {
+	return r.roundLength(round)
+}
+
+// collides reports whether round of the epoch is held by a stored round of
+// another epoch with a commit key (errRoundCollision).
+func (r *RedistributionState) collides(epoch int, round, l uint64) bool {
+	r.mtx.Lock()
+	defer r.mtx.Unlock()
+	rd, ok := r.status.RoundData[round]
+	return ok && rd.CommitKey != nil && rd.RoundLength != lengthField(epoch, l)
 }
 
 func (r *RedistributionState) CommitKey(round uint64) ([]byte, bool) {
@@ -547,15 +655,37 @@ func (r *RedistributionState) SetCommitKey(round uint64, commitKey []byte) error
 // setCommitKey is SetCommitKey with the anchor of the sample the commit is
 // made with, stored in the same synced write (#933).
 func (r *RedistributionState) setCommitKey(round uint64, commitKey, anchor []byte) error {
-	if err := r.updateRoundSync(round, func(rd *RoundData) {
-		rd.CommitKey = commitKey
-		rd.CommitTx = common.Hash{}
-		rd.CommitTxs = nil
-		rd.CommitConfirmed = false
-		rd.CommitAnchor = anchor
-	}); err != nil {
+	return r.setCommitKeyIn(0, round, 0, commitKey, anchor)
+}
+
+// setCommitKeyIn is setCommitKey for round of the epoch, of length l: the
+// round's length is written in the same synced write for an epoch other
+// than 0 (#1026). A stored round of another epoch with a commit key is not
+// written over (errRoundCollision).
+func (r *RedistributionState) setCommitKeyIn(epoch int, round, l uint64, commitKey, anchor []byte) error {
+	r.mtx.Lock()
+	prev, existed := r.status.RoundData[round]
+	rd, err := r.roundForWriteLocked(epoch, round, l)
+	if err != nil {
+		r.mtx.Unlock()
 		return err
 	}
+	rd.CommitKey = commitKey
+	rd.CommitTx = common.Hash{}
+	rd.CommitTxs = nil
+	rd.CommitConfirmed = false
+	rd.CommitAnchor = anchor
+	r.status.RoundData[round] = rd
+	if err := r.saveSync(); err != nil {
+		if existed {
+			r.status.RoundData[round] = prev
+		} else {
+			delete(r.status.RoundData, round)
+		}
+		r.mtx.Unlock()
+		return err
+	}
+	r.mtx.Unlock()
 	r.trustKey(round)
 	return nil
 }
@@ -690,7 +820,8 @@ func (r *RedistributionState) countStop(waited, missed, afterRestart uint64) {
 }
 
 // OwedRound returns the newest round with a commit key and no reveal: the
-// round a reveal is owed for, if any.
+// round a reveal is owed for, if any. Newest is by first block, not by
+// round number, which falls when the round length rises (#1026).
 func (r *RedistributionState) OwedRound() (uint64, bool) {
 	r.mtx.Lock()
 	defer r.mtx.Unlock()
@@ -703,15 +834,15 @@ func (r *RedistributionState) OwedRound() (uint64, bool) {
 		if rd.CommitKey == nil || rd.HasRevealed {
 			continue
 		}
-		if !found || round > owed {
+		if !found || firstBlockBefore(owed, r.status.RoundData[owed], round, rd) {
 			owed, found = round, true
 		}
 	}
 	return owed, found
 }
 
-// roundsOwing returns, oldest first, every round with a commit key and no
-// reveal.
+// roundsOwing returns, oldest first by first block, every round with a
+// commit key and no reveal.
 func (r *RedistributionState) roundsOwing() []uint64 {
 	r.mtx.Lock()
 	defer r.mtx.Unlock()
@@ -721,7 +852,16 @@ func (r *RedistributionState) roundsOwing() []uint64 {
 			rounds = append(rounds, round)
 		}
 	}
-	slices.Sort(rounds)
+	slices.SortFunc(rounds, func(a, b uint64) int {
+		ra, rb := r.status.RoundData[a], r.status.RoundData[b]
+		switch {
+		case firstBlockBefore(a, ra, b, rb):
+			return -1
+		case firstBlockBefore(b, rb, a, ra):
+			return 1
+		}
+		return 0
+	})
 	return rounds
 }
 
@@ -776,51 +916,125 @@ func (r *RedistributionState) currentBlock() uint64 {
 	return r.status.Block
 }
 
-// purgeStaleRoundData deletes the data of every round more than
-// purgeStaleDataThreshold rounds below the current one. A round that still
-// owes a reveal (a commit key and no reveal), and the round before it,
-// which holds the sample the reveal needs, are kept while stillOwed
-// reports it, so that a forward jump in the round does not delete an owed
-// reveal's key (spec section 7, "The purge keeps an owed round"). A nil
-// stillOwed keeps nothing.
-func (r *RedistributionState) purgeStaleRoundData(stillOwed func(round uint64) bool) {
-	var clockRound uint64
+// purgeStaleRoundData deletes the data of every round whose first block is
+// more than purgeStaleDataThreshold rounds of the current round's length
+// before the current round's (#1026): with one round length, every round
+// more than purgeStaleDataThreshold rounds below the current one. A round
+// that still owes a reveal (a commit key and no reveal), and the round
+// before it, which holds the sample the reveal needs, are kept while
+// stillOwed reports it, so that a forward jump in the round does not
+// delete an owed reveal's key (spec section 7, "The purge keeps an owed
+// round"). A nil stillOwed keeps nothing. sched places the rounds; with one
+// epoch, or epoch 0's length not known, rounds are compared by number, as
+// before the round schedule.
+func (r *RedistributionState) purgeStaleRoundData(sched config.Schedule, stillOwed func(round uint64) bool) {
+	var clockRound, clockBlock uint64
 	if r.clock != nil {
 		clockRound, _ = r.clock.currentRoundAndPhase()
+		clockBlock = r.clock.currentBlock()
 	}
 
 	r.mtx.Lock()
 	defer r.mtx.Unlock()
 
-	currentRound := r.status.Round
+	currentRound, currentBlock := r.status.Round, r.status.Block
 	if r.clock != nil {
-		currentRound = clockRound
+		currentRound, currentBlock = clockRound, clockBlock
 	}
 
-	if currentRound <= purgeStaleDataThreshold {
+	// place is a stored round's epoch and first block; byNumber when the
+	// schedule cannot place rounds
+	l0 := sched.Length(0)
+	byNumber := l0 == 0 || sched.Epochs() < 2
+	var thresholdBlock uint64
+	if !byNumber {
+		e, cur, ok := sched.At(currentBlock)
+		if !ok {
+			byNumber = true
+		} else {
+			first, span := sched.FirstBlock(e, cur), purgeStaleDataThreshold*sched.Length(e)
+			if first <= span {
+				return
+			}
+			thresholdBlock = first - span
+		}
+	}
+	if byNumber && currentRound <= purgeStaleDataThreshold {
 		return
 	}
-
 	thresholdRound := currentRound - purgeStaleDataThreshold
+	place := func(round uint64, rd RoundData) (int, uint64) {
+		l := rd.RoundLength
+		if l == 0 {
+			l = l0
+		}
+		e, _, _ := sched.At(round * l)
+		return e, round * l
+	}
+	stale := func(round uint64, rd RoundData) bool {
+		if byNumber {
+			return round < thresholdRound
+		}
+		_, first := place(round, rd)
+		return first < thresholdBlock
+	}
 	hasChanged := false
 
-	keep := make(map[uint64]struct{})
-	if stillOwed != nil {
-		for round, rd := range r.status.RoundData {
-			if round < thresholdRound && rd.CommitKey != nil && !rd.HasRevealed && stillOwed(round) {
-				keep[round] = struct{}{}
-				if round > 0 {
-					keep[round-1] = struct{}{}
-				}
-			}
+	// stillOwed reads the round's length from this state (#1026), so it
+	// is asked without the lock
+	var owing []uint64
+	for round, rd := range r.status.RoundData {
+		if stale(round, rd) && rd.CommitKey != nil && !rd.HasRevealed {
+			owing = append(owing, round)
+		}
+	}
+	owed := make(map[uint64]bool, len(owing))
+	if stillOwed != nil && len(owing) > 0 {
+		r.mtx.Unlock()
+		for _, round := range owing {
+			owed[round] = stillOwed(round)
+		}
+		r.mtx.Lock()
+	}
+
+	// a key written while the lock was released, for a round that was
+	// stale already, was not asked about: it is kept as owed, with the
+	// round before it, rather than deleted unasked
+	asked := make(map[uint64]struct{}, len(owing))
+	for _, round := range owing {
+		asked[round] = struct{}{}
+	}
+	for round, rd := range r.status.RoundData {
+		if _, ok := asked[round]; !ok && stale(round, rd) && rd.CommitKey != nil && !rd.HasRevealed {
+			owing = append(owing, round)
+			owed[round] = true
 		}
 	}
 
-	for round := range r.status.RoundData {
+	keep := make(map[uint64]struct{})
+	for _, round := range owing {
+		rd, ok := r.status.RoundData[round]
+		if !ok || !owed[round] {
+			continue
+		}
+		keep[round] = struct{}{}
+		if byNumber {
+			if round > 0 {
+				keep[round-1] = struct{}{}
+			}
+			continue
+		}
+		e, _ := place(round, rd)
+		if _, prev, ok := sched.Prev(e, round); ok {
+			keep[prev] = struct{}{}
+		}
+	}
+
+	for round, rd := range r.status.RoundData {
 		if _, kept := keep[round]; kept {
 			continue
 		}
-		if round < thresholdRound {
+		if stale(round, rd) {
 			delete(r.status.RoundData, round)
 			hasChanged = true
 		}

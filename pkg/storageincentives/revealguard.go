@@ -214,9 +214,12 @@ func txCost(st *transaction.StoredTransaction) *big.Int {
 // per round and reason: why "" is the escalation line, any other value
 // says why the node does not cancel and states the freeze risk.
 func (r *Revealer) logOwed(round uint64, b transaction.BlockedTransaction, why string) {
+	first := r.firstBlock(round)
 	r.owedMu.Lock()
 	for k := range r.owedLogged {
-		if k.round < round {
+		// by first block: round numbers fall when the round length
+		// rises (#1026)
+		if r.firstBlock(k.round) < first {
 			delete(r.owedLogged, k) // only the current round can still log
 		}
 	}

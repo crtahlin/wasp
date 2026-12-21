@@ -331,7 +331,8 @@ func (s *overlayCheckedStaking) MigrateStake(ctx context.Context) (common.Hash, 
 }
 
 // activeVersion is the index of the Redistribution version of the round
-// of head, with roundLength (152 when not known); 0 without a head.
+// of head under the list's round schedule, with epoch 0's length
+// roundLength (152 when not known); 0 without a head (#1026).
 func activeVersion(versions []config.ContractVersion, head *types.Header, roundLength uint64) int {
 	if head == nil || head.Number == nil || len(versions) == 0 {
 		return 0
@@ -339,7 +340,12 @@ func activeVersion(versions []config.ContractVersion, head *types.Header, roundL
 	if roundLength == 0 {
 		roundLength = storageincentives.DefaultBlocksPerRound
 	}
-	return config.VersionIndex(versions, head.Number.Uint64()/roundLength)
+	sched, err := config.ScheduleOf(roundLength, versions)
+	if err != nil {
+		// refused at load (rule V4); epoch 0 alone, as before
+		return config.VersionIndex(versions, head.Number.Uint64()/roundLength)
+	}
+	return config.VersionIndexAt(versions, sched, head.Number.Uint64())
 }
 
 // parseABIOrEmpty parses an ABI; an empty string, as on a chain without

@@ -240,7 +240,7 @@ components:
       type: object
       nullable: true
       description: The lottery round and its contract version; null when the node does not run the storage incentives.
-      required: [round, activeRedistributionVersion, nextSwitchRound, committingWith]
+      required: [round, activeRedistributionVersion, nextSwitchRound, nextSwitchBlock, committingWith]
       properties:
         round:
           type: integer
@@ -253,7 +253,11 @@ components:
         nextSwitchRound:
           type: integer
           nullable: true
-          description: The first round of the next redistribution version; null when the active version is the last one or round is null.
+          description: The first round of the next redistribution version; null when the active version is the last one, when the next version starts a new round length (see nextSwitchBlock), or when round is null.
+        nextSwitchBlock:
+          type: integer
+          nullable: true
+          description: The first block of the next redistribution version when it starts a new round length (from-block); null otherwise.
         committingWith:
           type: object
           nullable: true
@@ -277,7 +281,7 @@ components:
 
     ChainContractVersion:
       type: object
-      required: [version, address, abi, fromRound]
+      required: [version, address, abi, fromRound, fromBlock, roundLength]
       properties:
         version:
           type: integer
@@ -289,7 +293,15 @@ components:
           description: The ABI's name, v0.9.4 or v0.9.5, or unnamed for an ABI no name stands for. Both names stand for the one staking ABI, which is reported as v0.9.4.
         fromRound:
           type: integer
-          description: The first round this version is used for.
+          description: The first round this version is used for; 0 for a version that starts a new round length.
+        fromBlock:
+          type: integer
+          nullable: true
+          description: The first block of a version that starts a new round length; null otherwise.
+        roundLength:
+          type: integer
+          nullable: true
+          description: The round length of a version that starts a new round length; null otherwise.
 
     ChainContracts:
       type: object

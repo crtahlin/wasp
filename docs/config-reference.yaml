@@ -303,6 +303,21 @@
 ## storage PriceOracle. A redistribution address equal to a later version's
 ## is logged as a warning at start, for the same reason. Details:
 ## docs/experiments/redistribution-contract-switch/chain-profile-versions.md.
+## A contracts.redistribution entry may give from-block and round-length in
+## place of from-round (#1026): from that block the new contract's round
+## length applies, and the contract numbers rounds as block / length from
+## block 0, so round numbers jump at it. The block must be a first block of a
+## round under both the previous and the new length; round-length is a
+## number, never auto; once an entry gives from-block, every later one
+## does; each length must fit the block counts inside a phase, as
+## blocks-per-round does; and storage-incentives.blocks-per-round must be
+## stated, not auto, because a node started after the block could not learn
+## the length of the rounds before it. All are refused at start otherwise. These are
+## facts of a contract deployment, not tuning values: a wrong block or
+## length makes the node play rounds the contracts do not have, and from 4
+## rounds before the block the node reads the new contracts' round and
+## stops playing from the block when they disagree. Details:
+## docs/experiments/contract-set-switch/spec.md, section 4.
 # chain-profile: ""
 
 ## enable chequebook
