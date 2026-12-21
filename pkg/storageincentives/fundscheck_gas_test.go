@@ -433,15 +433,16 @@ func TestFundsCheckRecordedOnEachPath(t *testing.T) {
 		name string
 		kind GasKind
 		hash common.Hash
-		run  func(*gasHarness, *testing.T)
+		run  func(*testing.T, *gasHarness)
 		at   func() uint64 // the block the path starts at
 	}{
-		{"commit", GasCommit, gasCommitHash(gasRound), (*gasHarness).commitPath, func() uint64 { return gasRound * ljL }},
-		{"reveal", GasReveal, gasRevealHash, func(h *gasHarness, t *testing.T) {
+		{"commit", GasCommit, gasCommitHash(gasRound), func(t *testing.T, h *gasHarness) { t.Helper(); h.commitPath(t) }, func() uint64 { return gasRound * ljL }},
+		{"reveal", GasReveal, gasRevealHash, func(t *testing.T, h *gasHarness) {
+			t.Helper()
 			h.commitPath(t)
 			h.revealPath(t)
 		}, func() uint64 { return gasRound * ljL }},
-		{"claim", GasClaim, gasClaimHash, (*gasHarness).claimPath, func() uint64 { return gasRound*ljL + ljL/2 }},
+		{"claim", GasClaim, gasClaimHash, func(t *testing.T, h *gasHarness) { t.Helper(); h.claimPath(t) }, func() uint64 { return gasRound*ljL + ljL/2 }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -449,7 +450,7 @@ func TestFundsCheckRecordedOnEachPath(t *testing.T) {
 				h.receipts.set(gasCommitHash(gasRound), 400_000)
 				h.receipts.set(gasRevealHash, 400_000)
 				h.receipts.set(gasClaimHash, 400_000)
-				tc.run(h, t)
+				tc.run(t, h)
 				g := h.agent.FundsCheckGas()
 				got := map[GasKind]uint64{GasCommit: g.Commit, GasReveal: g.Reveal, GasClaim: g.Claim}[tc.kind]
 				if got != 400_000 {
@@ -469,21 +470,22 @@ func TestFundsCheckReceiptError(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		name string
-		run  func(*gasHarness, *testing.T)
+		run  func(*testing.T, *gasHarness)
 		at   uint64
 	}{
-		{"commit", (*gasHarness).commitPath, gasRound * ljL},
-		{"reveal", func(h *gasHarness, t *testing.T) {
+		{"commit", func(t *testing.T, h *gasHarness) { t.Helper(); h.commitPath(t) }, gasRound * ljL},
+		{"reveal", func(t *testing.T, h *gasHarness) {
+			t.Helper()
 			h.commitPath(t)
 			h.revealPath(t)
 		}, gasRound * ljL},
-		{"claim", (*gasHarness).claimPath, gasRound*ljL + ljL/2},
+		{"claim", func(t *testing.T, h *gasHarness) { t.Helper(); h.claimPath(t) }, gasRound*ljL + ljL/2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				h := newGasHarness(t, tc.at, true)
 				h.receipts.err = errors.New("endpoint down")
-				tc.run(h, t)
+				tc.run(t, h)
 				if g := h.agent.FundsCheckGas(); g.Commit != 0 || g.Reveal != 0 || g.Claim != 0 {
 					t.Fatalf("records %+v after read errors, want none", g)
 				}
@@ -539,7 +541,7 @@ func TestFundsCheckRoundRecordedOnce(t *testing.T) {
 		h.agent.revealer.revealed(context.Background(), 5, b)
 
 		h.state.mtx.Lock()
-		var rounds []uint64
+		rounds := make([]uint64, 0, len(h.state.gas.Reveal))
 		for _, e := range h.state.gas.Reveal {
 			rounds = append(rounds, e.Round)
 		}
