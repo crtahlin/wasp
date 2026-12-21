@@ -6,9 +6,12 @@ package node
 
 import (
 	"context"
+	"crypto/ecdsa"
 	"encoding/json"
 	"errors"
 	"math/big"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -28,6 +31,7 @@ import (
 	"github.com/ethersphere/bee/v2/pkg/transaction"
 	"github.com/ethersphere/bee/v2/pkg/transaction/backendmock"
 	"github.com/ethersphere/bee/v2/pkg/transaction/failover"
+	transactionmock "github.com/ethersphere/bee/v2/pkg/transaction/mock"
 )
 
 // The view behind GET /chain (#916, spec sections 4 and 7).
@@ -207,7 +211,9 @@ func TestChainViewRound(t *testing.T) {
 		Head:      func(context.Context) (uint64, error) { return head, nil },
 		BlockTime: func() time.Duration { return 5 * time.Second },
 	})
-	v := newTestView(&blockTimes{spans: []time.Duration{5 * time.Second}, window: 3 * time.Second})
+	// in use 2 s (measured), configured 5 s, window 3 s: three different
+	// values, so the budget shows which one it is multiplied by
+	v := newTestView(&blockTimes{spans: []time.Duration{2 * time.Second}, window: 3 * time.Second})
 	v.rounds = tr
 	v.profile.StorageIncentives.SampleBudgetWarning = 0.8
 	r := v.ChainInfo().Round
@@ -227,9 +233,10 @@ func TestChainViewRound(t *testing.T) {
 	if *r.RevealStartOffset != 38 || *r.ClaimStartOffset != 76 || *r.SamplingBudgetBlocks != 112 {
 		t.Fatalf("offsets %d %d budget %d", *r.RevealStartOffset, *r.ClaimStartOffset, *r.SamplingBudgetBlocks)
 	}
-	// 112 blocks at the block time in use, 5 s, not the 3 s window value
-	if r.SamplingBudget == nil || *r.SamplingBudget != 560*time.Second {
-		t.Fatalf("sampling budget %s, want 560s", durOf(r.SamplingBudget))
+	// 112 blocks at the block time in use, 2 s, not the 3 s window value
+	// nor the 5 s configured one
+	if r.SamplingBudget == nil || *r.SamplingBudget != 224*time.Second {
+		t.Fatalf("sampling budget %s, want 224s", durOf(r.SamplingBudget))
 	}
 	if r.PhaseCheckBlocks != storageincentives.DefaultPhaseCheckBlocks || r.SampleBudgetWarningShare != 0.8 {
 		t.Fatalf("phase check blocks %d, share %v", r.PhaseCheckBlocks, r.SampleBudgetWarningShare)
@@ -371,6 +378,44 @@ func TestChainViewStoragePriceOracle(t *testing.T) {
 	}
 }
 
+// TestChainViewIdentity: the chain and network ID, the profile as it
+// was resolved, the staking ABI's name, and what the revealer commits with.
+func TestChainViewIdentity(t *testing.T) {
+	t.Parallel()
+
+	v := newTestView(&blockTimes{})
+	v.profile.Name, v.profile.Source, v.profile.Status = "localchain", chainprofile.SourceFile, chainprofile.StatusProposed
+	info := v.ChainInfo()
+	if info.ChainID != 12345 || info.NetworkID != 4242 {
+		t.Fatalf("chain ID %d, network ID %d; want 12345 and 4242", info.ChainID, info.NetworkID)
+	}
+	if info.Profile != (api.ChainProfile{Name: "localchain", Source: "file", Status: "proposed"}) {
+		t.Fatalf("profile %+v", info.Profile)
+	}
+	if len(info.Contracts.Staking) != 1 || info.Contracts.Staking[0].ABI != chainprofile.ABIV094 {
+		t.Fatalf("staking versions %+v, want the v0.9.4 staking ABI named", info.Contracts.Staking)
+	}
+
+	store := mock.NewStateStore()
+	state, err := storageincentives.NewRedistributionState(log.Noop, common.Address{}, store, nil, transactionmock.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rv := storageincentives.NewRevealer(state, nil, transactionmock.New(), backendmock.New(), func() time.Duration { return time.Second }, 152, log.Noop)
+	redist := common.HexToAddress("0xd1")
+	rv.SetChain(storageincentives.ChainState{RoundLength: 152, ChainID: 12345, RedistributionAddress: redist})
+	v.rounds = storageincentives.StatedRoundTracker(152, nil)
+	v.revealer = rv
+	cw := v.ChainInfo().Lottery.CommittingWith
+	if cw == nil || cw.RoundLength != 152 || cw.ChainID != 12345 || cw.Redistribution != redist || cw.ConfirmedAtBlock != nil {
+		t.Fatalf("committing with %+v, want 152, 12345, %s and no confirmation block", cw, redist)
+	}
+	rv.SetChain(storageincentives.ChainState{RoundLength: 152, ChainID: 12345, RedistributionAddress: redist, ConfirmedAtBlock: 777})
+	if cw = v.ChainInfo().Lottery.CommittingWith; cw.ConfirmedAtBlock == nil || *cw.ConfirmedAtBlock != 777 {
+		t.Fatalf("committing with confirmed at %v, want 777", cw.ConfirmedAtBlock)
+	}
+}
+
 // TestChainViewNoRPC: the view makes no chain call.
 func TestChainViewNoRPC(t *testing.T) {
 	t.Parallel()
@@ -489,6 +534,16 @@ func TestChainViewNoSecrets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// and the response GET /chain sends
+	s := api.New(ecdsa.PublicKey{}, ecdsa.PublicKey{}, common.Address{}, nil, log.Noop, transactionmock.New(), nil, api.FullMode, false, false, fb, nil, nil)
+	s.Mount()
+	s.SetChainInfo(v)
+	rec := httptest.NewRecorder()
+	s.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/chain", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"rpc":{"endpoints":2,"active":1}`) {
+		t.Fatalf("GET /chain: %d %s", rec.Code, rec.Body.String())
+	}
+	raw = append(raw, rec.Body.Bytes()...)
 	for _, secret := range []string{"alice", "s3cret", "rpc-one", "example.org", "pathkey", "querykey", "rpc-two", "example.net", "otherkey", "https", "wss"} {
 		if strings.Contains(string(raw), secret) {
 			t.Errorf("the chain information shows %q: %s", secret, raw)

@@ -968,6 +968,11 @@ func NewBee(
 			} else if pending == nil {
 				startChecks.unread(chaincheck.RoundLength, chaincheck.BlockNumber)
 			} else {
+				// CheckAtStart refuses only on the contract's round
+				// (check 4, counted as round-length); this refusal is
+				// raised below, before the API exists, so GET /chain
+				// never shows it, and it is recorded only to keep the
+				// report complete (#916)
 				startChecks.refuse(chaincheck.RoundLength)
 			}
 		}

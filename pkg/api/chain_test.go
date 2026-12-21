@@ -8,9 +8,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"go/ast"
+	"go/parser"
+	"go/printer"
+	"go/token"
 	"math/big"
 	"net/http"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -317,9 +322,14 @@ func TestChainGet(t *testing.T) {
 func TestChainGetNulls(t *testing.T) {
 	t.Parallel()
 
+	// a light node answers 200 with the same shape
+	for _, mode := range []api.BeeNodeMode{api.FullMode, api.LightMode} {
+		client, s := chainServer(t, testServerOptions{BeeMode: mode})
+		s.SetChainInfo(fakeChainInfo{lightChainInfo()})
+		sameJSON(t, getChain(t, client), decode(t, lightChainJSON))
+	}
+
 	client, s := chainServer(t, testServerOptions{})
-	s.SetChainInfo(fakeChainInfo{lightChainInfo()})
-	sameJSON(t, getChain(t, client), decode(t, lightChainJSON))
 
 	info := lightChainInfo()
 	info.Round = &api.ChainRound{Auto: true, Source: "unconfirmed", PhaseCheckBlocks: 5}
@@ -330,6 +340,50 @@ func TestChainGetNulls(t *testing.T) {
 	sameJSON(t, got["round"].(map[string]any), decode(t, autoRoundJSON))
 	sameJSON(t, got["lottery"].(map[string]any), decode(t, earlyLotteryJSON))
 	sameJSON(t, got["blockOrder"].(map[string]any), decode(t, `{"highestHead": null, "stepBack": "none"}`))
+}
+
+// GET /chain is mounted with the same access-log suppression as /health
+// and /status, because operators poll it. A source check: the suppression
+// handler only unwraps the access log's response recorder, and in this
+// router the compress and metrics handlers wrap the writer first, so the
+// request is still logged at debug level for /health as for /chain
+// (measured with a recording logger on 2026-12-21; existing behaviour,
+// not changed here).
+func TestChainGetAccessLogSuppressed(t *testing.T) {
+	t.Parallel()
+
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "router.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	ast.Inspect(file, func(n ast.Node) bool {
+		fn, ok := n.(*ast.FuncDecl)
+		if !ok || fn.Name.Name != "mountTechnicalDebug" {
+			return true
+		}
+		for _, st := range fn.Body.List {
+			var b strings.Builder
+			if err := printer.Fprint(&b, fset, st); err != nil {
+				t.Fatal(err)
+			}
+			src := b.String()
+			if strings.Contains(src, `"/chain"`) {
+				found = true
+				if !strings.Contains(src, "httpaccess.NewHTTPAccessSuppressLogHandler()") {
+					t.Errorf("/chain is mounted without the access-log suppression:\n%s", src)
+				}
+				if !strings.Contains(src, "s.checkChainAvailability") {
+					t.Errorf("/chain is mounted without the chain check:\n%s", src)
+				}
+			}
+		}
+		return false
+	})
+	if !found {
+		t.Fatal("/chain is not mounted in mountTechnicalDebug")
+	}
 }
 
 // Before the node hands the API its chain information: 503.
