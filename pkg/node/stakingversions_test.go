@@ -206,13 +206,26 @@ func TestNoAutomaticStakeMove(t *testing.T) {
 		sends []string
 	)
 	method := func(data []byte) (*abi.Method, error) { return stakingABI.MethodById(data[:4]) }
+	otherABIs := abiutil.MustParseABI(`[{"inputs":[{"name":"account","type":"address"}],"name":"balanceOf","outputs":[{"name":"","type":"uint256"}],"stateMutability":"view","type":"function"},{"inputs":[],"name":"currentPrice","outputs":[{"name":"","type":"uint32"}],"stateMutability":"view","type":"function"}]`)
 	tx := transactionmock.New(
 		transactionmock.WithCallFunc(func(_ context.Context, req *transaction.TxRequest) ([]byte, error) {
+			// the reads a deposit would make too, so that a deposit is
+			// sent rather than stopped by a missing answer
+			if m, err := otherABIs.MethodById(req.Data[:4]); err == nil {
+				switch m.Name {
+				case "balanceOf":
+					return m.Outputs.Pack(big.NewInt(1e18))
+				case "currentPrice":
+					return m.Outputs.Pack(uint32(1))
+				}
+			}
 			m, err := method(req.Data)
 			if err != nil {
 				return nil, err
 			}
 			switch m.Name {
+			case "OracleContract":
+				return m.Outputs.Pack(common.HexToAddress("0x0e"))
 			case "stakes":
 				return m.Outputs.Pack([32]byte{1}, big.NewInt(1e17), big.NewInt(1e17), big.NewInt(1), uint8(0))
 			case "heightOfAddress":
