@@ -25,6 +25,12 @@
 //                             harness does for the first contract, read every
 //                             role back, and add it to DEPLOYED as
 //                             redistribution_v095 (wasp #1001)
+//   burn-gas FILE REVEAL CLAIM
+//                             make reveal() and claim() of the Redistribution
+//                             source FILE write REVEAL and CLAIM storage slots
+//                             that were zero, fresh ones on every call, so
+//                             that each uses a known larger amount of gas
+//                             (wasp #910); the contract's ABI does not change
 'use strict';
 const fs = require('fs');
 const path = require('path');
@@ -125,8 +131,41 @@ async function deploySecond(url, art, deployedFile) {
   console.log('redistribution_v095 ' + c.address + ' block ' + receipt.blockNumber);
 }
 
+// The three lines burnGas edits; each must occur exactly once.
+const BURN_ANCHORS = {
+  state: '    // Maximum value of the keccack256 hash.',
+  reveal: '    function reveal(uint8 _depth, bytes32 _hash, bytes32 _revealNonce) external whenNotPaused {',
+  claim: '        winnerSelection();',
+};
+
+function burnLoop(n) {
+  return ' for (uint256 gasBurnI = 0; gasBurnI < ' + n + '; gasBurnI++) { gasBurnSlots[++gasBurnNext] = 1; }';
+}
+
+function burnGas(file, reveal, claim) {
+  for (const v of [reveal, claim]) {
+    if (!/^[0-9]+$/.test(v || '') || Number(v) > 1000) {
+      throw new Error('burn-gas: slot counts must be numbers from 0 to 1000, got ' + v);
+    }
+  }
+  let c = fs.readFileSync(file, 'utf8');
+  const edits = {
+    state: '    mapping(uint256 => uint256) private gasBurnSlots; uint256 private gasBurnNext;' + BURN_ANCHORS.state.slice(3),
+    reveal: BURN_ANCHORS.reveal + burnLoop(reveal),
+    claim: BURN_ANCHORS.claim + burnLoop(claim),
+  };
+  for (const k of Object.keys(BURN_ANCHORS)) {
+    const n = c.split(BURN_ANCHORS[k]).length - 1;
+    if (n !== 1) throw new Error('burn-gas: expected one ' + k + ' line in ' + file + ', found ' + n);
+    c = c.replace(BURN_ANCHORS[k], edits[k]);
+  }
+  fs.writeFileSync(file, c);
+  console.log('gas_burn_slots reveal ' + reveal + ' claim ' + claim);
+}
+
 (async () => {
   switch (cmd) {
+    case 'burn-gas': return burnGas(a1, a2, a3);
     case 'patch-config': return patchConfig(a1);
     case 'compare-bytecode': return compareBytecode(a1, a2);
     case 'fund': return fund(a1);
