@@ -298,8 +298,9 @@ table in Part 3. The most important signs:
   `measured`. `explicit` with 5 means the node still uses a `block-time`
   setting: remove it (step 2 of "Before the switch") (Code).
 - In `GET /chain`, `round.length` is 152, `round.source` is `stated`,
-  `round.confirmedAtBlock` rises once per round, and `round.stopped` is
-  `false` (Code).
+  `round.confirmedAtBlock` keeps rising at every agreeing round check (several
+  times per round), and `round.stopped` is `false` (Code; Measured on the local
+  test chain, `docs/experiments/chain-state-api/measurement.md`).
 - `lastPlayedRound` advances in rounds in which the node is selected.
 - `bee_chain_check_failures_total`, which `checks.failures` in `GET /chain`
   shows with the same numbers, stays 0 for every `check` label, with one
@@ -653,7 +654,7 @@ the node restarts (Code).
 | Metric or API field | Normal | Needs action | Action |
 |---|---|---|---|
 | `blockTime.source` and `blockTime.inUseSeconds` in `GET /chain` | `measured`, about 5 on Gnosis today and about 2 after the switch | `explicit` with 5 after the switch | Remove `block-time` (Part 1, step 2), restart at a safe moment |
-| `round.source`, `round.confirmedAtBlock` and `round.stopped` in `GET /chain` | `stated`, `confirmedAtBlock` rising every round, `stopped` `false` | `stopped` `true`, or `lastMismatchRound` set | "If Swarm deploys new contracts at the switch" |
+| `round.source`, `round.confirmedAtBlock` and `round.stopped` in `GET /chain` | `stated`, `confirmedAtBlock` rising at every agreeing round check, `stopped` `false` | `stopped` `true`, or `lastMismatchRound` set | "If Swarm deploys new contracts at the switch" |
 | `lottery.activeRedistributionVersion` and `lottery.nextSwitchRound` in `GET /chain` | On Gnosis, 0 and 329983 before round 329983, then 1 and `null` | Version 0 after round 329983, or a `nextSwitchRound` you did not expect | Check "Which wasp version" and the chain profile's redistribution versions |
 | `checks.failures` in `GET /chain` | The same numbers as `bee_chain_check_failures_total` below | As in that row | As in that row |
 | `blockOrder.stepBack` in `GET /chain` | `none` | `unconfirmed` or `confirmed` | "If block numbers did not continue" |

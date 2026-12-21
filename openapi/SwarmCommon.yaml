@@ -85,6 +85,7 @@ components:
     ChainInfo:
       description: The chain the node believes it is on (GET /chain, wasp #916). Every field is present; a value the node does not have is null.
       type: object
+      required: [chainID, networkID, profile, rpc, blockTime, round, lottery, contracts, postage, checks, blockOrder]
       properties:
         chainID:
           type: integer
@@ -94,6 +95,7 @@ components:
           description: The Swarm network ID.
         profile:
           type: object
+          required: [name, source, status]
           properties:
             name:
               type: string
@@ -107,6 +109,7 @@ components:
         rpc:
           type: object
           description: The RPC endpoints, by count and position only; never a URL.
+          required: [endpoints, active]
           properties:
             endpoints:
               type: integer
@@ -124,6 +127,7 @@ components:
           $ref: "#/components/schemas/ChainContracts"
         postage:
           type: object
+          required: [confirmationDepth, snapshotUsedAtStart]
           properties:
             confirmationDepth:
               type: integer
@@ -149,6 +153,7 @@ components:
         windowSeconds, and the transaction watchdog reads spanSeconds, both
         ignoring an explicit block-time. The transaction monitor polls at the
         configured value.
+      required: [inUseSeconds, source, configuredSeconds, explicit, spanSeconds, windowSeconds, lotteryStepSeconds, checkedAtStartSeconds]
       properties:
         inUseSeconds:
           type: number
@@ -182,6 +187,7 @@ components:
       type: object
       nullable: true
       description: The round length and what follows from it; null when the node does not run the storage incentives.
+      required: [length, auto, configuredLength, source, confirmedAtBlock, stopped, lastMismatchRound, revealStartOffset, claimStartOffset, phaseCheckBlocks, samplingBudgetBlocks, samplingBudgetSeconds, sampleBudgetWarningShare]
       properties:
         length:
           type: integer
@@ -199,14 +205,14 @@ components:
         confirmedAtBlock:
           type: integer
           nullable: true
-          description: The block of the last read that confirmed the length; null while unconfirmed.
+          description: The block of the last read that confirmed the length; it rises at every agreeing round check, several times per round. Null while unconfirmed.
         stopped:
           type: boolean
           description: True when the round checks stopped play for the rest of the run, after a confirmed disagreement or a learned length that does not fit the block counts.
         lastMismatchRound:
           type: integer
           nullable: true
-          description: The round of the last disagreement since start; null when there was none.
+          description: The round of the last disagreement since start, including the round of a learned length (auto) that the block counts refused, which also sets stopped; null when there was none.
         revealStartOffset:
           type: integer
           nullable: true
@@ -234,6 +240,7 @@ components:
       type: object
       nullable: true
       description: The lottery round and its contract version; null when the node does not run the storage incentives.
+      required: [round, activeRedistributionVersion, nextSwitchRound, committingWith]
       properties:
         round:
           type: integer
@@ -251,6 +258,7 @@ components:
           type: object
           nullable: true
           description: What the node commits with, and an owed reveal after a restart uses.
+          required: [roundLength, chainID, redistribution, confirmedAtBlock]
           properties:
             roundLength:
               type: integer
@@ -269,6 +277,7 @@ components:
 
     ChainContractVersion:
       type: object
+      required: [version, address, abi, fromRound]
       properties:
         version:
           type: integer
@@ -284,6 +293,7 @@ components:
 
     ChainContracts:
       type: object
+      required: [redistribution, staking, postageStamp, postageStampStartBlock, token, storagePriceOracle, storagePriceOracleSource]
       properties:
         redistribution:
           type: array
@@ -307,11 +317,12 @@ components:
         storagePriceOracleSource:
           type: string
           nullable: true
-          enum: [configured, read-at-start]
+          enum: [configured, read-at-start, null]
           description: configured when the profile sets the address; read-at-start when start check 3 read it from the redistribution contract. Null when storagePriceOracle is null.
 
     ChainChecks:
       type: object
+      required: [startComplete, atStart, failures]
       properties:
         startComplete:
           type: boolean
@@ -332,6 +343,7 @@ components:
       type: object
       nullable: true
       description: The block order check; null when the node does not run the storage incentives.
+      required: [highestHead, stepBack]
       properties:
         highestHead:
           type: integer
