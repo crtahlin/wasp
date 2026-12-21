@@ -87,6 +87,7 @@ func (s *Service) redistributionStatusHandler(w http.ResponseWriter, r *http.Req
 	}
 
 	revealPending, safeToRestartAfterBlock := s.redistributionAgent.RevealPending()
+	gas := s.redistributionAgent.FundsCheckGas()
 
 	rd := status.RoundData[status.Round]
 	jsonhttp.OK(w, redistributionStatusResponse{
@@ -113,6 +114,14 @@ func (s *Service) redistributionStatusHandler(w http.ResponseWriter, r *http.Req
 		Enabled:                   s.redistributionAgent.IsEnabled(),
 		HasCommittedThisRound:     rd.CommitKey != nil,
 		HasRevealedThisRound:      rd.HasRevealed,
+		FundsCheckGas: fundsCheckGas{
+			Active:   gas.Active,
+			Commit:   gas.Commit,
+			Reveal:   gas.Reveal,
+			Claim:    gas.Claim,
+			PerRound: gas.PerRound,
+			Rounds:   gas.Rounds,
+		},
 	})
 }
 

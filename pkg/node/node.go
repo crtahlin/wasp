@@ -880,6 +880,9 @@ func NewBee(
 		if err != nil {
 			return nil, fmt.Errorf("storage incentives state: %w", err)
 		}
+		// the gas records of the funds check, collected whatever
+		// fees.funds-check.gas-from-receipts says (#910)
+		redistributionState.UseGasRecords(chainID, chainBackend)
 		owedRound, owed := redistributionState.OwedRound()
 		plan := planLottery(lotteryInputs{
 			pending:       pending,
@@ -1950,7 +1953,8 @@ func NewBee(
 				saludService,
 				logger,
 				o.ReserveProofMode,
-				drainAgentOptions(joinEarlyDrain)...,
+				append(drainAgentOptions(joinEarlyDrain),
+					storageincentives.WithFundsCheckGasFromReceipts(profile.Fees.FundsCheckGasFromReceipts))...,
 			)
 			if err != nil {
 				return nil, fmt.Errorf("storage incentives agent: %w", err)
