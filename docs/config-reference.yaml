@@ -266,8 +266,10 @@
 ## recorded), at the same price; with false it is 15 x 250,000 gas, as in Bee.
 ## The records are kept, and shown as fundsCheckGas in /redistributionstate,
 ## either way. true costs more skipped rounds when the balance is near the
-## requirement (about 8% more balance on Gnosis after a win, calculated from
-## two rounds of claims); false lets a node start a round on a chain with
+## requirement (on Gnosis, 12% to 18% more balance for the 1% to 2% of
+## node-rounds where it applies, measured over three windows of 100 rounds in
+## December 2026, docs/experiments/funds-check-observed-gas/measurement.md;
+## more on Sepolia after Glamsterdam); false lets a node start a round on a chain with
 ## higher gas that it cannot finish, and a missed reveal freezes the stake.
 ## Other nodes pay nothing either way. Remove the key before installing an
 ## older build, which refuses it as unknown.
