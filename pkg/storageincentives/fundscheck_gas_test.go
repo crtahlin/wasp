@@ -28,13 +28,19 @@ import (
 )
 
 // The funds check from recorded gas (#910, the funds-check-observed-gas
-// spec, section 8). The price P is fcPrice in every test: the backend's
-// suggested fee cap, with the history tip equal to the tip.
+// spec, section 8). The price P is fcPrice in every test. In the funds
+// fixture the backend suggests fcPrice - fcHistoryRaise and the fee
+// history raises the tip by fcHistoryRaise, so P differs from the
+// suggested fee cap and a requirement at the suggested one shows; in the
+// gas harness P is the suggested fee cap.
 
 const (
-	fcPrice   = 7
-	fcChainID = 100
-	fcFloor   = minTxCountToCover * avgTxGas // 3,750,000
+	fcPrice = 7
+	// fcHistoryRaise is how much the fee history raises the tip in the
+	// funds fixture
+	fcHistoryRaise = 2
+	fcChainID      = 100
+	fcFloor        = minTxCountToCover * avgTxGas // 3,750,000
 )
 
 // fakeReceipts answers receipt reads from a table of gas used.
@@ -97,6 +103,8 @@ type fundsChain struct {
 	*fakeChain
 	mu      sync.Mutex
 	balance *big.Int
+	// fee is the suggested fee cap; 0 is fcPrice
+	fee int64
 }
 
 func (c *fundsChain) BalanceAt(context.Context, common.Address, *big.Int) (*big.Int, error) {
@@ -111,8 +119,12 @@ func (c *fundsChain) setBalance(b *big.Int) {
 	c.balance = b
 }
 
-func (*fundsChain) SuggestedFeeAndTip(context.Context, *big.Int, int) (*big.Int, *big.Int, error) {
-	return big.NewInt(fcPrice), big.NewInt(1), nil
+func (c *fundsChain) SuggestedFeeAndTip(context.Context, *big.Int, int) (*big.Int, *big.Int, error) {
+	fee := c.fee
+	if fee == 0 {
+		fee = fcPrice
+	}
+	return big.NewInt(fee), big.NewInt(1), nil
 }
 
 type fundsFixture struct {
@@ -131,14 +143,17 @@ func newFundsFixture(t *testing.T, store storage.StateStorer, keyOn bool) *funds
 	t.Helper()
 	f := &fundsFixture{store: store, receipts: newFakeReceipts(), logs: &bytes.Buffer{}}
 	logger := log.NewLogger(t.Name(), log.WithSink(f.logs), log.WithVerbosity(log.VerbosityAll)).Build()
-	txs := transactionmock.New()
+	// the fee history raises the tip, so P is not the suggested fee cap
+	txs := transactionmock.New(transactionmock.WithRaiseTipFromHistoryFunc(func(_ context.Context, tip *big.Int) *big.Int {
+		return new(big.Int).Add(tip, big.NewInt(fcHistoryRaise))
+	}))
 	state, err := NewRedistributionState(logger, common.Address{}, store, erc20mock.New(), txs)
 	if err != nil {
 		t.Fatal(err)
 	}
 	state.UseGasRecords(fcChainID, f.receipts)
 	f.state = state
-	f.chain = &fundsChain{fakeChain: newFakeChain(0), balance: big.NewInt(1_000_000_000_000)}
+	f.chain = &fundsChain{fakeChain: newFakeChain(0), balance: big.NewInt(1_000_000_000_000), fee: fcPrice - fcHistoryRaise}
 	rv := NewRevealer(state, nil, txs, f.chain, func() time.Duration { return testBlockTime }, testBlocksPerRound, log.Noop)
 	testutil.CleanupCloser(t, rv)
 	opts := []AgentOption{}
@@ -456,6 +471,13 @@ func TestFundsCheckRecordedOnEachPath(t *testing.T) {
 				if got != 400_000 {
 					t.Fatalf("%s record %d after the path, want 400000 (%+v)", tc.kind, got, g)
 				}
+				// the record is of the round the path played
+				h.state.mtx.Lock()
+				recs := append([]gasRecord(nil), *h.state.gas.list(tc.kind)...)
+				h.state.mtx.Unlock()
+				if len(recs) != 1 || recs[0].Round != gasRound {
+					t.Fatalf("%s records %+v, want one of round %d", tc.kind, recs, gasRound)
+				}
 				if g.Active {
 					t.Fatal("key reported on")
 				}
@@ -569,8 +591,9 @@ func TestFundsCheckReceiptTimeout(t *testing.T) {
 		defer cancel()
 		start := time.Now()
 		h.agent.revealer.revealed(ctx, gasRound, gasRevealHash)
-		if took := time.Since(start); took > gasRecordTimeout {
-			t.Fatalf("the record call took %v, want at most gasRecordTimeout (%v)", took, gasRecordTimeout)
+		// the spec's 5 s, written out so that a longer gasRecordTimeout fails
+		if took := time.Since(start); took > 5*time.Second {
+			t.Fatalf("the record call took %v, want at most 5s", took)
 		}
 		if !h.state.HasRevealed(gasRound) {
 			t.Fatal("the reveal was not marked")

@@ -43,12 +43,17 @@ func TestRedistributionStatusFundsCheckGas(t *testing.T) {
 
 	const price = 3
 	for _, tc := range []struct {
-		name    string
-		on      bool
-		minimum int64 // in gas; the response is this times the price
+		name     string
+		on       bool
+		claim    bool   // a claim is recorded
+		claimGas uint64 // fundsCheckGas.claim
+		perRound uint64
+		minimum  int64 // in gas; the response is this times the price
 	}{
-		{"key on", true, 9_000_000},
-		{"key off", false, 3_750_000},
+		{"key on", true, true, 900_000, 1_800_000, 9_000_000},
+		{"key off", false, true, 900_000, 1_800_000, 3_750_000},
+		// no claim recorded: perRound counts 250,000 for it
+		{"key on, no claim", true, false, 0, 1_150_000, 5_750_000},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -57,12 +62,15 @@ func TestRedistributionStatusFundsCheckGas(t *testing.T) {
 				t.Fatal(err)
 			}
 			// the records of chain 100, in the stored format of the spec
-			if err := store.Put("redistribution_gas_used", map[string]any{
+			records := map[string]any{
 				"chainId": 100,
 				"commit":  []storedGas{{Round: 1, Gas: 160_000}, {Round: 2, Gas: 400_000}},
 				"reveal":  []storedGas{{Round: 1, Gas: 500_000}},
-				"claim":   []storedGas{{Round: 1, Gas: 900_000}},
-			}); err != nil {
+			}
+			if tc.claim {
+				records["claim"] = []storedGas{{Round: 1, Gas: 900_000}}
+			}
+			if err := store.Put("redistribution_gas_used", records); err != nil {
 				t.Fatal(err)
 			}
 			var opts []storageincentives.AgentOption
@@ -87,7 +95,7 @@ func TestRedistributionStatusFundsCheckGas(t *testing.T) {
 				jsonhttptest.WithUnmarshalJSONResponse(&got),
 			)
 			g := got.FundsCheckGas
-			if g.Active != tc.on || g.Commit != 400_000 || g.Reveal != 500_000 || g.Claim != 900_000 || g.PerRound != 1_800_000 || g.Rounds != 5 {
+			if g.Active != tc.on || g.Commit != 400_000 || g.Reveal != 500_000 || g.Claim != tc.claimGas || g.PerRound != tc.perRound || g.Rounds != 5 {
 				t.Fatalf("fundsCheckGas %+v", g)
 			}
 			if want := big.NewInt(tc.minimum * price); got.MinimumGasFunds == nil || got.MinimumGasFunds.Cmp(want) != 0 {
