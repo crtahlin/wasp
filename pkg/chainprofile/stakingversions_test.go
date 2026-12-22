@@ -188,7 +188,8 @@ contracts:
 	// a chain without a compiled-in list: the switch point comes from the
 	// file's own redistribution list (26 in versions-local.yaml)
 	local := filepath.Join("testdata", "versions-local.yaml")
-	body := readFile(t, local)
+	// CRLF on a Windows checkout
+	body := strings.ReplaceAll(readFile(t, local), "\r\n", "\n")
 	stakingAt := func(round string) string {
 		return strings.Replace(body, "        from-round: 0\ntokens:", "        from-round: 0\n      - address: \"0x1000000000000000000000000000000000000007\"\n        abi: v0.9.4\n        from-round: "+round+"\ntokens:", 1)
 	}
