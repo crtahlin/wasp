@@ -110,12 +110,13 @@ func (h *lockedHead) get(context.Context) (uint64, error) {
 
 // TestStakeSwitchWarningAcrossLengthChange: with a staking switch at a
 // from-block switch point where the round length rises from 152 to 380,
-// the warning starts four rounds before B counted with the round
-// schedule, at (0, 329981), names the switch as (1, 131994), and the
-// earliest round a deposit made then could play as (1, 131995): the new
-// contract's wait of 2 x 380 blocks rules out its first round (#1025 with
-// #1026). Mutations caught: counting the window by round number; counting
-// the wait with the old length.
+// the new contract's wait of 2 x 380 blocks needs more than four rounds of
+// notice. The warning starts in the last round in which a deposit is sure
+// to reach the switch round, (0, 329978), seven rounds before B, naming
+// the switch as (1, 131994) and that round as the earliest; four rounds
+// before B, at (0, 329981), a deposit can first play (1, 131995) (#1025
+// with #1026 and the review of #1033). Mutations caught: the window of
+// four rounds only; counting the wait with the old length.
 func TestStakeSwitchWarningAcrossLengthChange(t *testing.T) {
 	t.Parallel()
 
@@ -142,17 +143,23 @@ func TestStakeSwitchWarningAcrossLengthChange(t *testing.T) {
 	var buf bytes.Buffer
 	w := &stakeSwitchWarner{versions: v, logger: log.NewLogger("test", log.WithSink(&buf)).Register()}
 
-	head.set(329_980 * 152)
+	head.set(329_977 * 152)
 	w.check(t.Context())
 	if strings.Contains(buf.String(), "staking switch coming") {
-		t.Fatalf("five rounds before B: %s", buf.String())
+		t.Fatalf("eight rounds before B: %s", buf.String())
 	}
+	head.set(329_978 * 152)
+	w.check(t.Context())
+	for _, want := range []string{`"switch_epoch"=1`, `"switch_round"=131994`, `"earliest_epoch"=1`, `"earliest_round"=131994`, `"epoch"=0`, `"round"=329978`} {
+		if !strings.Contains(buf.String(), want) {
+			t.Errorf("seven rounds before B: warning lacks %s:\n%s", want, buf.String())
+		}
+	}
+	buf.Reset()
 	head.set(329_981 * 152)
 	w.check(t.Context())
-	for _, want := range []string{`"switch_epoch"=1`, `"switch_round"=131994`, `"earliest_epoch"=1`, `"earliest_round"=131995`, `"epoch"=0`, `"round"=329981`} {
-		if !strings.Contains(buf.String(), want) {
-			t.Errorf("four rounds before B: warning lacks %s:\n%s", want, buf.String())
-		}
+	if !strings.Contains(buf.String(), `"earliest_round"=131995`) {
+		t.Errorf("four rounds before B:\n%s", buf.String())
 	}
 }
 

@@ -932,22 +932,12 @@ func NewBee(
 			}
 			return config.VersionIndexAt(plan.versions, sched, block)
 		}
-		owedReveal = func() (uint64, uint64, uint64, bool) {
-			r, ok := redistributionState.OwedRound()
-			if !ok {
-				return 0, 0, 0, false
+		owedReveal = owedRevealOf(redistributionState.OwedRound, redistributionState.StoredRoundLength, func() uint64 {
+			if roundTracker != nil && roundTracker.Schedule().Length(0) != 0 {
+				return roundTracker.Schedule().Length(0)
 			}
-			// the stored length of a round of a later epoch, else epoch
-			// 0's: the tracker's, or the startup length (#1026)
-			l := redistributionState.StoredRoundLength(r)
-			if l == 0 {
-				l = plan.startupLength
-				if roundTracker != nil && roundTracker.Schedule().Length(0) != 0 {
-					l = roundTracker.Schedule().Length(0)
-				}
-			}
-			return r, r * l, storageincentives.LastRevealBlock(r, l), true
-		}
+			return plan.startupLength
+		})
 		roundReader := redistribution.NewVersionedRoundReader(transactionService, redistribution.RoundReaderVersionsOf(redistributionContracts), versionAt, profile.Contracts.StoragePriceOracle)
 		roundTracker = newRoundTracker(logger, profile.StorageIncentives, plan.roundLength, chainBackend, blockTime, o.BlockSyncInterval, revealer,
 			roundReader, checkFailures, plan.versions)

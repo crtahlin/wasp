@@ -295,10 +295,14 @@ func (v *Versions) Trusted(ctx context.Context, i int) bool {
 	return v.compiledAddress(v.o.Versions[i].Address) && v.linked(ctx, i)
 }
 
-// WithinLead reports whether version i starts at or before the round
+// WithinLead reports whether a stake update on version i now could cost
+// its first round: version i starts at or before the round
 // DepositLeadRounds rounds after the current one, counted with the round
-// schedule: a stake update on it now would not be eligible by its first
-// round.
+// schedule (the #914 spec's four rounds), or an update mined in the next
+// block could first play a round after version i's first round. The
+// second test is the one that holds when the round length rises at the
+// switch: the new contract's two-round wait is longer there, so four rounds
+// are too few (#1025 review).
 func (v *Versions) WithinLead(ctx context.Context, i int) (bool, error) {
 	p, err := v.position(ctx)
 	if err != nil {
@@ -308,8 +312,18 @@ func (v *Versions) WithinLead(ctx context.Context, i int) (bool, error) {
 	if !ok {
 		return false, ErrRoundUnknown
 	}
-	e, r := p.ahead()
-	return switchBlock <= p.sched.FirstBlock(e, r), nil
+	if e, r := p.ahead(); switchBlock <= p.sched.FirstBlock(e, r) {
+		return true, nil
+	}
+	return missesSwitch(p.sched, p.head+1, switchBlock), nil
+}
+
+// missesSwitch reports whether a stake update mined at block can first
+// play a round after the round that starts at switchBlock; a wait that
+// cannot be computed counts as a miss.
+func missesSwitch(s config.Schedule, block, switchBlock uint64) bool {
+	e, r, ok := PlayableFrom(s, block, switchBlock)
+	return !ok || s.FirstBlock(e, r) > switchBlock
 }
 
 // Read returns the version a read or a surplus withdrawal goes to: the
@@ -488,8 +502,7 @@ func (v *Versions) UpcomingSwitch(ctx context.Context) (SwitchNotice, bool, erro
 			break
 		}
 	}
-	ae, ar := p.ahead()
-	if next < 0 || switchBlock > p.sched.FirstBlock(ae, ar) {
+	if next < 0 || !v.warnWindow(p, switchBlock) {
 		return SwitchNotice{}, false, nil
 	}
 	t := v.Version(next)
@@ -510,6 +523,22 @@ func (v *Versions) UpcomingSwitch(ctx context.Context) (SwitchNotice, bool, erro
 		SwitchEpoch: se, SwitchRound: sr, Version: next, Address: t.Address,
 		EarliestEpoch: ee, EarliestRound: er,
 	}, true, nil
+}
+
+// warnWindow reports whether the switch at switchBlock is close enough to
+// warn: at most DepositLeadRounds rounds ahead, counted with the round
+// schedule (the #914 spec's window), or close enough that a deposit mined
+// at the last block of the next round would miss the switch round. With
+// one round length the second test starts at the same round as the first;
+// when the length rises at the switch it starts earlier, while a deposit
+// can still reach the switch round (#1025 review).
+func (v *Versions) warnWindow(p position, switchBlock uint64) bool {
+	if ae, ar := p.ahead(); switchBlock <= p.sched.FirstBlock(ae, ar) {
+		return true
+	}
+	ne, nr := p.sched.Next(p.epoch, p.round)
+	ae, ar := p.sched.Next(ne, nr)
+	return missesSwitch(p.sched, p.sched.FirstBlock(ae, ar)-1, switchBlock)
 }
 
 // PlayableFrom is the first round a stake updated at block can play under

@@ -1917,8 +1917,13 @@ components:
         Wasp only. The staking version, its index in the staking list, that the
         request goes to (#1025). Without it, a read, a surplus withdrawal and a
         migrate go to the version of the current round; a deposit goes to the
-        version of the round four rounds ahead, counted with the round schedule, the first one in which a
-        deposit made now is sure to count, but only when that version is the
+        version of the round four rounds ahead, counted with the round
+        schedule. With one round length that is the first round in which a
+        deposit made now is sure to count; when the round length rises at a
+        staking switch, the new contract's two-round wait is longer, so a
+        deposit made four rounds before the switch can first play a later
+        round (the node warns from the last round in which a deposit still
+        reaches the switch round). The target is used only when it is the
         current round's version from the compiled-in list, or a later version
         whose address is a compiled-in staking contract of the chain and whose
         link check passed in this run; otherwise the deposit is refused with a

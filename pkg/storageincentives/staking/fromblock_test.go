@@ -98,9 +98,62 @@ func TestStakingSelectionAcrossFromBlockSwitch(t *testing.T) {
 		if i, err := v.TargetIndex(ctx); err != nil || i != tc.want {
 			t.Errorf("deposit target at round %d: %d %v, want %d", tc.round, i, err, tc.want)
 		}
-		within, err := v.WithinLead(ctx, 1)
-		if err != nil || within != (tc.want == 1) {
-			t.Errorf("WithinLead at round %d: %v %v", tc.round, within, err)
+	}
+}
+
+// TestWithinLeadOnRisingLength: four rounds are too few when the round
+// length rises at the switch. At the first block of (0, S-5), five rounds
+// before B, an update mined in the next block first plays (1, fbNew+1),
+// one round after the switch round, because the new contract waits
+// 2 x 380 blocks; so a start-up update is held back from there. At the
+// first block of (0, S-6) it still reaches the switch round, but not from
+// the second half of that round. With 152-block rounds only, the window is
+// the spec's four rounds. Mutation caught: WithinLead counting four rounds
+// only (#1025 review).
+func TestWithinLeadOnRisingLength(t *testing.T) {
+	t.Parallel()
+
+	var head atomic.Uint64
+	v := fromBlockVersions(t, &head, []staking.Contract{frozenRecorder{}, frozenRecorder{}})
+	sched, err := config.ScheduleOf(152, []config.ContractVersion{{}, {Address: newStaking, FromBlock: fbB, RoundLength: 380}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const s = fbLast + 1
+	for _, tc := range []struct {
+		block  uint64
+		within bool
+	}{
+		{(s - 6) * 152, false},
+		{(s-6)*152 + 100, true},
+		{(s - 5) * 152, true},
+	} {
+		head.Store(tc.block)
+		within, err := v.WithinLead(context.Background(), 1)
+		if err != nil || within != tc.within {
+			e, r, _ := staking.PlayableFrom(sched, tc.block+1, fbB)
+			t.Errorf("block %d: WithinLead %v %v, want %v; an update then first plays (%d, %d)", tc.block, within, err, tc.within, e, r)
+		}
+	}
+	if e, r, ok := staking.PlayableFrom(sched, (s-5)*152+1, fbB); !ok || e != 1 || r != fbNew+1 {
+		t.Fatalf("an update at (0, S-5) first plays (%d, %d), want (1, %d)", e, r, fbNew+1)
+	}
+
+	// one length: the spec's four rounds
+	list := []config.ContractVersion{{Address: oldStaking, ABI: "[]"}, {Address: newStaking, ABI: "[]", FromRound: switchRound}}
+	one, err := staking.NewVersions(staking.VersionsOptions{
+		Versions:  list,
+		Contracts: []staking.Contract{frozenRecorder{}, frozenRecorder{}},
+		Head:      func(context.Context) (uint64, error) { return head.Load(), nil },
+		Schedule:  sched152,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for r, want := range map[uint64]bool{switchRound - 5: false, switchRound - 4: true} {
+		head.Store(r*roundLength + 100)
+		if within, err := one.WithinLead(context.Background(), 1); err != nil || within != want {
+			t.Errorf("one length, round %d: %v %v, want %v", r, within, err, want)
 		}
 	}
 }

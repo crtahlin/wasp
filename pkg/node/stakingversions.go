@@ -18,6 +18,7 @@ import (
 	"github.com/ethersphere/bee/v2/pkg/chainprofile"
 	"github.com/ethersphere/bee/v2/pkg/config"
 	"github.com/ethersphere/bee/v2/pkg/log"
+	"github.com/ethersphere/bee/v2/pkg/storageincentives"
 	"github.com/ethersphere/bee/v2/pkg/storageincentives/staking"
 )
 
@@ -466,5 +467,23 @@ func watchStakeSwitch(ctx context.Context, w *stakeSwitchWarner, blockTime func(
 			return
 		case <-time.After(max(blockTime(), time.Second)):
 		}
+	}
+}
+
+// owedRevealOf is the reveal the lottery owes, for the staking migrate
+// guard: its round, the round's first block and the last block of its
+// reveal phase (#1025 with #1026). A round of a later epoch is stored with
+// its own length; a round of epoch 0 has epoch 0's length, length0.
+func owedRevealOf(owed func() (uint64, bool), stored func(uint64) uint64, length0 func() uint64) func() (round, firstBlock, lastRevealBlock uint64, ok bool) {
+	return func() (uint64, uint64, uint64, bool) {
+		r, ok := owed()
+		if !ok {
+			return 0, 0, 0, false
+		}
+		l := stored(r)
+		if l == 0 {
+			l = length0()
+		}
+		return r, r * l, storageincentives.LastRevealBlock(r, l), true
 	}
 }
