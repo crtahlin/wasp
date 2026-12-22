@@ -81,7 +81,7 @@ func TestMainnetBeforeSwitchIsRC1(t *testing.T) {
 	}
 
 	if len(config.Mainnet.StakingVersions) != 1 || len(config.Testnet.StakingVersions) != 1 {
-		t.Fatal("staking does not switch: one entry per network")
+		t.Fatal("no compiled-in staking switch: one entry per network (#1025)")
 	}
 }
 

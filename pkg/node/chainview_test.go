@@ -687,7 +687,7 @@ func TestSetChainInfoBeforeStartChecks(t *testing.T) {
 	for _, order := range [][]string{
 		{"b.apiServer = apiServer", "apiService.SetChainInfo(chainInfo)", "transaction.IsSynced(ctx, chainBackend, maxDelay)", "runStartChecks("},
 		{"apiService.SetRedistributionAgent(agent)", "chainInfo.setAgent(agent)"},
-		{"startChecks.overlay(overlayCheck.Check(ctx))", "startChecks.log(logger)"},
+		{"startChecks.overlay(overlayChecks[current.Index].Check(ctx))", "startChecks.log(logger)"},
 	} {
 		last := -1
 		for _, want := range order {

@@ -405,12 +405,14 @@ func TestNewBeeWiresChainChecks(t *testing.T) {
 		}
 	}
 	order := []string{
-		"stakingContract = &overlayCheckedStaking{Contract: stakingContract, check: overlayCheck}",
-		"stakingContract.ChangeStakeOverlay(ctx, common.BytesToHash(nonce))",
-		"startChecks.overlay(overlayCheck.Check(ctx))",
+		"startLinks = res",
+		"contractSetLinks.seed(startLinks)",
+		"stakingContracts, overlayChecks := stakingClients(",
+		"current, staked, err := startupStakeUpdates(ctx, logger,",
+		"startChecks.overlay(overlayChecks[current.Index].Check(ctx))",
 		"startChecks.log(logger)",
-		"agent.UseOverlayCheck(overlayCheck)",
-		"Staking: stakingContract,",
+		"agent.UseOverlayCheck(&contractSetGate{cfg: chainCfg, schedule: roundTracker.Schedule, links: contractSetLinks, overlays: overlayChecks})",
+		"Staking: stakingContract, StakingVersions: stakingVersions,",
 	}
 	last := -1
 	for _, want := range order {

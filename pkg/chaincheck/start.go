@@ -118,6 +118,24 @@ type ContractRef struct {
 	// this version: contracts.bytecode-hashes.redistribution pins
 	// version 0 only.
 	BytecodeHash *[32]byte
+	// Staking is the staking contract of this version's contract set,
+	// which its Stakes() must answer (#1025); zero means
+	// Addresses.Staking. StakingABI is that contract's ABI.
+	Staking    common.Address
+	StakingABI abi.ABI
+}
+
+// RedistributionLink is what the start checks found for one
+// Redistribution version's links (#1025, the #914 spec, section 1).
+type RedistributionLink struct {
+	Redistribution common.Address
+	// Staking is the staking contract of the version's contract set.
+	Staking common.Address
+	// StakesAgreed is set when Stakes() was read and answered Staking.
+	StakesAgreed bool
+	// Disagreed is set when any link read of the version answered
+	// another address than its set's contract.
+	Disagreed bool
 }
 
 // Result is what the start checks found.
@@ -136,6 +154,10 @@ type Result struct {
 	// answered in check 3 of the active version; nil when the read was not
 	// made or failed (#916).
 	StoragePriceOracle *common.Address
+	// Links holds the link outcome of every Redistribution version
+	// checked, the active one first; empty on a node that does not run
+	// the storage incentives (#1025).
+	Links []RedistributionLink
 }
 
 // RefusalError is a start refusal of one check.
@@ -164,6 +186,11 @@ type run struct {
 	warnings []string
 	// oracle is what Redistribution.OracleContract() answered in links
 	oracle *common.Address
+	// stakesAgreed is set when Redistribution.Stakes() answered the
+	// configured staking contract, linksDisagreed when any link read
+	// disagreed (#1025)
+	stakesAgreed   bool
+	linksDisagreed bool
 }
 
 func (r *run) set(check string, o outcome) {
@@ -193,6 +220,9 @@ func (r *run) pass(check string) { r.set(check, passed) }
 func (r *run) refusef(check, format string, args ...any) {
 	r.o.Failures.Fail(check)
 	msg := fmt.Sprintf(format, args...)
+	if check == ContractLinks {
+		r.linksDisagreed = true
+	}
 	if r.warnOnly {
 		r.o.Logger.Error(nil, "chain check of a listed redistribution contract version other than the current one disagrees; the node starts", "check", check, "reason", msg)
 		r.warnings = append(r.warnings, "chain check "+check+": "+msg)
@@ -246,14 +276,20 @@ func Start(ctx context.Context, o StartOptions) (Result, error) {
 		r.set(ContractLinks, notRead)
 	}
 
-	var warnings []string
+	var (
+		warnings []string
+		links    []RedistributionLink
+	)
 	if o.Lottery {
+		links = append(links, RedistributionLink{Redistribution: o.Addresses.Redistribution, Staking: o.Addresses.Staking, StakesAgreed: r.stakesAgreed, Disagreed: r.linksDisagreed})
 		for _, other := range o.OtherRedistribution {
-			warnings = append(warnings, r.otherRedistribution(ctx, other)...)
+			w, link := r.otherRedistribution(ctx, other)
+			warnings = append(warnings, w...)
+			links = append(links, link)
 		}
 	}
 
-	res := Result{MeasuredBlockTime: measured, Warnings: warnings, StoragePriceOracle: r.oracle}
+	res := Result{MeasuredBlockTime: measured, Warnings: warnings, StoragePriceOracle: r.oracle, Links: links}
 	for _, n := range Names() {
 		switch r.state[n] {
 		case passed:
@@ -387,11 +423,19 @@ func (r *run) contract(ctx context.Context, name string, addr common.Address, a 
 // readAddress calls a getter that returns one address, at the latest
 // block.
 func (r *run) readAddress(ctx context.Context, to common.Address, a abi.ABI, method string) (common.Address, error) {
+	return ReadAddress(ctx, r.o.Backend, to, a, method)
+}
+
+// ReadAddress calls a getter without arguments that returns one address,
+// such as Redistribution.Stakes(), at the latest block. The node reads a
+// contract set's links with it before the first commit in that set
+// (#1025).
+func ReadAddress(ctx context.Context, caller Caller, to common.Address, a abi.ABI, method string) (common.Address, error) {
 	data, err := a.Pack(method)
 	if err != nil {
 		return common.Address{}, err
 	}
-	res, err := r.o.Backend.CallContract(ctx, ethereum.CallMsg{To: &to, Data: data}, nil)
+	res, err := caller.CallContract(ctx, ethereum.CallMsg{To: &to, Data: data}, nil)
 	if err != nil {
 		return common.Address{}, err
 	}
@@ -444,6 +488,7 @@ func (r *run) links(ctx context.Context) {
 		expect("Redistribution.PostageContract()", got, a.PostageStamp, settingOf(ContractPostageStamp))
 	}
 	if got, ok := read("Redistribution.Stakes()", a.Redistribution, abis.Redistribution, "Stakes"); ok {
+		r.stakesAgreed = got == a.Staking
 		expect("Redistribution.Stakes()", got, a.Staking, settingOf(ContractStaking))
 	}
 	rOracle, rOK := read("Redistribution.OracleContract()", a.Redistribution, abis.Redistribution, "OracleContract")
@@ -483,11 +528,16 @@ func (r *run) links(ctx context.Context) {
 // otherRedistribution checks one more listed Redistribution version in
 // warn-only mode (#947): its code and selectors, its pinned hash when one
 // applies to it, and its links to the PostageStamp and Staking contracts
-// and the price oracle. It returns the warnings.
-func (r *run) otherRedistribution(ctx context.Context, ref ContractRef) []string {
+// and the price oracle. The staking contract is the one of the version's
+// contract set (#1025). It returns the warnings and the link outcome.
+func (r *run) otherRedistribution(ctx context.Context, ref ContractRef) ([]string, RedistributionLink) {
 	o := r.o
 	o.Addresses.Redistribution = ref.Address
 	o.ABIs.Redistribution = ref.ABI
+	if ref.Staking != (common.Address{}) {
+		o.Addresses.Staking = ref.Staking
+		o.ABIs.Staking = ref.StakingABI
+	}
 	hashes := make(map[string][32]byte, len(o.BytecodeHashes))
 	for k, v := range o.BytecodeHashes {
 		if k != ContractRedistribution {
@@ -502,7 +552,7 @@ func (r *run) otherRedistribution(ctx context.Context, ref ContractRef) []string
 	if w.contract(ctx, ContractRedistribution, ref.Address, ref.ABI) {
 		w.redistributionLinks(ctx)
 	}
-	return w.warnings
+	return w.warnings, RedistributionLink{Redistribution: ref.Address, Staking: o.Addresses.Staking, StakesAgreed: w.stakesAgreed, Disagreed: w.linksDisagreed}
 }
 
 // redistributionLinks is the part of check 3 that reads the
@@ -527,6 +577,7 @@ func (r *run) redistributionLinks(ctx context.Context) {
 		expect("Redistribution.PostageContract()", got, a.PostageStamp, settingOf(ContractPostageStamp))
 	}
 	if got, ok := read("Redistribution.Stakes()", a.Redistribution, abis.Redistribution, "Stakes"); ok {
+		r.stakesAgreed = got == a.Staking
 		expect("Redistribution.Stakes()", got, a.Staking, settingOf(ContractStaking))
 	}
 	rOracle, rOK := read("Redistribution.OracleContract()", a.Redistribution, abis.Redistribution, "OracleContract")

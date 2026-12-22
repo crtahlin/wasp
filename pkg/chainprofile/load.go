@@ -238,39 +238,32 @@ func validateABIName(name string) error {
 	return nil
 }
 
-// ErrStakingVersions is the refusal of a staking list with more than one
-// entry: staking does not switch in this build (#945 spec, section 5).
-var ErrStakingVersions = errors.New("contracts.staking: more than one version is not supported by this build (#914)")
-
 // validateVersions checks a file's version lists against the chain it
-// names (#948, the #945 spec, sections 5 and 9). A staking list with more
-// than one entry is refused first, so its message is the one the operator
-// sees. On a chain config.GetByChainID knows, a list must have the length
-// of the compiled-in one. The top-level contracts.abi sets the ABI of a
+// names (#948, the #945 spec, sections 5 and 9, and the #914 spec,
+// section 1, rules V2 and V3). On a chain config.GetByChainID knows, a
+// list of the compiled-in length loads as before, a shorter one is
+// refused, and a longer one must start with the compiled-in list (V3). A
+// staking entry other than version 0 must start at a switch point of the
+// redistribution list (V2): the running Redistribution's Stakes() cannot
+// change, so a staking contract that starts anywhere else would never be
+// the one the game reads. The top-level contracts.abi sets the ABI of a
 // one-entry list only; on a list with later versions it must name version
 // 0's ABI.
 func validateVersions(p Profile) []error {
 	var errs []error
 	compiled, known := config.GetByChainID(p.ChainID)
 	c := p.Contracts
-	stakingRefused := len(c.StakingVersions) > 1
-	if stakingRefused {
-		errs = append(errs, ErrStakingVersions)
-	}
 	if known {
-		if n := len(c.RedistributionVersions); n > 0 && n != len(compiled.RedistributionVersions) {
-			errs = append(errs, fmt.Errorf("contracts.redistribution.versions: %d entries, but chain %d has %d compiled-in versions; a list on a known chain must have the same length", n, p.ChainID, len(compiled.RedistributionVersions)))
-		}
-		if n := len(c.StakingVersions); !stakingRefused && n > 0 && n != len(compiled.StakingVersions) {
-			errs = append(errs, fmt.Errorf("contracts.staking.versions: %d entries, but chain %d has %d compiled-in versions; a list on a known chain must have the same length", n, p.ChainID, len(compiled.StakingVersions)))
-		}
+		errs = append(errs, extendsCompiled("contracts.redistribution.versions", c.RedistributionVersions, compiled.RedistributionVersions, p.ChainID)...)
+		errs = append(errs, extendsCompiled("contracts.staking.versions", c.StakingVersions, compiled.StakingVersions, p.ChainID)...)
 	}
-	list := c.RedistributionVersions
-	if len(list) == 0 {
-		list = compiled.RedistributionVersions
+	redistribution := c.RedistributionVersions
+	if len(redistribution) == 0 {
+		redistribution = compiled.RedistributionVersions
 	}
-	if abi, ok := RedistributionABI(c.ABI); ok && len(list) > 1 && abi != list[0].ABI {
-		errs = append(errs, fmt.Errorf("contracts.abi: %q applies only to a one-entry redistribution list; the list on chain %d has later versions, and its version 0 uses %s", c.ABI, p.ChainID, redistributionABIName(list[0].ABI)))
+	errs = append(errs, stakingAtSwitchPoints(c.StakingVersions, redistribution)...)
+	if abi, ok := RedistributionABI(c.ABI); ok && len(redistribution) > 1 && abi != redistribution[0].ABI {
+		errs = append(errs, fmt.Errorf("contracts.abi: %q applies only to a one-entry redistribution list; the list on chain %d has later versions, and its version 0 uses %s", c.ABI, p.ChainID, redistributionABIName(redistribution[0].ABI)))
 	}
 	// an entry that starts a new round length must fit both lengths
 	// (rule V4), and needs a stated epoch 0 length (ErrAutoWithEpochs)
@@ -285,6 +278,94 @@ func validateVersions(p Profile) []error {
 		}
 	}
 	return errs
+}
+
+// extendsCompiled is rule V3 for one list on a known chain. A list of the
+// compiled-in length loads with any addresses, as before (#947, #948); a
+// shorter one would drop a compiled-in switch and is refused; a longer one
+// must start with the compiled-in list, with the same addresses and switch
+// points, where a zero address is filled from the compiled-in entry. An
+// entry beyond the compiled-in length has nothing to fill it from, so a
+// zero address there is refused (ValidateContractVersions refuses it at
+// every index above 0).
+func extendsCompiled(key string, list, compiled []config.ContractVersion, chainID int64) []error {
+	n := len(list)
+	switch {
+	case n == 0 || n == len(compiled):
+		return nil
+	case n < len(compiled):
+		return []error{fmt.Errorf("%s: %d entries, but chain %d has %d compiled-in versions; a list on a known chain must have at least the compiled-in length", key, n, chainID, len(compiled))}
+	}
+	for i, want := range compiled {
+		got := list[i]
+		if got.FromRound != want.FromRound || got.FromBlock != want.FromBlock || (got.Address != (common.Address{}) && got.Address != want.Address) {
+			return []error{fmt.Errorf("%s[%d]: a list longer than chain %d's compiled-in list must start with the compiled-in list; this entry is %s from round %d, the compiled-in one is %s from round %d",
+				key, i, chainID, got.Address, got.FromRound, want.Address, want.FromRound)}
+		}
+	}
+	return nil
+}
+
+// stakingAtSwitchPoints is rule V2: every staking entry other than version
+// 0 starts at a switch point of the redistribution list, in the same form
+// and with the same value: a from-round entry at a from-round switch point,
+// a from-block entry at a from-block switch point with the same round
+// length (#1026).
+func stakingAtSwitchPoints(staking, redistribution []config.ContractVersion) []error {
+	var rounds, blocks []uint64
+	lengthAt := make(map[uint64]uint64)
+	for i := 1; i < len(redistribution); i++ {
+		if r := redistribution[i]; r.FromBlock != 0 {
+			blocks = append(blocks, r.FromBlock)
+			lengthAt[r.FromBlock] = r.RoundLength
+		} else {
+			rounds = append(rounds, r.FromRound)
+		}
+	}
+	const startsOnly = "a staking contract can only start where a new redistribution contract starts"
+	var errs []error
+	for i := 1; i < len(staking); i++ {
+		v := staking[i]
+		if v.FromBlock != 0 {
+			switch {
+			case slices.Contains(blocks, v.FromBlock) && lengthAt[v.FromBlock] == v.RoundLength:
+			case slices.Contains(blocks, v.FromBlock):
+				errs = append(errs, fmt.Errorf("contracts.staking.versions[%d]: from block %d with round-length %d, but the redistribution entry from that block gives round-length %d", i, v.FromBlock, v.RoundLength, lengthAt[v.FromBlock]))
+			case len(blocks) == 0:
+				errs = append(errs, fmt.Errorf("contracts.staking.versions[%d]: from block %d, but the redistribution list has no from-block switch point; %s", i, v.FromBlock, startsOnly))
+			default:
+				errs = append(errs, fmt.Errorf("contracts.staking.versions[%d]: from block %d is not a switch point of the redistribution list; %s; the nearest redistribution switch point is block %d", i, v.FromBlock, startsOnly, nearest(blocks, v.FromBlock)))
+			}
+			continue
+		}
+		round := v.FromRound
+		switch {
+		case slices.Contains(rounds, round):
+		case len(rounds) == 0:
+			errs = append(errs, fmt.Errorf("contracts.staking.versions[%d]: from round %d, but the redistribution list has no from-round switch point; %s", i, round, startsOnly))
+		default:
+			errs = append(errs, fmt.Errorf("contracts.staking.versions[%d]: from round %d is not a switch point of the redistribution list; %s; the nearest redistribution switch point is round %d", i, round, startsOnly, nearest(rounds, round)))
+		}
+	}
+	return errs
+}
+
+// nearest is the value of points closest to v, the lower one on a tie.
+// points is not empty.
+func nearest(points []uint64, v uint64) uint64 {
+	dist := func(a uint64) uint64 {
+		if a > v {
+			return a - v
+		}
+		return v - a
+	}
+	best := points[0]
+	for _, p := range points[1:] {
+		if d, b := dist(p), dist(best); d < b || (d == b && p < best) {
+			best = p
+		}
+	}
+	return best
 }
 
 // ErrAutoWithEpochs refuses blocks-per-round auto next to a redistribution

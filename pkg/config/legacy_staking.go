@@ -4,7 +4,11 @@
 
 package config
 
-import "github.com/ethereum/go-ethereum/common"
+import (
+	"fmt"
+
+	"github.com/ethereum/go-ethereum/common"
+)
 
 // LegacyStakingRecoverMethod names how a retired staking contract pays its
 // stake back. Older contracts differ: some release funds through a withdraw
@@ -101,6 +105,31 @@ func LegacyStakingDeployments(chainID int64) []LegacyStakingDeployment {
 		if d.ChainID == chainID {
 			out = append(out, d)
 		}
+	}
+	return out
+}
+
+// ProfileStakingDeployments returns every version of a staking list with
+// more than one entry as a recovery entry, with the ID
+// profile-staking-v<index>, the list entry's address and ABI, and recovery
+// by migrateStake (wasp #1025, the #914 spec, section 2.3). The deposit
+// target moves with the rounds, so the recovery service leaves out, at
+// each request, the entry that is the deposit target then. A one-entry
+// list gives none, so a node without a staking switch lists what it listed
+// before.
+func ProfileStakingDeployments(chainID int64, versions []ContractVersion) []LegacyStakingDeployment {
+	if len(versions) < 2 {
+		return nil
+	}
+	out := make([]LegacyStakingDeployment, 0, len(versions))
+	for i, v := range versions {
+		out = append(out, LegacyStakingDeployment{
+			ID:            fmt.Sprintf("profile-staking-v%d", i),
+			ChainID:       chainID,
+			Address:       v.Address,
+			ABI:           v.ABI,
+			RecoverMethod: RecoverByMigrate,
+		})
 	}
 	return out
 }

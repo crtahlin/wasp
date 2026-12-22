@@ -342,16 +342,18 @@ const stagingNetworkID = 5
 // resolveVersions is the version list the node plays with (#947, the
 // #945 spec, section 9): the compiled-in list of the endpoint's chain,
 // unless the profile carries a list with a non-zero address. On a chain
-// config.GetByChainID knows, a profile list of the compiled-in length has
-// each zero address filled from the compiled-in entry at the same index.
+// config.GetByChainID knows, a profile list of at least the compiled-in
+// length has each zero address of its first entries filled from the
+// compiled-in entry at the same index; a longer list starts with the
+// compiled-in one (rule V3 of the #914 spec), so it is filled the same way.
 // Then a single address, from a flag or a profile file, replaces the
 // address of version 0 only; later versions stay. The result is a copy.
 func resolveVersions(compiled []config.ContractVersion, known bool, profile []config.ContractVersion, single common.Address) []config.ContractVersion {
 	out := append([]config.ContractVersion(nil), compiled...)
 	if hasAddress(profile) {
 		out = append([]config.ContractVersion(nil), profile...)
-		if known && len(profile) == len(compiled) {
-			for i := range out {
+		if known && len(profile) >= len(compiled) {
+			for i := range compiled {
 				if out[i].Address == (common.Address{}) {
 					out[i].Address = compiled[i].Address
 				}

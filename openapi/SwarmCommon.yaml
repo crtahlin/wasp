@@ -1,6 +1,6 @@
 openapi: 3.0.3
 info:
-  version: 5.2.0
+  version: 5.3.0
   title: Common Data Types
   description: Common data structures and types used throughout the Bee API
 
@@ -1112,6 +1112,26 @@ components:
           nullable: true
           allOf:
             - $ref: "#/components/schemas/BigInt"
+        versions:
+          description: >-
+            Wasp only. The stake in every listed staking version, read only;
+            present only when the chain profile lists more than one staking
+            version (#1025). stakedAmount and minimumDeposit above are those of
+            the version asked for, or of the current round's version.
+          type: array
+          items:
+            type: object
+            properties:
+              version:
+                type: integer
+                description: Index in the staking list.
+              address:
+                $ref: "#/components/schemas/EthereumAddress"
+              stakedAmount:
+                $ref: "#/components/schemas/BigInt"
+              error:
+                type: string
+                description: Set, and stakedAmount absent, when this version could not be read.
 
     StakeDepositErrorResponse:
       type: object
@@ -1136,6 +1156,12 @@ components:
         txHash:
           $ref: "#/components/schemas/TransactionHash"
           description: Hash of the staking transaction.
+        version:
+          type: integer
+          description: Wasp only. The staking version a deposit went to; present only when more than one staking version is listed (#1025).
+        stakingAddress:
+          $ref: "#/components/schemas/EthereumAddress"
+          description: Wasp only. The address of that staking version; present with version.
 
     LegacyStakeResponse:
       type: object
@@ -1879,6 +1905,37 @@ components:
         $ref: "SwarmCommon.yaml#/components/schemas/GasPrice"
       required: false
       description: "Gas price for transaction"
+
+    StakingVersionParameter:
+      in: query
+      name: version
+      schema:
+        type: integer
+        minimum: 0
+      required: false
+      description: >-
+        Wasp only. The staking version, its index in the staking list, that the
+        request goes to (#1025). Without it, a read, a surplus withdrawal and a
+        migrate go to the version of the current round; a deposit goes to the
+        version of the round four rounds ahead, counted with the round
+        schedule. With one round length that is the first round in which a
+        deposit made now is sure to count; when the round length rises at a
+        staking switch, the new contract's two-round wait is longer, so a
+        deposit made four rounds before the switch can first play a later
+        round (the node warns from the last round in which a deposit still
+        reaches the switch round). The target is used only when it is the
+        current round's version from the compiled-in list, or a later version
+        whose address is a compiled-in staking contract of the chain and whose
+        link check passed in this run; otherwise the deposit is refused with a
+        message that asks for this parameter. With it, a deposit is refused
+        while the version's link check has not passed. With one staking
+        version, as on every preset, every request goes to it, with three
+        changes: a deposit to a paused contract is refused before anything
+        is sent, a migrate recovery's redeposit reads paused and the freeze
+        first, and DELETE /stake answers 409 while a reveal is owed and
+        reads the latest block for that. With more than one version and a
+        round length not learned yet, a request without this parameter
+        answers 503.
 
     GasLimitParameter:
       in: header

@@ -104,6 +104,7 @@ type testServerOptions struct {
 	CORSAllowedOrigins []string
 	PostageContract    postagecontract.Interface
 	StakingContract    staking.Contract
+	StakingVersions    *staking.Versions
 	LegacyStake        staking.LegacyStakeService
 	Post               postage.Service
 	AccessControl      accesscontrol.Controller
@@ -236,6 +237,7 @@ func newTestServer(t *testing.T, o testServerOptions) (*http.Client, *websocket.
 		LocalIngestEnabled: o.LocalIngestEnabled,
 		SyncStatus:         o.SyncStatus,
 		Staking:            o.StakingContract,
+		StakingVersions:    o.StakingVersions,
 		LegacyStake:        o.LegacyStake,
 		NodeStatus:         o.NodeStatus,
 		PostageSyncHealth:  o.PostageSyncHealth,

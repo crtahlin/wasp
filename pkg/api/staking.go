@@ -5,13 +5,16 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"math/big"
 	"net/http"
+	"strconv"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethersphere/bee/v2/pkg/bigint"
 	"github.com/ethersphere/bee/v2/pkg/jsonhttp"
+	"github.com/ethersphere/bee/v2/pkg/log"
 	"github.com/ethersphere/bee/v2/pkg/storageincentives/staking"
 	"github.com/gorilla/mux"
 )
@@ -33,6 +36,16 @@ func (s *Service) stakingAccessHandler(h http.Handler) http.Handler {
 type getStakeResponse struct {
 	StakedAmount   *bigint.BigInt `json:"stakedAmount"`
 	MinimumDeposit *bigint.BigInt `json:"minimumDeposit"`
+	// Versions lists the stake in every listed staking version, read
+	// only; present only with more than one version (#1025).
+	Versions []stakeVersionResponse `json:"versions,omitempty"`
+}
+
+type stakeVersionResponse struct {
+	Version      int            `json:"version"`
+	Address      string         `json:"address"`
+	StakedAmount *bigint.BigInt `json:"stakedAmount,omitempty"`
+	Error        string         `json:"error,omitempty"`
 }
 
 type getWithdrawableResponse struct {
@@ -40,6 +53,70 @@ type getWithdrawableResponse struct {
 }
 type stakeTransactionReponse struct {
 	TxHash string `json:"txHash"`
+	// Version and StakingAddress name the staking version a deposit went
+	// to; set only with more than one version (#1025).
+	Version        *int   `json:"version,omitempty"`
+	StakingAddress string `json:"stakingAddress,omitempty"`
+}
+
+// stakingVersionQuery is the optional query parameter that names a staking
+// version by its index in the staking list (#1025).
+const stakingVersionQuery = "version"
+
+// stakingVersionParam parses the optional version parameter: nil when it is
+// not given, false when it is not a version index.
+func stakingVersionParam(r *http.Request) (*int, bool) {
+	q := r.URL.Query()
+	if !q.Has(stakingVersionQuery) {
+		return nil, true
+	}
+	n, err := strconv.Atoi(q.Get(stakingVersionQuery))
+	if err != nil || n < 0 {
+		return nil, false
+	}
+	return &n, true
+}
+
+// stakingTarget selects the staking version of a request with pick and
+// writes the response when it is refused, with fallback as the message of
+// an unexpected error. It reports whether the request goes on.
+func (s *Service) stakingTarget(w http.ResponseWriter, r *http.Request, logger log.Logger, fallback string, pick func(context.Context, *int) (staking.Target, error)) (staking.Target, bool) {
+	version, ok := stakingVersionParam(r)
+	if !ok {
+		jsonhttp.BadRequest(w, "query parameter version must be a staking version index")
+		return staking.Target{}, false
+	}
+	t, err := pick(r.Context(), version)
+	if err == nil {
+		return t, true
+	}
+	writeStakingTargetError(w, logger, fallback, err)
+	return staking.Target{}, false
+}
+
+// writeStakingTargetError answers a refused staking version selection.
+func writeStakingTargetError(w http.ResponseWriter, logger log.Logger, fallback string, err error) {
+	var (
+		explicit *staking.ExplicitVersionError
+		unlinked *staking.NotLinkedError
+		owed     *staking.OwedRevealError
+	)
+	switch {
+	case errors.As(err, &owed), errors.Is(err, staking.ErrRedepositFrozen):
+		logger.Debug("staking request refused", "error", err)
+		jsonhttp.Conflict(w, err.Error())
+	case errors.Is(err, staking.ErrUnknownVersion), errors.As(err, &explicit), errors.As(err, &unlinked),
+		errors.Is(err, staking.ErrTargetPaused), errors.Is(err, staking.ErrRecoverFromDepositTarget):
+		logger.Debug("staking request refused", "error", err)
+		jsonhttp.BadRequest(w, err.Error())
+	case errors.Is(err, staking.ErrRoundUnknown):
+		logger.Debug("staking version not known yet", "error", err)
+		jsonhttp.ServiceUnavailable(w, err.Error())
+	default:
+		logger.Debug(fallback, "error", err)
+		logger.Error(nil, fallback)
+		jsonhttp.InternalServerError(w, fallback)
+	}
 }
 
 type stakeDepositErrorResponse struct {
@@ -59,7 +136,11 @@ func (s *Service) stakingDepositHandler(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	txHash, err := s.stakingContract.DepositStake(r.Context(), paths.Amount)
+	target, ok := s.stakingTarget(w, r, logger, "cannot stake", s.stakingVersions.Deposit)
+	if !ok {
+		return
+	}
+	txHash, err := target.Contract.DepositStake(r.Context(), paths.Amount)
 	if err != nil {
 		var minErr *staking.MinDepositError
 		if errors.As(err, &minErr) {
@@ -93,7 +174,7 @@ func (s *Service) stakingDepositHandler(w http.ResponseWriter, r *http.Request) 
 	// if the deposit is successful, we should update the height of the node in the staking contract
 	// this is done to make sure that the node is participating in the redistribution game with the correct height
 	// if the node has started with insufficient stake
-	tx, updated, err := s.stakingContract.UpdateHeight(r.Context())
+	tx, updated, err := target.Contract.UpdateHeight(r.Context())
 	if err != nil {
 		logger.Debug("update height failed", "error", err)
 		logger.Error(nil, "update height failed")
@@ -101,15 +182,22 @@ func (s *Service) stakingDepositHandler(w http.ResponseWriter, r *http.Request) 
 		logger.Warning("reserve capacity doubling updated after stake deposit. Node will be FROZEN for ~2 rounds.", "transaction", tx)
 	}
 
-	jsonhttp.OK(w, stakeTransactionReponse{
-		TxHash: txHash.String(),
-	})
+	resp := stakeTransactionReponse{TxHash: txHash.String()}
+	if s.stakingVersions.Len() > 1 {
+		resp.Version, resp.StakingAddress = &target.Index, target.Address.Hex()
+		s.logger.Info("stake deposited", "staking_version", target.Index, "staking_address", target.Address, "transaction", txHash)
+	}
+	jsonhttp.OK(w, resp)
 }
 
 func (s *Service) getPotentialStake(w http.ResponseWriter, r *http.Request) {
 	logger := s.logger.WithName("get_stake").Build()
 
-	stakedAmount, err := s.stakingContract.GetPotentialStake(r.Context())
+	target, ok := s.stakingTarget(w, r, logger, "get staked amount failed", s.stakingVersions.Read)
+	if !ok {
+		return
+	}
+	stakedAmount, err := target.Contract.GetPotentialStake(r.Context())
 	if err != nil {
 		logger.Debug("get staked amount failed", "overlayAddr", s.overlay, "error", err)
 		logger.Error(nil, "get staked amount failed")
@@ -117,12 +205,14 @@ func (s *Service) getPotentialStake(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	minDeposit, err := s.stakingContract.GetMinDeposit(r.Context())
+	versions := s.stakeOfVersions(r.Context())
+	minDeposit, err := target.Contract.GetMinDeposit(r.Context())
 	if err != nil {
 		if errors.Is(err, staking.ErrOraclePriceUnavailable) {
 			logger.Debug("oracle price unavailable", "overlayAddr", s.overlay, "error", err)
 			jsonhttp.OK(w, getStakeResponse{
 				StakedAmount: bigint.Wrap(stakedAmount),
+				Versions:     versions,
 			})
 			return
 		}
@@ -135,13 +225,37 @@ func (s *Service) getPotentialStake(w http.ResponseWriter, r *http.Request) {
 	jsonhttp.OK(w, getStakeResponse{
 		StakedAmount:   bigint.Wrap(stakedAmount),
 		MinimumDeposit: bigint.Wrap(minDeposit),
+		Versions:       versions,
 	})
+}
+
+// stakeOfVersions reads the stake in every listed staking version; nil with
+// one version, which GET /stake reports as before.
+func (s *Service) stakeOfVersions(ctx context.Context) []stakeVersionResponse {
+	if s.stakingVersions.Len() < 2 {
+		return nil
+	}
+	out := make([]stakeVersionResponse, 0, s.stakingVersions.Len())
+	for _, t := range s.stakingVersions.All() {
+		v := stakeVersionResponse{Version: t.Index, Address: t.Address.Hex()}
+		if amount, err := t.Contract.GetPotentialStake(ctx); err != nil {
+			v.Error = err.Error()
+		} else {
+			v.StakedAmount = bigint.Wrap(amount)
+		}
+		out = append(out, v)
+	}
+	return out
 }
 
 func (s *Service) getWithdrawableStakeHandler(w http.ResponseWriter, r *http.Request) {
 	logger := s.logger.WithName("get_stake").Build()
 
-	withdrawableAmount, err := s.stakingContract.GetWithdrawableStake(r.Context())
+	target, ok := s.stakingTarget(w, r, logger, "get staked amount failed", s.stakingVersions.Read)
+	if !ok {
+		return
+	}
+	withdrawableAmount, err := target.Contract.GetWithdrawableStake(r.Context())
 	if err != nil {
 		logger.Debug("get staked amount failed", "overlayAddr", s.overlay, "error", err)
 		logger.Error(nil, "get staked amount failed")
@@ -155,7 +269,11 @@ func (s *Service) getWithdrawableStakeHandler(w http.ResponseWriter, r *http.Req
 func (s *Service) withdrawStakeHandler(w http.ResponseWriter, r *http.Request) {
 	logger := s.logger.WithName("withdraw_stake").Build()
 
-	txHash, err := s.stakingContract.WithdrawStake(r.Context())
+	target, ok := s.stakingTarget(w, r, logger, "cannot withdraw stake", s.stakingVersions.Read)
+	if !ok {
+		return
+	}
+	txHash, err := target.Contract.WithdrawStake(r.Context())
 	if err != nil {
 		if errors.Is(err, staking.ErrInsufficientStake) {
 			logger.Debug("insufficient stake", "overlayAddr", s.overlay, "error", err)
@@ -302,6 +420,10 @@ func (s *Service) legacyStakeRecoverHandler(w http.ResponseWriter, r *http.Reque
 		jsonhttp.NotFound(w, "unknown legacy staking deployment")
 		return
 	}
+	if refusedStakeRecovery(err) {
+		writeStakingTargetError(w, logger, "recover legacy stake failed", err)
+		return
+	}
 	if errors.Is(err, staking.ErrInsufficientGas) {
 		logger.Debug("insufficient native balance for gas", "deployment", paths.ID, "error", err)
 		logger.Error(nil, "insufficient native balance for gas")
@@ -384,7 +506,11 @@ func (s *Service) legacyStakeStatusHandler(w http.ResponseWriter, r *http.Reques
 func (s *Service) migrateStakeHandler(w http.ResponseWriter, r *http.Request) {
 	logger := s.logger.WithName("migrate_stake").Build()
 
-	txHash, err := s.stakingContract.MigrateStake(r.Context())
+	target, ok := s.stakingTarget(w, r, logger, "cannot migrate stake", s.stakingVersions.Migrate)
+	if !ok {
+		return
+	}
+	txHash, err := target.Contract.MigrateStake(r.Context())
 	if err != nil {
 		if errors.Is(err, staking.ErrInsufficientStake) {
 			logger.Debug("insufficient stake", "overlayAddr", s.overlay, "error", err)
@@ -405,4 +531,17 @@ func (s *Service) migrateStakeHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	jsonhttp.OK(w, stakeTransactionReponse{TxHash: txHash.String()})
+}
+
+// refusedStakeRecovery reports a recovery that the staking version rules
+// refused (#1025), which writeStakingTargetError answers.
+func refusedStakeRecovery(err error) bool {
+	var (
+		explicit *staking.ExplicitVersionError
+		unlinked *staking.NotLinkedError
+		owed     *staking.OwedRevealError
+	)
+	return errors.As(err, &owed) || errors.As(err, &explicit) || errors.As(err, &unlinked) ||
+		errors.Is(err, staking.ErrRedepositFrozen) || errors.Is(err, staking.ErrTargetPaused) || errors.Is(err, staking.ErrRecoverFromDepositTarget) ||
+		errors.Is(err, staking.ErrRoundUnknown)
 }

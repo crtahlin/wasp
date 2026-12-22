@@ -60,8 +60,9 @@ Table: refusals of the versioned form
 
 | Refusal | Why |
 |---|---|
-| A staking list with more than one entry: `contracts.staking: more than one version is not supported by this build (#914)` | Staking does not switch in this build. This check runs before the length check, so on chains 100 and 11155111 this is the message the operator sees. |
-| A list whose length differs from the compiled-in one on chain 100 or 11155111 | The compiled-in list is the network's. A shorter list would stop at the old contract; a longer one would add a contract the network does not play. |
+| A staking entry other than version 0 whose `from-round` is not a switch point of the redistribution list (rule V2 of the [contract set switch spec](../contract-set-switch/spec.md), #1025) | A Redistribution contract's `Stakes()` link is fixed when it is deployed, so a new staking contract can only start where a new Redistribution contract starts. The message names the nearest redistribution switch point. |
+| A list shorter than the compiled-in one on chain 100 or 11155111 | The compiled-in list is the network's; a shorter list would stop at the old contract. |
+| A list longer than the compiled-in one on chain 100 or 11155111 that does not start with the compiled-in list, with the same addresses and switch points (rule V3, #1025) | A longer list may add later versions, but must not drop or move a compiled-in switch. A list of the compiled-in length loads with any addresses, as before. |
 | A list that fails the version-list check | The node could not select a contract for every round. |
 | `address` and `versions` for one contract | It is not clear which applies. |
 | `contracts.abi` next to a `versions` list, an unknown ABI name, or a top-level ABI other than version 0's on a list with later versions | Each entry names its own ABI. |

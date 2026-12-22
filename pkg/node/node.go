@@ -871,6 +871,10 @@ func NewBee(
 		roundTracker            *storageincentives.RoundTracker
 		joinEarlyDrain          *storageincentives.Revealer
 		blockOrder              *storageincentives.BlockOrder
+		// owedReveal is the reveal the lottery owes with the last block
+		// of its reveal phase; nil without the lottery. The staking
+		// selection reads it (#1025).
+		owedReveal func() (round, firstBlock, lastRevealBlock uint64, ok bool)
 	)
 	runsLottery := o.FullNodeMode && !o.BootnodeMode && o.EnableStorageIncentives
 	pending = withLotteryRefusal(pending, o.ChainProfileLotteryRefusal, runsLottery)
@@ -928,6 +932,12 @@ func NewBee(
 			}
 			return config.VersionIndexAt(plan.versions, sched, block)
 		}
+		owedReveal = owedRevealOf(redistributionState.OwedRound, redistributionState.StoredRoundLength, func() uint64 {
+			if roundTracker != nil && roundTracker.Schedule().Length(0) != 0 {
+				return roundTracker.Schedule().Length(0)
+			}
+			return plan.startupLength
+		})
 		roundReader := redistribution.NewVersionedRoundReader(transactionService, redistribution.RoundReaderVersionsOf(redistributionContracts), versionAt, profile.Contracts.StoragePriceOracle)
 		roundTracker = newRoundTracker(logger, profile.StorageIncentives, plan.roundLength, chainBackend, blockTime, o.BlockSyncInterval, revealer,
 			roundReader, checkFailures, plan.versions)
@@ -1119,11 +1129,15 @@ func NewBee(
 	// or the contracts' deployment is not taken for a wrong profile. A
 	// refusal goes through the build error's shutdown, which waits for an
 	// owed reveal, bounded as above.
+	// what the start checks found about each contract set's links, which
+	// the staking selection and the agent's gate read (#1025)
+	var startLinks chaincheck.Result
 	if chainEnabled {
 		cctx, cancel := context.WithTimeout(ctx, startChecksTimeout)
 		res, err := runStartChecks(cctx, logger, chainBackend, chainCfg, *profile, o.BlockTime, o.BlockTimeSet, runsLottery, startCheckRoundLength(roundTracker, persistedChain, havePersistedChain), checkFailures, &startChecks)
 		cancel()
 		startChecks.add(res)
+		startLinks = res
 		if err != nil {
 			if revealer != nil {
 				setMinWaitBlockTime(revealer, joinEarlyDrain, refusalWaitBlockTime(o.BlockTime, chainprofile.NetworkBlockTime(networkID), res.MeasuredBlockTime))
@@ -1837,29 +1851,62 @@ func NewBee(
 		}
 	}()
 
-	// staking does not switch: version 0 of its list (#947)
-	stakingVersion := stakingVersion0(chainCfg.StakingVersions)
-	stakingContractAddress := stakingVersion.Address
-
-	stakingContract := staking.New(overlayEthAddress, stakingContractAddress, abiutil.MustParseABI(stakingVersion.ABI), bzzTokenAddress, transactionService, common.BytesToHash(nonce), contractGasLimit, uint8(o.ReserveCapacityDoubling))
+	// One staking client per listed version (#1025, the #914 spec,
+	// section 2). A round uses the staking version of its contract set; a
+	// stake request goes to the version the staking.Versions rules choose.
+	// With one version, as on every preset, everything goes to version 0
+	// and nothing extra is read, as before.
+	stakingVersionList := chainCfg.StakingVersions
+	contractSetLinks := newContractLinks(chainBackend, chainCfg, profile.Contracts.StoragePriceOracle, logger, checkFailures)
+	contractSetLinks.seed(startLinks)
 	// Check 7 (spec section 12): the overlay staked for the node's address
 	// is read after the start-up overlay update below and again after each
-	// stake change the node sends; only a node that plays asks it.
-	var overlayCheck *chaincheck.OverlayCheck
+	// stake change the node sends; only a node that plays asks it. Each
+	// staking version has its own check.
+	var overlayCheckOf func(config.ContractVersion) *chaincheck.OverlayCheck
 	if chainEnabled && runsLottery {
-		overlayCheck = chaincheck.NewOverlayCheck(chainBackend, stakingContractAddress, abiutil.MustParseABI(stakingVersion.ABI), overlayEthAddress, swarmAddress.Bytes(), logger, checkFailures)
-		stakingContract = &overlayCheckedStaking{Contract: stakingContract, check: overlayCheck}
+		overlayCheckOf = func(v config.ContractVersion) *chaincheck.OverlayCheck {
+			return chaincheck.NewOverlayCheck(chainBackend, v.Address, abiutil.MustParseABI(v.ABI), overlayEthAddress, swarmAddress.Bytes(), logger, checkFailures)
+		}
 	}
+	stakingContracts, overlayChecks := stakingClients(stakingVersionList, func(v config.ContractVersion) staking.Contract {
+		return staking.New(overlayEthAddress, v.Address, abiutil.MustParseABI(v.ABI), bzzTokenAddress, transactionService, common.BytesToHash(nonce), contractGasLimit, uint8(o.ReserveCapacityDoubling))
+	}, overlayCheckOf)
+	var compiledStaking []config.ContractVersion
+	if compiled, known := config.GetByChainID(chainID); known {
+		compiledStaking = compiled.StakingVersions
+	}
+	stakingSched := stakingSchedule(profile.StorageIncentives, chainCfg.RedistributionVersions, func() (config.Schedule, bool) {
+		if roundTracker == nil {
+			return config.Schedule{}, false
+		}
+		return roundTracker.Schedule(), true
+	})
+	stakingVersions, err := staking.NewVersions(staking.VersionsOptions{
+		Versions:  stakingVersionList,
+		Contracts: stakingContracts,
+		Compiled:  compiledStaking,
+		Linked:    contractSetLinks.stakingLinked,
+		Head:      chainBackend.BlockNumber,
+		Schedule:  stakingSched,
+		Owed:      owedReveal,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("staking contracts: %w", err)
+	}
+	stakingContract := stakingContracts[0]
 
 	// Discovery and recovery of stake left in retired staking contracts (issue
-	// #256). The catalog is seeded with the verified retired contracts, but
+	// #256), and in the earlier versions of a staking list (#1025). The
+	// catalog is seeded with the verified retired contracts, but
 	// stake-recovery-on-startup is off by default, so nothing moves unless an
 	// operator opts in (or calls the /stake/legacy endpoints).
 	// See docs/experiments/stake-recovery.
 	nativeBalanceFn := func(ctx context.Context) (*big.Int, error) {
 		return chainBackend.BalanceAt(ctx, overlayEthAddress, nil)
 	}
-	legacyStakeService, err := staking.NewLegacyStakeService(overlayEthAddress, bzzTokenAddress, transactionService, contractGasLimit, config.LegacyStakingDeployments(chainID), stakingVersion.ABI, stakingContract, stateStore, chainID, nativeBalanceFn)
+	legacyDeployments := append(config.LegacyStakingDeployments(chainID), config.ProfileStakingDeployments(chainID, stakingVersionList)...)
+	legacyStakeService, err := staking.NewLegacyStakeService(overlayEthAddress, bzzTokenAddress, transactionService, contractGasLimit, legacyDeployments, stakingVersionList[0].ABI, stakingVersions, stateStore, chainID, nativeBalanceFn)
 	if err != nil {
 		return nil, fmt.Errorf("legacy stake service: %w", err)
 	}
@@ -1868,43 +1915,24 @@ func NewBee(
 	}
 
 	if chainEnabled {
-
-		stake, err := stakingContract.GetPotentialStake(ctx)
+		// the start-up overlay and height updates: on the current
+		// round's version as before, and only under the #914 spec's
+		// conditions on the next one (section 2.1)
+		current, staked, err := startupStakeUpdates(ctx, logger, startupStakeInputs{
+			versions:       stakingVersions,
+			nonce:          common.BytesToHash(nonce),
+			changedOverlay: changedOverlay,
+			doubling:       uint8(o.ReserveCapacityDoubling),
+		})
 		if err != nil {
-			return nil, fmt.Errorf("get potential stake: %w", err)
+			return nil, err
 		}
-
-		if stake.Cmp(big.NewInt(0)) > 0 {
-
-			if changedOverlay {
-				logger.Debug("changing overlay address in staking contract")
-				tx, err := stakingContract.ChangeStakeOverlay(ctx, common.BytesToHash(nonce))
-				if err != nil {
-					return nil, fmt.Errorf("cannot change staking overlay address: %v", err.Error())
-				}
-				logger.Info("overlay address changed in staking contract", "transaction", tx)
-			}
-
-			// Check if the staked amount is sufficient to cover the additional neighborhoods.
-			// The staked amount must be at least 2^h * MinimumStake.
-			minStake := big.NewInt(0).Mul(big.NewInt(1<<o.ReserveCapacityDoubling), staking.MinimumStakeAmount)
-			if o.ReserveCapacityDoubling > 0 && stake.Cmp(minStake) < 0 {
-				logger.Warning("staked amount does not sufficiently cover the additional reserve capacity. On-chain height update will be skipped. Node will start, but storage incentives may not function for this capacity.", "missing_stake", new(big.Int).Sub(minStake, stake))
-			} else {
-				// make sure that the staking contract has the up to date height
-				tx, updated, err := stakingContract.UpdateHeight(ctx)
-				if err != nil {
-					return nil, fmt.Errorf("update height in staking contract: %w", err)
-				}
-				if updated {
-					logger.Info("updated new reserve capacity doubling height in the staking contract", "transaction", tx, "new_height", o.ReserveCapacityDoubling)
-				}
-			}
-
-			if overlayCheck != nil {
-				startChecks.overlay(overlayCheck.Check(ctx))
-			}
+		if staked && len(overlayChecks) > 0 {
+			startChecks.overlay(overlayChecks[current.Index].Check(ctx))
 		}
+		// one warning per round from 4 rounds before a staking switch
+		// the node has no stake for
+		go watchStakeSwitch(ctx, &stakeSwitchWarner{versions: stakingVersions, logger: logger}, blockTime)
 	}
 	startChecks.log(logger)
 
@@ -1981,7 +2009,7 @@ func NewBee(
 				chainBackend,
 				redistributionContracts,
 				postageStampContractService,
-				stakingContract,
+				stakingVersions,
 				localStore,
 				isFullySynced,
 				blockTime,
@@ -1996,8 +2024,8 @@ func NewBee(
 			if err != nil {
 				return nil, fmt.Errorf("storage incentives agent: %w", err)
 			}
-			if overlayCheck != nil {
-				agent.UseOverlayCheck(overlayCheck)
+			if len(overlayChecks) > 0 {
+				agent.UseOverlayCheck(&contractSetGate{cfg: chainCfg, schedule: roundTracker.Schedule, links: contractSetLinks, overlays: overlayChecks})
 			}
 			agent.SetSampleBudgetWarning(profile.StorageIncentives.SampleBudgetWarning)
 			b.storageIncetivesCloser = agent
@@ -2052,6 +2080,7 @@ func NewBee(
 		AccessControl:   accesscontrol,
 		PostageContract: postageStampContractService,
 		Staking:         stakingContract,
+		StakingVersions: stakingVersions,
 		LegacyStake:     legacyStakeService,
 		Steward:         steward,
 		Providers:       providersAPI,
