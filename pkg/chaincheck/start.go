@@ -498,8 +498,9 @@ func (r *run) links(ctx context.Context) {
 	}
 	sOracle, sOK := read("Staking.OracleContract()", a.Staking, abis.Staking, "OracleContract")
 	if rOK && sOK {
+		// a difference is valid on chain and only warns (#1042)
 		if rOracle != sOracle {
-			r.refusef(ContractLinks, "Redistribution.OracleContract() answered %s, but Staking.OracleContract() answered %s; the two contracts use different price oracles", rOracle, sOracle)
+			WarnOraclesDiffer(r.o.Logger, a.Redistribution, rOracle, a.Staking, sOracle)
 		} else {
 			r.pass(ContractLinks)
 		}
@@ -528,8 +529,10 @@ func (r *run) links(ctx context.Context) {
 // otherRedistribution checks one more listed Redistribution version in
 // warn-only mode (#947): its code and selectors, its pinned hash when one
 // applies to it, and its links to the PostageStamp and Staking contracts
-// and the price oracle. The staking contract is the one of the version's
-// contract set (#1025). It returns the warnings and the link outcome.
+// and to contracts.storage-price-oracle when that is set. The staking
+// contract's own oracle is not compared (#1042). The staking contract is
+// the one of the version's contract set (#1025). It returns the warnings
+// and the link outcome.
 func (r *run) otherRedistribution(ctx context.Context, ref ContractRef) ([]string, RedistributionLink) {
 	o := r.o
 	o.Addresses.Redistribution = ref.Address
@@ -556,8 +559,9 @@ func (r *run) otherRedistribution(ctx context.Context, ref ContractRef) ([]strin
 }
 
 // redistributionLinks is the part of check 3 that reads the
-// Redistribution contract: PostageContract(), Stakes() and
-// OracleContract() against the configured contracts.
+// Redistribution contract: PostageContract(), Stakes() and, when
+// contracts.storage-price-oracle is set, OracleContract() against the
+// configured contracts.
 func (r *run) redistributionLinks(ctx context.Context) {
 	a, abis := r.o.Addresses, r.o.ABIs
 	read := func(what string, to common.Address, ab abi.ABI, method string) (common.Address, bool) {
@@ -580,15 +584,26 @@ func (r *run) redistributionLinks(ctx context.Context) {
 		r.stakesAgreed = got == a.Staking
 		expect("Redistribution.Stakes()", got, a.Staking, settingOf(ContractStaking))
 	}
-	rOracle, rOK := read("Redistribution.OracleContract()", a.Redistribution, abis.Redistribution, "OracleContract")
-	if !rOK {
+	if a.StoragePriceOracle == nil {
 		return
 	}
-	if a.StoragePriceOracle != nil {
+	// the staking contract's oracle is not compared here: a difference
+	// is valid on chain, and the node warns of it when the set first
+	// plays (#1042)
+	if rOracle, ok := read("Redistribution.OracleContract()", a.Redistribution, abis.Redistribution, "OracleContract"); ok {
 		expect("Redistribution.OracleContract()", rOracle, *a.StoragePriceOracle, "contracts.storage-price-oracle")
-		return
 	}
-	if sOracle, ok := read("Staking.OracleContract()", a.Staking, abis.Staking, "OracleContract"); ok {
-		expect("Redistribution.OracleContract()", rOracle, sOracle, "Staking.OracleContract()")
-	}
+}
+
+// MsgOraclesDiffer is the warning of a contract set whose staking
+// contract reads another price oracle than its Redistribution contract.
+// The chain allows it: StakeRegistry v0.9.4 reads its oracle only for the
+// price that weights the stake, the same price for every node (read from
+// the contract source, not measured; #1042), so the node plays the set.
+const MsgOraclesDiffer = "the staking contract reads another price oracle than the redistribution contract; play continues, and stake weights use the staking contract's oracle price"
+
+// WarnOraclesDiffer logs MsgOraclesDiffer with both contracts and both
+// oracles.
+func WarnOraclesDiffer(logger log.Logger, redistribution, redistributionOracle, staking, stakingOracle common.Address) {
+	logger.Warning(MsgOraclesDiffer, "redistribution", redistribution, "redistribution_oracle", redistributionOracle, "staking", staking, "staking_oracle", stakingOracle)
 }

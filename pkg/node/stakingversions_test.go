@@ -348,8 +348,8 @@ func TestContractSetGate(t *testing.T) {
 	if !g.MayPlayRound(t.Context(), 0, later) || !g.MayPlayRound(t.Context(), 0, later+1) {
 		t.Fatal("a later set whose links agree is not played")
 	}
-	if reads.count() != 2 {
-		t.Fatalf("%d link reads, want 2 (Stakes and PostageContract, once)", reads.count())
+	if reads.count() != 4 {
+		t.Fatalf("%d link reads, want 4 (Stakes, PostageContract and the two OracleContract reads of #1042, once)", reads.count())
 	}
 	if !g.links.stakingLinked(t.Context(), 1) {
 		t.Fatal("a passed set read does not count as staking version 1's link check")
