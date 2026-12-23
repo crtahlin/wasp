@@ -34,6 +34,9 @@
 #   switch-block B   the same for a second set with another round length:
 #                    the switch at block B, from-block and round-length
 #                    (wasp #1028)
+#   sync-price       give priceOracle_2 and its postage stamp the first
+#                    oracle's price (wasp #1028); switch-round,
+#                    switch-block and copy-batches do it too
 #   pause NAME       pause() a contract as its admin: staking_1,
 #                    postage_1, staking_2, postage_2 (wasp #1028)
 #   copy-batches [--except I[,I]] [--balance I=V]
@@ -674,6 +677,8 @@ cmd_fault() {
 		# below the node's 60 s eth_getLogs timeout (pkg/postage/listener
 		# filterLogsTimeout), so the answer arrives late but arrives
 		case ${2:-} in '' | *[!0-9]*) die "fault logsdelay NODE SECONDS: whole seconds" ;; esac
+		# M9 wants a lag of 10 blocks: this works for block times up to
+		# about 4 s
 		[ "$2" -lt 50 ] || die "fault logsdelay: below 50 s, the node gives up an eth_getLogs after 60 s"
 		set_proxy "$R" "${1:?node}" "{\"mode\": \"logs-delay\", \"delay\": $2}"
 		;;
@@ -775,6 +780,23 @@ cmd_switch_round() {
 	done
 	"$PY" -c 'import json,sys; m=json.load(open(sys.argv[1])); m.pop("switch_block", None); m["switch_round"]=int(sys.argv[2]); json.dump(m, open(sys.argv[1], "w"), indent=2)' "$R/run.json" "$round"
 	echo "$(date -u +%FT%TZ) switch round $round written for $N nodes; each reads it at its next start" | tee -a "$R/faults.log"
+	sync_set_price "$R"
+}
+
+# sync_set_price RUN: with a priceOracle_2 in deployed.json, give it and
+# its postage stamp the first oracle's price (wasp #1028), so that the new
+# set does not start at price 0 or at the oracle's minimum.
+sync_set_price() {
+	if "$PY" -c 'import json,sys; sys.exit(0 if "priceOracle_2" in json.load(open(sys.argv[1]))["contracts"] else 1)' "$1/contracts/deployed.json"; then
+		"$PY" "$HERE/chainctl.py" sync-price "$URL" "$1" | tee -a "$1/faults.log"
+	fi
+}
+
+cmd_sync_price() {
+	local R
+	R=$(run_dir)
+	run_settings "$R"
+	"$PY" "$HERE/chainctl.py" sync-price "$URL" "$R" | tee -a "$R/faults.log"
 }
 
 # switch-block B: as switch-round, for a second contract set whose round
@@ -796,6 +818,7 @@ cmd_switch_block() {
 	done
 	"$PY" -c 'import json,sys; m=json.load(open(sys.argv[1])); m.pop("switch_round", None); m["switch_block"]=int(sys.argv[2]); json.dump(m, open(sys.argv[1], "w"), indent=2)' "$R/run.json" "$block"
 	echo "$(date -u +%FT%TZ) switch block $block written for $N nodes; each reads it at its next start" | tee -a "$R/faults.log"
+	sync_set_price "$R"
 }
 
 cmd_pause() {
@@ -929,6 +952,7 @@ lottery) cmd_lottery "${2:-}" "${3:-}" ;;
 switch-round) cmd_switch_round "${2:-}" ;;
 switch-block) cmd_switch_block "${2:-}" ;;
 pause) cmd_pause "${2:-}" ;;
+sync-price) cmd_sync_price ;;
 copy-batches)
 	shift
 	cmd_copy_batches "$@"
@@ -937,7 +961,7 @@ report) cmd_report ;;
 down) cmd_down ;;
 selftest) cmd_selftest ;;
 *)
-	sed -n '2,86p' "$0"
+	sed -n '2,89p' "$0"
 	exit 2
 	;;
 esac

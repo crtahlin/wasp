@@ -1757,25 +1757,35 @@ SET_MARKERS = {"a001": "Redistribution", "a002": "PriceOracle", "a003": "StakeRe
 
 class SetChain(BaseHTTPRequestHandler):
     """A chain for the second set: it deploys the fake artifacts (their
-    constructor arguments are kept), grants roles, pauses, copies batches
-    and answers the getters from what it was sent. `wrong` makes one getter
-    answer another address; `fail_copy` makes copyBatchBulk fail every
-    batch, as v0.9.4 does when the postage stamp is not its own admin."""
+    constructor arguments are kept), grants roles, pauses, copies batches,
+    sets oracle prices and answers the getters from what it was sent.
+    `wrong` makes one getter answer another address; `fail_copy` makes
+    copyBatchBulk fail every batch, as v0.9.4 does when the postage stamp is
+    not its own admin; `drop_copy` makes it create one batch fewer, with no
+    CopyBatchFailed; `round_length` is what every contract's currentRound()
+    divides by; `log_order` gives eth_getLogs's answer order."""
     protocol_version = "HTTP/1.1"
 
     @classmethod
-    def reset(cls):
+    def reset(cls, extra=None):
         f = SET_FIRST["contracts"]
         cls.contracts = {
             f["staking"]["address"]: ("StakeRegistry", [f["bzzToken"]["address"], 4242, f["priceOracle"]["address"]]),
             f["priceOracle"]["address"]: ("PriceOracle", [f["postageStamp"]["address"]]),
             f["postageStamp"]["address"]: ("PostageStamp", [f["bzzToken"]["address"], 16]),
         }
+        cls.contracts.update(extra or {})
         cls.roles, cls.paused, cls.sent, cls.head, cls.receipts = set(), set(), [], 100, {}
-        cls.wrong, cls.fail_copy = None, False
+        cls.wrong, cls.fail_copy, cls.drop_copy, cls.round_length = None, False, False, 152
         # batches on the first postage stamp: id -> (owner, depth, bucket, immutable, remaining)
         cls.batches = {}
+        # batches on any other postage stamp: (address, id) -> the same
+        cls.copied = {}
         cls.order = []
+        cls.log_order = "reversed"
+        # oracle currentPrice() and postage stamp lastPrice()
+        cls.prices = {f["priceOracle"]["address"]: 31000}
+        cls.stamp_prices = {}
 
     def log_message(self, *a):
         pass
@@ -1791,7 +1801,9 @@ class SetChain(BaseHTTPRequestHandler):
         req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         m, p, cls = req["method"], req.get("params") or [], SetChain
         res = None
-        if m == "eth_sendTransaction":
+        if m == "eth_blockNumber":
+            res = hex(cls.head)
+        elif m == "eth_sendTransaction":
             tx = p[0]
             cls.sent.append(tx)
             cls.head += 1
@@ -1812,39 +1824,62 @@ class SetChain(BaseHTTPRequestHandler):
                     cls.roles.add((to, "0x" + w[0], "0x" + w[1][-40:]))
                 elif sel == chainctl.SEL_PAUSE:
                     cls.paused.add(to)
+                elif sel == chainctl.SEL_ORACLE_SET_PRICE:
+                    # PriceOracle.setPrice: at least the minimum, pushed to its stamp
+                    price = max(int(w[0], 16), 24000)
+                    cls.prices[to] = price
+                    cls.stamp_prices[cls.contracts[to][1][0].lower()] = price
                 elif sel == chainctl.SEL_COPY_BATCH_BULK:
                     n = int(w[1], 16)
                     for i in range(n):
-                        bid = "0x" + w[2 + 6 * i]
+                        t = w[2 + 6 * i:8 + 6 * i]
+                        bid = "0x" + t[0]
                         if cls.fail_copy:
-                            rc["logs"].append({"address": to, "topics": [chainctl.TOPIC_COPY_BATCH_FAILED], "data": "0x" + chainctl.word(i) + w[2 + 6 * i]})
+                            rc["logs"].append({"address": to, "topics": [chainctl.TOPIC_COPY_BATCH_FAILED], "data": "0x" + chainctl.word(i) + t[0]})
+                        elif cls.drop_copy and i == n - 1:
+                            continue
                         else:
+                            cls.copied[(to, bid)] = ("0x" + t[1][-40:], int(t[2], 16), int(t[3], 16), int(t[4], 16) == 1, int(t[5], 16))
                             rc["logs"].append({"address": to, "topics": [chainctl.TOPIC_BATCH_CREATED, bid], "data": "0x"})
             cls.receipts[h] = rc
             res = h
         elif m == "eth_getTransactionReceipt":
             res = cls.receipts.get(p[0])
         elif m == "eth_getLogs":
-            res = [{"blockNumber": hex(20 + i), "logIndex": "0x0", "topics": [chainctl.TOPIC_BATCH_CREATED, bid]} for i, bid in enumerate(cls.order)]
-            res.reverse()  # the order of the answer must not matter
+            if cls.log_order == "one-block":
+                # every batch in one block, in log index order, given out of order
+                res = [{"blockNumber": hex(20), "logIndex": hex(i), "topics": [chainctl.TOPIC_BATCH_CREATED, bid]} for i, bid in enumerate(cls.order)]
+                res = res[1::2] + res[0::2]
+            else:
+                res = [{"blockNumber": hex(20 + i), "logIndex": "0x0", "topics": [chainctl.TOPIC_BATCH_CREATED, bid]} for i, bid in enumerate(cls.order)]
+                res.reverse()  # the order of the answer must not matter
         elif m == "eth_call":
             to, data = p[0]["to"].lower(), p[0]["data"]
+            block = int(p[1], 16) if len(p) > 1 and str(p[1]).startswith("0x") else cls.head
             sel, w = data[:10], [data[10 + i:10 + i + 64] for i in range(0, len(data) - 10, 64)]
             kind, args = cls.contracts.get(to, ("", []))
             getters = {("Redistribution", chainctl.SEL_STAKES): 0, ("Redistribution", chainctl.SEL_POSTAGE_CONTRACT): 1,
                        ("Redistribution", chainctl.SEL_ORACLE_CONTRACT): 2, ("StakeRegistry", chainctl.SEL_ORACLE_CONTRACT): 2,
-                       ("PriceOracle", chainctl.SEL_POSTAGE_STAMP): 0}
+                       ("PriceOracle", chainctl.SEL_POSTAGE_STAMP): 0, ("StakeRegistry", chainctl.SEL_BZZ_TOKEN): 0}
+            first_stamp = SET_FIRST["contracts"]["postageStamp"]["address"].lower()
             if (kind, sel) in getters:
                 a = args[getters[(kind, sel)]]
                 if cls.wrong == (kind, sel):
                     a = "0x" + "99" * 20
                 res = "0x" + chainctl.word(a)
+            elif sel == chainctl.SEL_CURRENT_ROUND:
+                res = "0x" + chainctl.word(block // cls.round_length)
             elif sel == chainctl.SEL_HAS_ROLE:
                 res = "0x" + chainctl.word(1 if (to, "0x" + w[0], "0x" + w[1][-40:]) in cls.roles else 0)
             elif sel == chainctl.SEL_PAUSED:
                 res = "0x" + chainctl.word(1 if to in cls.paused else 0)
+            elif sel == chainctl.SEL_CURRENT_PRICE:
+                res = "0x" + chainctl.word(cls.prices.get(to, 24000))
+            elif sel == chainctl.SEL_LAST_PRICE:
+                res = "0x" + chainctl.word(cls.stamp_prices.get(to, 0))
             elif sel == chainctl.SEL_BATCHES:
-                o, d, k, imm, _ = cls.batches.get("0x" + w[0], ("0x" + "00" * 20, 0, 0, False, 0))
+                none = ("0x" + "00" * 20, 0, 0, False, 0)
+                o, d, k, imm, _ = cls.batches.get("0x" + w[0], none) if to == first_stamp else cls.copied.get((to, "0x" + w[0]), none)
                 res = "0x" + chainctl.word(o) + chainctl.word(d) + chainctl.word(k) + chainctl.word(1 if imm else 0) + chainctl.word(5) + chainctl.word(6)
             elif sel == chainctl.SEL_REMAINING_BALANCE:
                 res = "0x" + chainctl.word(cls.batches["0x" + w[0]][4])
@@ -1883,6 +1918,7 @@ class DeploySetTest(unittest.TestCase):
 
     def test_staking_and_round_length(self):
         out = set_outdir()
+        SetChain.round_length = 380
         chainctl.deploy_set(self.url, out, True, False, 380, 152)
         with open(os.path.join(out, "deployed.json")) as f:
             c = json.load(f)["contracts"]
@@ -1907,16 +1943,43 @@ class DeploySetTest(unittest.TestCase):
             text = f.read()
         self.assertIn(f"redistribution_2 {r2} block", text)
         self.assertIn(f"link staking_2 {chainctl.SEL_ORACLE_CONTRACT} = priceOracle_2", text)
+        self.assertIn(f"link staking_2 {chainctl.SEL_BZZ_TOKEN} = bzzToken", text)
+        self.assertIn("round redistribution_2 at block", text)
+        self.assertIn("round priceOracle_2 at block", text)
         self.assertNotIn("warning", text)
+
+    def test_network_id_from_deployed_json(self):
+        out = set_outdir(dict(SET_FIRST, swarmNetworkId=10))
+        chainctl.deploy_set(self.url, out, True, False, None, 152)
+        with open(os.path.join(out, "deployed.json")) as f:
+            c = json.load(f)["contracts"]
+        self.assertEqual(SetChain.contracts[c["staking_2"]["address"]][1][1], 10)
+
+    def test_a_wrong_round_length_stops_it(self):
+        # the head is above 100, so its 76-block round is not its 152-block one
+        SetChain.round_length = 152
+        with self.assertRaises(SystemExit) as e:
+            chainctl.deploy_set(self.url, set_outdir(), False, False, 76, 152)
+        self.assertIn("currentRound()", str(e.exception))
+
+    def test_a_wrong_token_stops_it(self):
+        SetChain.wrong = ("StakeRegistry", chainctl.SEL_BZZ_TOKEN)
+        with self.assertRaises(SystemExit) as e:
+            chainctl.deploy_set(self.url, set_outdir(), True, False, None, 152)
+        self.assertIn(chainctl.SEL_BZZ_TOKEN, str(e.exception))
 
     def test_round_length_alone_is_written_with_the_warning(self):
         out = set_outdir()
+        SetChain.round_length = 76
         chainctl.deploy_set(self.url, out, False, False, 76, 152)
         with open(os.path.join(out, "set.txt")) as f:
-            self.assertIn("warning the set's staking contract is the first one", f.read())
+            text = f.read()
+        self.assertIn("warning the set's staking contract is the first one", text)
+        self.assertIn("wasp before #1042", text)
 
     def test_postage(self):
         out = set_outdir()
+        SetChain.round_length = 152
         chainctl.deploy_set(self.url, out, False, True, None, 152)
         with open(os.path.join(out, "deployed.json")) as f:
             c = json.load(f)["contracts"]
@@ -2001,13 +2064,16 @@ class PauseTest(unittest.TestCase):
         self.assertIn("does not report paused", str(e.exception))
 
 
-P2 = {"postageStamp_2": {"address": "0x1000000000000000000000000000000000000007", "block": 30}}
+P2 = {"postageStamp_2": {"address": "0x1000000000000000000000000000000000000007", "block": 30},
+      "priceOracle_2": {"address": "0x100000000000000000000000000000000000000b", "block": 31, "round_length": 152}}
+# priceOracle_2 of P2 is linked to postageStamp_2
+P2_CONTRACTS = {P2["priceOracle_2"]["address"]: ("PriceOracle", [P2["postageStamp_2"]["address"]])}
 B = ["0x" + c * 64 for c in "abcd"]
 
 
 class CopyBatchesTest(unittest.TestCase):
     def setUp(self):
-        SetChain.reset()
+        SetChain.reset(P2_CONTRACTS)
         SetChain.order = list(B)
         SetChain.batches = {
             B[0]: (NODE, 20, 16, False, 1000),
@@ -2025,10 +2091,14 @@ class CopyBatchesTest(unittest.TestCase):
     def test_options(self):
         self.assertEqual(chainctl.parse_copy_args([]), (set(), {}))
         self.assertEqual(chainctl.parse_copy_args(["--except", "1,3", "--balance", "0=77", "--balance", "2=5"]), ({1, 3}, {0: 77, 2: 5}))
-        for bad in (["--except"], ["--except", "x"], ["--balance", "1"], ["--balance", "1=0"], ["--other"],
-                    ["--except", "1", "--balance", "1=5"], ["--except", "-1"]):
-            with self.assertRaises(ValueError, msg=bad):
+        for bad, want in ((["--except"], "--except needs a value"), (["--except", "x"], "give numbers"),
+                          (["--balance", "1"], "give numbers"), (["--balance", "1=0"], "balances from 1"),
+                          (["--other"], "unknown option"), (["--except", "1", "--balance", "1=5"], "both left out"),
+                          (["--except", "-1"], "indexes from 0"), (["--balance"], "--balance needs a value"),
+                          (["--balance", "2=5", "--balance", "2=6"], "given twice for batch 2")):
+            with self.assertRaises(ValueError, msg=bad) as e:
                 chainctl.parse_copy_args(bad)
+            self.assertIn(want, str(e.exception))
 
     def test_import_list(self):
         p1 = SET_FIRST["contracts"]["postageStamp"]["address"]
@@ -2042,15 +2112,51 @@ class CopyBatchesTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             chainctl.import_list(self.url, p1, ids, set(), {7: 1})
 
+    def test_order_within_one_block(self):
+        # batches created in one block come in log index order, whatever
+        # the order of the answer
+        SetChain.log_order = "one-block"
+        self.assertEqual(chainctl.batch_ids(self.url, SET_FIRST["contracts"]["postageStamp"]["address"], 7), B)
+
+    def test_zero_balance_and_copied_batches_are_left_out(self):
+        p1, p2 = SET_FIRST["contracts"]["postageStamp"]["address"], P2["postageStamp_2"]["address"]
+        SetChain.batches[B[3]] = (NODE, 18, 16, False, 0)
+        SetChain.copied[(p2.lower(), B[0])] = (NODE, 20, 16, False, 1000)
+        todo, left = chainctl.import_list(self.url, p1, B, set(), {}, p2)
+        self.assertEqual([t[0] for t in todo], [1])
+        self.assertEqual([(i, why) for i, _, why in left], [(0, "already on postageStamp_2"), (2, "not on the first postage stamp any more"),
+                                                           (3, "no balance left on the first postage stamp")])
+        # a balance given for it copies it anyway
+        todo, _ = chainctl.import_list(self.url, p1, B, set(), {3: 7}, p2)
+        self.assertEqual([(t[0], t[6]) for t in todo], [(1, 2000), (3, 7)])
+
+    def test_a_run_again_after_a_partial_failure(self):
+        d = set_run(extra=P2)
+        SetChain.drop_copy = True
+        with self.assertRaises(SystemExit) as e:
+            chainctl.copy_batches(self.url, d, [])
+        self.assertIn("2 of 3 batches created", str(e.exception))
+        SetChain.drop_copy = False
+        SetChain.sent.clear()
+        chainctl.copy_batches(self.url, d, [])
+        fund, bulk = SetChain.sent[:2]
+        # only batch 3 is left, and only it is paid for
+        self.assertEqual(fund["data"], chainctl.SEL_TRANSFER + chainctl.word(P2["postageStamp_2"]["address"]) + chainctl.word(4000 * 2**18))
+        self.assertEqual(bulk["data"], chainctl.encode_copy_batch_bulk([(B[3], NODE, 18, 16, False, 4000)]))
+
     def test_copy_funds_and_copies(self):
         d = set_run(extra=P2)
         chainctl.copy_batches(self.url, d, ["--except", "0", "--balance", "3=5000"])
         bzz, p2 = SET_FIRST["contracts"]["bzzToken"]["address"], P2["postageStamp_2"]["address"]
-        fund, bulk = SetChain.sent
+        fund, bulk, price = SetChain.sent
         # 2000 * 2^22 + 5000 * 2^18 BZZ units, to postageStamp_2
         self.assertEqual((fund["to"], fund["data"]), (bzz, chainctl.SEL_TRANSFER + chainctl.word(p2) + chainctl.word(2000 * 2**22 + 5000 * 2**18)))
         self.assertEqual(bulk["to"], p2)
         self.assertEqual(bulk["data"], chainctl.encode_copy_batch_bulk([(B[1], NODE, 22, 17, True, 2000), (B[3], NODE, 18, 16, False, 5000)]))
+        # then postageStamp_2 gets the first oracle's price through priceOracle_2
+        self.assertEqual((price["to"], price["data"], price["from"]),
+                         (P2["priceOracle_2"]["address"], chainctl.SEL_ORACLE_SET_PRICE + chainctl.word(31000), DEPLOYER))
+        self.assertEqual(SetChain.stamp_prices[p2.lower()], 31000)
 
     def test_failed_copies_stop_it(self):
         SetChain.fail_copy = True
@@ -2063,7 +2169,46 @@ class CopyBatchesTest(unittest.TestCase):
             chainctl.copy_batches(self.url, set_run(), [])
 
 
+class SyncPriceTest(unittest.TestCase):
+    """sync-price: priceOracle_2 and its postage stamp get the first
+    oracle's price, read back (wasp #1028)."""
+
+    def setUp(self):
+        SetChain.reset(P2_CONTRACTS)
+        self.srv = serve(SetChain)
+        self.url = f"http://127.0.0.1:{self.srv.server_address[1]}"
+
+    def tearDown(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+
+    def test_sync(self):
+        o1 = SET_FIRST["contracts"]["priceOracle"]["address"]
+        SetChain.prices[o1] = 45678
+        import contextlib
+        import io
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(chainctl.sync_price(self.url, set_run(extra=P2)), 45678)
+        # the first postage stamp has no price yet: said, not hidden
+        self.assertIn("note: the first postage stamp's price is 0, not the first oracle's 45678 (no claim has set it yet)", out.getvalue())
+        self.assertEqual(SetChain.prices[P2["priceOracle_2"]["address"]], 45678)
+        self.assertEqual(SetChain.stamp_prices[P2["postageStamp_2"]["address"].lower()], 45678)
+
+    def test_a_price_that_does_not_read_back_stops_it(self):
+        # below the oracle's minimum, so it reads back another price
+        SetChain.prices[SET_FIRST["contracts"]["priceOracle"]["address"]] = 100
+        with self.assertRaises(SystemExit) as e:
+            chainctl.sync_price(self.url, set_run(extra=P2))
+        self.assertIn("after setPrice(100)", str(e.exception))
+
+    def test_without_a_second_oracle(self):
+        with self.assertRaises(SystemExit):
+            chainctl.sync_price(self.url, set_run())
+
+
 SET_DEPLOYED = {"contracts": dict(SWITCH_DEPLOYED["contracts"], **{
+    "priceOracle": {"address": "0x1000000000000000000000000000000000000006", "block": 8},
     "redistribution_2": {"address": "0x1000000000000000000000000000000000000008", "block": 14, "round_length": 380},
     "staking_2": {"address": "0x1000000000000000000000000000000000000009", "block": 13},
     "priceOracle_2": {"address": "0x100000000000000000000000000000000000000a", "block": 12, "round_length": 380},
@@ -2139,6 +2284,16 @@ class SwitchBlockCommandTest(unittest.TestCase):
             f.write("api-addr: x\n")
         os.makedirs(os.path.join(self.run_dir, "proxy"))
         self.vars = {"LC_RUN": self.run_dir, "LC_PORT": str(free_port()), "LC_NODES": "1", "PYTHONDONTWRITEBYTECODE": "1"}
+        # sync-price runs on this chain: priceOracle_2 of SET_DEPLOYED is
+        # linked to the first postage stamp
+        SetChain.reset({SET_DEPLOYED["contracts"]["priceOracle_2"]["address"]: ("PriceOracle", [SET_DEPLOYED["contracts"]["postageStamp"]["address"]])})
+        self.srv = serve(SetChain)
+        with open(os.path.join(self.run_dir, "run.json"), "w") as f:
+            json.dump({"round_length": 152, "block_time": 1, "switch_round": 9, "port": self.srv.server_address[1], "nodes": 1}, f)
+
+    def tearDown(self):
+        self.srv.shutdown()
+        self.srv.server_close()
 
     def read(self, name):
         with open(os.path.join(self.nd, name)) as f:
@@ -2157,7 +2312,12 @@ class SwitchBlockCommandTest(unittest.TestCase):
         self.assertEqual(m["switch_block"], 7600)
         self.assertNotIn("switch_round", m)
         with open(os.path.join(self.run_dir, "faults.log")) as f:
-            self.assertIn("switch block 7600 written", f.read())
+            log = f.read()
+        self.assertIn("switch block 7600 written", log)
+        # the set's oracle and the postage stamp it is linked to got the
+        # first oracle's price
+        self.assertIn("price 31000 set on priceOracle_2", log)
+        self.assertEqual(SetChain.stamp_prices[SET_DEPLOYED["contracts"]["postageStamp"]["address"].lower()], 31000)
         # a block that does not fit both lengths is refused
         self.assertNotEqual(sh(self.vars, "switch-block", "7448").returncode, 0)
         self.assertNotEqual(sh(self.vars, "switch-block", "x").returncode, 0)
@@ -2174,6 +2334,14 @@ class SwitchBlockCommandTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.read("chain-profile.yaml"), chainctl.set_profile_yaml(dep, 1.0, 152, switch_round=40))
         self.assertNotIn("switch_block", self.run_json())
+        self.assertIn(SET_DEPLOYED["contracts"]["priceOracle_2"]["address"], [t["to"] for t in SetChain.sent])
+
+    def test_sync_price_command(self):
+        r = sh(self.vars, "sync-price")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("price 31000 set on priceOracle_2", r.stdout)
+        # here priceOracle_2 sets the first postage stamp's price itself
+        self.assertNotIn("note:", r.stdout)
 
     def test_logsdelay(self):
         r = sh(self.vars, "fault", "logsdelay", "n1", "12")
@@ -2184,9 +2352,8 @@ class SwitchBlockCommandTest(unittest.TestCase):
             self.assertNotEqual(sh(self.vars, "fault", "logsdelay", "n1", bad).returncode, 0, bad)
 
     def test_pause_and_copy_batches_reach_chainctl(self):
-        SetChain.reset()
-        srv = serve(SetChain)
-        try:
+        srv = self.srv
+        if True:
             with open(os.path.join(self.run_dir, "contracts", "deployed.json"), "w") as f:
                 json.dump({"contracts": dict(SET_FIRST["contracts"])}, f)
             with open(os.path.join(self.run_dir, "run.json"), "w") as f:
@@ -2201,9 +2368,6 @@ class SwitchBlockCommandTest(unittest.TestCase):
             r = sh(self.vars, "copy-batches", "--except", "1")
             self.assertNotEqual(r.returncode, 0)
             self.assertIn("LC_SECOND_POSTAGE", r.stderr)
-        finally:
-            srv.shutdown()
-            srv.server_close()
         with open(os.path.join(self.run_dir, "faults.log")) as f:
             self.assertIn("paused postage_1", f.read())
 
@@ -2266,6 +2430,103 @@ class TwoContractScanTest(unittest.TestCase):
         text = collect.summarise({"run": "t"}, out, ["n1"], rows, [])
         self.assertIn("- lottery transactions per contract: redistribution 2, redistribution_2 2", text)
         self.assertIn("claim by n1 on redistribution_2, NotClaimPhase", text)
+
+    def test_redistribution_v095_is_scanned(self):
+        class Chain(FakeLotteryChain):
+            TO = dict(FakeLotteryChain.TO, **{"0xc2": "0x" + "cd" * 20})
+            LOGS = {}
+        srv = serve(Chain)
+        try:
+            d = make_run()
+            with open(os.path.join(d, "contracts", "deployed.json")) as f:
+                dep = json.load(f)
+            dep["contracts"]["redistribution_v095"] = {"address": "0x" + "cd" * 20, "block": 1}
+            with open(os.path.join(d, "contracts", "deployed.json"), "w") as f:
+                json.dump(dep, f)
+            chainctl.txscan(f"http://127.0.0.1:{srv.server_address[1]}", d, 76)
+            rows = collect.read_tsv(os.path.join(d, "txs.tsv"))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        # without a round_length of its own it has the run's
+        self.assertIn(("100", "1", "24", "reveal", "redistribution_v095"), [(r["block"], r["round"], r["phase_block"], r["kind"], r["contract"]) for r in rows])
+
+
+def tx(block, rnd, kind, node, contract="redistribution", status="ok"):
+    return {"block": str(block), "round": str(rnd), "phase_block": "0", "phase": "commit", "kind": kind, "node": node,
+            "status": status, "error": "", "hash": "", "depth": "", "contract": contract}
+
+
+class ScheduleTest(unittest.TestCase):
+    """rounds.tsv and the summary across a switch from 76- to 152-block
+    rounds at block 1520 (wasp #1028): the contracts' round numbers fall
+    from 19 to 10 there, and the report keys rounds so that they do not mix."""
+
+    S = collect.Schedule(76, [(1520, 152)], {"redistribution_2": 1})
+
+    def test_run_rounds(self):
+        s = self.S
+        self.assertEqual([s.key(b) for b in (0, 1519, 1520, 1671, 1672)], [0, 19, 20, 20, 21])
+        self.assertEqual(s.contract_round(19), (0, 19))
+        self.assertEqual(s.contract_round(20), (1, 10))
+        self.assertEqual(s.key_of(1, 10), 20)
+        self.assertEqual(s.key_of(0, 10), 10)
+        self.assertEqual(s.length_at(1600), 152)
+        # a node naming round 10 at block 1600 means the new contracts' round
+        self.assertEqual(s.key_at(10, 1600), 20)
+        self.assertEqual(s.key_at(10, 800), 10)
+        # with one length, run rounds are contract rounds
+        self.assertEqual(collect.Schedule(76).key(1600), 21)
+
+    def test_rows_across_the_switch(self):
+        txs = []
+        for n in ("n1", "n2"):
+            txs += [tx(1444, 19, "commit", n), tx(1463, 19, "reveal", n),
+                    tx(1524, 10, "commit", n, "redistribution_2"), tx(1560, 10, "reveal", n, "redistribution_2"),
+                    tx(1676, 11, "commit", n, "redistribution_2"), tx(1712, 11, "reveal", n, "redistribution_2")]
+        txs += [tx(1490, 19, "claim", "n1"), tx(1600, 10, "claim", "n2", "redistribution_2"), tx(1750, 11, "claim", "n1", "redistribution_2"),
+                # an old round 10, long before the switch
+                tx(762, 10, "commit", "n1")]
+        # 1700 is in run round 21 (1520 + 152 = 1672), and 1700 // 76 = 22
+        polls = [{"node": "n1", "block": 1450, "batchTTL": 111}, {"node": "n1", "block": 1700, "batchTTL": 222}]
+        # 1558 is 38 blocks into a 152-block round (reveal), and would be the
+        # claim phase of a 76-block one
+        logs = {"n1": [collect.parse_line(phase(0, "reveal", 1558)),
+                       collect.parse_line(logline(5, "skipping round because node is not fully synced")),
+                       collect.parse_line(logline(6, "the round anchor matches the sample's", round=10))]}
+        rows = collect.build_rows(self.S, logs, txs, collect.Heads([]), polls, {10: "ok", 20: "MISMATCH"})
+        self.assertEqual(rows[("n1", 10)]["commit"], "762(+0,commit,ok)")
+        self.assertIn("1524(+0,commit,ok)@redistribution_2", rows[("n1", 20)]["commit"])
+        self.assertNotIn("1524", rows[("n1", 10)]["commit"])
+        self.assertEqual((rows[("n1", 20)]["epoch"], rows[("n1", 20)]["contract_round"]), (1, 10))
+        self.assertEqual((rows[("n1", 19)]["epoch"], rows[("n1", 19)]["contract_round"]), (0, 19))
+        self.assertEqual(rows[("n1", 19)]["batch_ttl"], "111")
+        self.assertEqual(rows[("n1", 21)]["batch_ttl"], "222")
+        self.assertEqual(rows[("n1", 20)]["noticed_reveal"], "1558(+38,reveal,head=?)")
+        # roundcheck.tsv numbers the first contracts' rounds only
+        self.assertEqual(rows[("n1", 10)]["round_check"], "ok")
+        self.assertEqual(rows[("n1", 20)]["round_check"], "")
+        # a round the node names after the switch is the new contracts'
+        self.assertIn("anchor_match", rows[("n1", 20)]["stale"])
+        self.assertEqual(rows.get(("n1", 10), {}).get("stale", ""), "")
+        fr = collect.full_rounds(rows, ["n1", "n2"])
+        self.assertEqual(fr, [19, 20, 21])
+        self.assertEqual(collect.longest_streak(fr), 3)
+        text = collect.summarise({"run": "t"}, rows, ["n1", "n2"], txs, [], None, self.S)
+        self.assertIn("- rounds with every commit and reveal ok and a claim ok: [19, 20, 21]; longest run of consecutive rounds: 3", text)
+        self.assertIn("- from block 1520: 152-block rounds; the rounds below count on from run round 20 (contract round 10)", text)
+
+    def test_schedule_of_a_run(self):
+        d = make_run()
+        with open(os.path.join(d, "contracts", "deployed.json")) as f:
+            dep = json.load(f)
+        dep["contracts"]["redistribution_2"] = {"address": "0x" + "ab" * 20, "block": 1, "round_length": 152}
+        with open(os.path.join(d, "contracts", "deployed.json"), "w") as f:
+            json.dump(dep, f)
+        s = collect.schedule_of(d, {"round_length": 76, "switch_block": 1520})
+        self.assertEqual((s.epochs, s.contracts), ([(0, 76, 0), (1520, 152, 20)], {"redistribution_2": 1}))
+        # a switch by round, or none, keeps one numbering
+        self.assertEqual(collect.schedule_of(d, {"round_length": 76, "switch_round": 9}).epochs, [(0, 76, 0)])
 
 
 if __name__ == "__main__":

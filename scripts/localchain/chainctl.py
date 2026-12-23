@@ -53,6 +53,8 @@ both through anvil impersonation, so no private key is read or written.
   chainctl.py pause URL RUNDIR NAME      pause() a contract: staking_1,
                                          postage_1, staking_2, postage_2
                                          or a deployed.json name
+  chainctl.py sync-price URL RUNDIR      give priceOracle_2 and its postage
+                                         stamp the first oracle's price
   chainctl.py copy-batches URL RUNDIR [--except I[,I]] [--balance I=V]
                                          copy the first postage stamp's
                                          batches into postageStamp_2 with
@@ -552,6 +554,10 @@ SEL_PAUSED = "0x5c975abb"  # paused()
 SEL_COPY_BATCH_BULK = "0x4bb13e34"  # copyBatchBulk((bytes32,address,uint8,uint8,bool,uint256)[])
 SEL_BATCHES = "0xc81e25ab"  # batches(bytes32)
 SEL_REMAINING_BALANCE = "0xd71ba7c4"  # remainingBalance(bytes32)
+SEL_CURRENT_PRICE = "0x9d1b464a"  # currentPrice() of PriceOracle
+SEL_ORACLE_SET_PRICE = "0xdaafe0a5"  # setPrice(uint32) of PriceOracle
+SEL_LAST_PRICE = "0x053f14da"  # lastPrice() of PostageStamp
+SEL_BZZ_TOKEN = "0x420fc4db"  # bzzToken()
 ROLE_ADMIN = "0x" + "00" * 32  # DEFAULT_ADMIN_ROLE
 ROLE_REDISTRIBUTOR = "0x3e35b14a9f4fef84b59f9bdcd3044fc28783144b7e42bfb2cd075e6a02cb0828"
 ROLE_PRICE_UPDATER = "0xd96ba01d6560c2ab35f2940dd8d70c5f5fe06236c72674237120515918198fb0"
@@ -569,7 +575,7 @@ MIN_BUCKET_DEPTH = 16  # PostageStamp's, as the image's deploy/local/001 sets it
 PAUSE_NAMES = {"staking_1": "staking", "postage_1": "postageStamp", "staking_2": "staking_2", "postage_2": "postageStamp_2"}
 
 
-def set_plan(staking, postage, length, base_length):
+def set_plan(staking, postage, length, base_length, network_id=NETWORK_ID):
     """The second contract set as a list of steps, and a warning or "":
 
       ("deploy", NAME, ARTIFACT, ARGS)  ARGS: ("addr", NAME) or ("uint", N)
@@ -577,14 +583,17 @@ def set_plan(staking, postage, length, base_length):
                                         read back with hasRole
       ("call", NAME, DATA)
       ("link", NAME, SELECTOR, WANT)    NAME's getter must answer WANT
+      ("round", NAME)                   NAME's currentRound() at the head
+                                        must be head / its round length
 
     The new Redistribution is always redistribution_2. A new postage stamp
     or a new round length needs a new PriceOracle (its postage stamp link
     and its ROUND_LENGTH are fixed at deploy), priceOracle_2. The warning
     says when the set's staking contract keeps the first PriceOracle while
     the set has another: wasp compares Staking.OracleContract() with
-    Redistribution.OracleContract() (pkg/chaincheck, start.go) and does not
-    play such a set."""
+    Redistribution.OracleContract() (pkg/chaincheck, start.go), and wasp
+    before #1042 does not play such a set. network_id is the StakeRegistry's
+    network ID, swarmNetworkId of deployed.json."""
     if not (staking or postage or length):
         raise ValueError("no second contract set asked for")
     if length is not None and length == base_length:
@@ -600,7 +609,7 @@ def set_plan(staking, postage, length, base_length):
     if new_oracle:
         steps.append(("deploy", o, "PriceOracle", [("addr", p)]))
     if staking:
-        steps.append(("deploy", s, "StakeRegistry", [("addr", "bzzToken"), ("uint", NETWORK_ID), ("addr", o)]))
+        steps.append(("deploy", s, "StakeRegistry", [("addr", "bzzToken"), ("uint", network_id), ("addr", o)]))
     steps.append(("deploy", r, "Redistribution", [("addr", s), ("addr", p), ("addr", o)]))
     steps.append(("grant", o, ROLE_PRICE_UPDATER, r))
     steps.append(("grant", s, ROLE_REDISTRIBUTOR, r))
@@ -619,10 +628,15 @@ def set_plan(staking, postage, length, base_length):
     staking_oracle = o if staking else "priceOracle"
     steps += [("link", r, SEL_STAKES, s), ("link", r, SEL_POSTAGE_CONTRACT, p), ("link", r, SEL_ORACLE_CONTRACT, o),
               ("link", o, SEL_POSTAGE_STAMP, p), ("link", s, SEL_ORACLE_CONTRACT, staking_oracle)]
+    if staking:
+        steps.append(("link", s, SEL_BZZ_TOKEN, "bzzToken"))
+    steps.append(("round", r))
+    if new_oracle:
+        steps.append(("round", o))
     warning = ""
     if staking_oracle != o:
         warning = ("the set's staking contract is the first one, whose OracleContract() is priceOracle, not priceOracle_2; "
-                   "wasp's start check compares the two and does not play redistribution_2 (add LC_SECOND_STAKING=1)")
+                   "wasp before #1042 compares the two at start and will not play redistribution_2 (with LC_SECOND_STAKING=1 it does)")
     return steps, warning
 
 
@@ -640,10 +654,10 @@ def deploy_set(url, outdir, staking, postage, length, base_length):
     contract to OUTDIR/deployed.json with its deploy block and, for
     Redistribution and PriceOracle, its round length. OUTDIR/set.txt gets
     one line per contract and the warning, if any."""
-    steps, warning = set_plan(staking, postage, length, base_length)
     path = os.path.join(outdir, "deployed.json")
     with open(path) as f:
         d = json.load(f)
+    steps, warning = set_plan(staking, postage, length, base_length, int(d.get("swarmNetworkId", NETWORK_ID)))
     with open(os.path.join(outdir, "deployer.txt")) as f:
         deployer = f.read().strip()
     addrs = {k: v["address"] for k, v in d["contracts"].items()}
@@ -677,6 +691,13 @@ def deploy_set(url, outdir, staking, postage, length, base_length):
             if got.lower() != addrs[want].lower():
                 raise SystemExit(f"link {name} {sel} answered {got}, want {want} {addrs[want]}")
             lines.append(f"link {name} {sel} = {want}")
+        elif st[0] == "round":
+            name = st[1]
+            n = head(url)
+            got = int(call(url, addrs[name], SEL_CURRENT_ROUND, n), 16)
+            if got != n // set_length:
+                raise SystemExit(f"{name}.currentRound() at block {n} answered {got}, want {n // set_length} for {set_length}-block rounds")
+            lines.append(f"round {name} at block {n} = {got}")
     tmp = path + ".tmp"
     with open(tmp, "w") as f:
         json.dump(d, f, indent=2)
@@ -704,6 +725,34 @@ def pause(url, rundir, name):
     print(f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} paused {name} ({key}) in block {b}")
 
 
+def sync_price(url, rundir):
+    """Gives priceOracle_2, and through it the set's postage stamp, the
+    first PriceOracle's current price, sent as the deployer (the oracles'
+    admin) with setPrice(uint32), then reads both back. Without it a new
+    PostageStamp has price 0, so copied batches lose no balance before the
+    switch, and the first adjustPrice after it starts from the oracle's
+    minimum. The first oracle adjusts its price at every claim and
+    priceOracle_2 does not before the switch, so run it again shortly
+    before the switch block."""
+    c = load_run(rundir)
+    if "priceOracle_2" not in c:
+        raise SystemExit("sync-price: deployed.json has no priceOracle_2: the second set has the first price oracle")
+    want = int(call(url, c["priceOracle"], SEL_CURRENT_PRICE), 16)
+    b = send_as(url, c["deployer"], {"to": c["priceOracle_2"], "data": SEL_ORACLE_SET_PRICE + word(want)})
+    got = int(call(url, c["priceOracle_2"], SEL_CURRENT_PRICE), 16)
+    stamp = "0x" + call(url, c["priceOracle_2"], SEL_POSTAGE_STAMP)[-40:]
+    stamp_price = int(call(url, stamp, SEL_LAST_PRICE), 16)
+    first = int(call(url, c["postageStamp"], SEL_LAST_PRICE), 16)
+    if got != want or stamp_price != want:
+        raise SystemExit(f"sync-price: priceOracle_2 reads {got} and its postage stamp {stamp_price} after setPrice({want}) in block {b}")
+    now = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+    print(f"{now} price {want} set on priceOracle_2 and its postage stamp in block {b}")
+    if first != want:
+        print(f"{now} note: the first postage stamp's price is {first}, not the first oracle's {want}" +
+              (" (no claim has set it yet)" if first == 0 else ""))
+    return want
+
+
 def parse_copy_args(args):
     """copy-batches options: --except I[,I...] and --balance I=V
     (repeatable). Returns (set of indexes, {index: balance})."""
@@ -711,7 +760,9 @@ def parse_copy_args(args):
     i = 0
     while i < len(args):
         a = args[i]
-        if a in ("--except", "--balance") and i + 1 < len(args):
+        if a in ("--except", "--balance") and i + 1 >= len(args):
+            raise ValueError(f"copy-batches: {a} needs a value: {'--except I[,I]' if a == '--except' else '--balance I=V'}")
+        if a in ("--except", "--balance"):
             v = args[i + 1]
             i += 2
             try:
@@ -719,9 +770,13 @@ def parse_copy_args(args):
                     skip |= {int(x) for x in v.split(",")}
                 else:
                     k, bal = v.split("=", 1)
+                    if int(k) in balances:
+                        raise KeyError(int(k))
                     balances[int(k)] = int(bal)
             except ValueError:
                 raise ValueError(f"copy-batches: {a} {v}: give numbers")
+            except KeyError as e:
+                raise ValueError(f"copy-batches: --balance given twice for batch {e.args[0]}")
         else:
             raise ValueError(f"copy-batches: unknown option {a}")
     if any(x < 0 for x in skip) or any(k < 0 or v < 1 for k, v in balances.items()):
@@ -739,13 +794,16 @@ def batch_ids(url, postage, from_block):
     return ["0x" + lg["topics"][1][2:].lower().rjust(64, "0") for lg in logs]
 
 
-def import_list(url, postage, ids, skip, balances):
+def import_list(url, postage, ids, skip, balances, copied_to=None):
     """The ImportBatch tuples (id, owner, depth, bucket depth, immutable,
     remaining balance) of the batches of ids, read from postage now: the
     current depth from batches(id), the remaining balance from
     remainingBalance(id) unless balances gives another. Batches in skip,
-    and batches postage no longer has (owner 0), are left out. An index of
-    skip or balances that is not a batch is refused."""
+    and batches postage no longer has (owner 0), are left out, as are
+    batches with no balance left (unless balances gives one) and, with
+    copied_to, batches that postage stamp already has (a run again after a
+    partial failure). An index of skip or balances that is not a batch is
+    refused."""
     bad = [i for i in sorted(skip | set(balances)) if i >= len(ids)]
     if bad:
         raise ValueError(f"copy-batches: no batch with index {bad[0]}; the postage stamp has {len(ids)}")
@@ -759,10 +817,16 @@ def import_list(url, postage, ids, skip, balances):
         if int(owner, 16) == 0:
             left.append((i, bid, "not on the first postage stamp any more"))
             continue
+        if copied_to and int(data_words(call(url, copied_to, SEL_BATCHES + word(bid)))[0], 16) != 0:
+            left.append((i, bid, "already on postageStamp_2"))
+            continue
         if i in balances:
             rem = balances[i]
         else:
             rem = int(call(url, postage, SEL_REMAINING_BALANCE + word(bid)), 16)
+            if rem == 0:
+                left.append((i, bid, "no balance left on the first postage stamp"))
+                continue
         out.append((i, bid, owner, int(w[1], 16), int(w[2], 16), int(w[3], 16) != 0, rem))
     return out, left
 
@@ -782,7 +846,9 @@ def copy_batches(url, rundir, args):
     with copyBatchBulk, sent by the deployer, after funding postageStamp_2
     with the BZZ the copies represent (sum of remaining balance times
     2^depth), because copyBatch moves none. Every copy must emit
-    BatchCreated on postageStamp_2; a CopyBatchFailed exits."""
+    BatchCreated on postageStamp_2; a CopyBatchFailed exits. Batches
+    postageStamp_2 already has are skipped and not paid for again. Then
+    sync_price gives postageStamp_2 the first oracle's price."""
     skip, balances = parse_copy_args(args)
     c = load_run(rundir)
     if "postageStamp_2" not in c:
@@ -790,7 +856,7 @@ def copy_batches(url, rundir, args):
     with open(os.path.join(rundir, "contracts", "deployed.json")) as f:
         start = int(json.load(f)["contracts"]["postageStamp"]["block"])
     ids = batch_ids(url, c["postageStamp"], start)
-    todo, left = import_list(url, c["postageStamp"], ids, skip, balances)
+    todo, left = import_list(url, c["postageStamp"], ids, skip, balances, c["postageStamp_2"])
     if not todo:
         raise SystemExit("copy-batches: no batch to copy")
     total = sum(rem << depth for _, _, _, depth, _, _, rem in todo)
@@ -807,7 +873,9 @@ def copy_batches(url, rundir, args):
         print(f"{now} copy batch {i} {bid} {why}")
     print(f"{now} copyBatchBulk in block {b}: {len(created)} of {len(todo)} copied, {total} BZZ units sent to postageStamp_2")
     if failed or len(created) != len(todo):
-        raise SystemExit(f"copy-batches: {len(failed)} CopyBatchFailed events, {len(created)} of {len(todo)} batches created")
+        raise SystemExit(f"copy-batches: {len(failed)} CopyBatchFailed events, {len(created)} of {len(todo)} batches created; "
+                         "copy-batches can be run again, it skips the batches already copied")
+    sync_price(url, rundir)
 
 
 def set_profile_yaml(deployed, block_time, length, switch_round=None, switch_block=None):
@@ -980,6 +1048,8 @@ def main(argv):
             return 2
     elif cmd == "pause":
         pause(url, a[0], a[1])
+    elif cmd == "sync-price":
+        sync_price(url, a[0])
     elif cmd == "copy-batches":
         try:
             copy_batches(url, a[0], a[1:])

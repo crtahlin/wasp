@@ -85,7 +85,8 @@ environment variables:
 | `switch-round R` | writes every node's `bee.yaml` and chain profile file again with the switch at round `R` (as `LC_SWITCH_ROUND` does) and records it in `run.json` and `faults.log`; each node reads it at its next start, so stop and start the nodes after it. Needs `redistribution_v095` in `deployed.json`, or a second contract set with the run's round length, which it then switches to |
 | `switch-block B` | the same for a second contract set at block `B` (`from-block` and `round-length`, as `LC_SWITCH_BLOCK` does); recorded as `switch_block` in `run.json` |
 | `pause NAME` | `pause()` on a contract, sent by the deployer (the contracts' admin) through impersonation, then `paused()` must answer true. `NAME` is `staking_1`, `postage_1`, `staking_2`, `postage_2` or a `deployed.json` name. `faults.log` gets the line |
-| `copy-batches [--except I[,I]] [--balance I=V]` | copies the first postage stamp's batches into `postageStamp_2`; see "Contract set switch runs" |
+| `copy-batches [--except I[,I]] [--balance I=V]` | copies the first postage stamp's batches into `postageStamp_2`, then runs `sync-price`; see "Contract set switch runs" |
+| `sync-price` | gives `priceOracle_2`, and the postage stamp it is linked to, the first oracle's current price; `switch-round` and `switch-block` run it too when there is a `priceOracle_2`. See "Contract set switch runs" |
 | `lottery NODE off\|on` | `PATCH /redistributionstate` on that node: switched off, it stays connected (so the other node stays healthy) but enters no new round |
 | `fault ...` | see "Faults" |
 | `report` | scans the chain and writes `rounds.tsv` and `summary.md`. When the chain does not answer (after `down`, for example), it says so on stderr and in `summary.md`, and the summary has only the transactions of an earlier `txs.tsv`, or none |
@@ -367,19 +368,39 @@ transaction:
 Every role is read back with `hasRole`, and every link with its getter:
 `Stakes()`, `PostageContract()`, `OracleContract()` of `redistribution_2`,
 `postageStamp()` of the set's oracle and `OracleContract()` of the set's
-staking contract. A role or link that does not read back stops the deploy.
-`deployed.json` gets each new contract with its deploy block, and
-`redistribution_2` and `priceOracle_2` their `round_length`.
+staking contract, and `bzzToken()` of `staking_2`. `currentRound()` of
+`redistribution_2` and `priceOracle_2` must answer the head divided by the
+set's round length. A role, link or round that does not read back stops the
+deploy. `staking_2` takes its network ID from `swarmNetworkId` in
+`deployed.json`. `deployed.json` gets each new contract with its deploy
+block, and `redistribution_2` and `priceOracle_2` their `round_length`.
 
-**wasp plays a set only with a staking contract of the same oracle.** The
-start check compares `Staking.OracleContract()` with
+**Price.** A new PostageStamp starts with price 0, and a new PriceOracle at
+its minimum, and neither changes before a claim on the new set. Without a
+price, copied batches lose no balance before the switch, so M10 would pass
+whatever balance it gives, and at the first claim after the switch the
+price would jump from 0. With a round length set, `priceOracle_2` is linked
+to the first postage stamp, so that first claim would also reset the first
+stamp's price to the minimum. `sync-price` gives `priceOracle_2` the first
+oracle's `currentPrice()` with `setPrice`, as the deployer, which also sets
+it on the postage stamp `priceOracle_2` is linked to, and reads both back.
+`copy-batches`, `switch-round` and `switch-block` run it when there is a
+`priceOracle_2`. The first oracle changes its price at every claim and
+`priceOracle_2` does not before the switch, so run `sync-price` again
+shortly before the switch block. Before the first claim of a run the first
+postage stamp has price 0 while the oracle reports its minimum; the command
+says so.
+
+**wasp before #1042 plays a set only with a staking contract of the same
+oracle.** Its start check compares `Staking.OracleContract()` with
 `Redistribution.OracleContract()` (`pkg/chaincheck/start.go`), and a later
 version that disagrees is not played. A set with a new PriceOracle and the
 first staking contract (postage alone, or round length alone) therefore
 disagrees: `contracts/set.txt` ends with a warning line, and a node logs
 `chain check of a listed redistribution contract version other than the
-current one disagrees` at start (seen on 2026-12-23, below). To play
-such a set, add `LC_SECOND_STAKING=1`, whose `staking_2` uses the new
+current one disagrees` at start (seen on 2026-12-23, below). #1042 makes
+that check a warning, after which such a set is played. With a build
+before it, add `LC_SECOND_STAKING=1`, whose `staking_2` uses the new
 oracle.
 
 **Profile.** With a second set, `LC_SWITCH_ROUND=R` (or `switch-round R`)
@@ -404,7 +425,12 @@ batch that expires on the first stamp before the switch and stays valid on
 the second). It sends `postageStamp_2` the BZZ the copies represent (sum of
 remaining balance times 2^depth), because `copyBatch` moves none, then calls
 `copyBatchBulk` once. Each batch must come back as a `BatchCreated` on
-`postageStamp_2`; a `CopyBatchFailed` stops the command. `copyBatchBulk` of
+`postageStamp_2`; a `CopyBatchFailed`, or fewer `BatchCreated` events than
+batches sent, stops the command. Run it again after such a failure: it
+leaves out the batches `postageStamp_2` already has and pays only for the
+rest. A batch with no balance left on the first stamp is left out with a
+note, unless `--balance` gives it one. `--balance` may be given once per
+batch. `copyBatchBulk` of
 v0.9.4 calls `this.copyBatch`, whose admin check then sees the postage
 stamp itself as the caller, so without `DEFAULT_ADMIN_ROLE` for itself every
 copy fails; the harness grants it at deploy. This is a deviation from a
@@ -433,6 +459,7 @@ not how a switch behaves):
 | round length 152 alone | the node starts and logs the `Staking.OracleContract()` disagreement for `redistribution_2` |
 | postage | the node logs the `PostageContract()` and `OracleContract()` disagreements; `copy-batches` copied the one batch, `postageStamp_2` holds its BZZ; before the self-admin grant was added, the same call ended in `CopyBatchFailed`; `--balance` gave the copy 5 times the first stamp's remaining balance; `pause postage_1` stopped both nodes |
 | `fault logsdelay n2 5` | `n2`'s postage synced block 5 blocks behind `n1`'s, read once |
+| staking, postage and round length 152 together, `up` only (no nodes) | every link, `staking_2`'s `bzzToken()` and both `currentRound()` reads passed; `sync-price` set 24000 (the first oracle's minimum) on `priceOracle_2`, and `postageStamp_2`'s `lastPrice()` read 24000 with `cast`; it noted that the first stamp's price was still 0 |
 
 ## Faults
 
@@ -445,7 +472,7 @@ not how a switch behaves):
 | `fault nocall NODE` | that node's proxy answers every `eth_call` with an error; everything else passes | |
 | `fault nocall NODE silent` | `eth_call` gets no answer for 60 s | |
 | `fault nologs NODE` | that node's proxy answers every `eth_getLogs` with an error; everything else passes (an endpoint fault; added for the join-early lane of #1001, which #1008 removed) | |
-| `fault logsdelay NODE S` | that node's proxy holds every `eth_getLogs` for `S` seconds (a whole number below 50), then forwards it; everything else passes at once. The answer is complete, only late, so the node's postage view falls behind by about `S` / block time blocks plus its confirmation depth, without losing an event (#1028, condition M9 of the contract switch spec). The node gives up an `eth_getLogs` after 60 s (`pkg/postage/listener`) | a `delayed eth_getLogs` line per request in `proxy/NODE.log` |
+| `fault logsdelay NODE S` | that node's proxy holds every `eth_getLogs` for `S` seconds (a whole number below 50), then forwards it; everything else passes at once. The answer is complete, only late, so the node's postage view falls behind by about `S` / block time blocks plus its confirmation depth, without losing an event (#1028, condition M9 of the contract switch spec). The node gives up an `eth_getLogs` after 60 s (`pkg/postage/listener`), so the delay stays below 50 s, and the 10 blocks M9 asks for beyond the confirmation depth can be reached at block times up to about 4 s | a `delayed eth_getLogs` line per request in `proxy/NODE.log` |
 | `fault pass NODE` | back to normal | |
 | `fault blocktime N` | `evm_setIntervalMining`: from now on anvil mines a block every `N` seconds, a whole number; the chain keeps running | the line in `faults.log` names the head at the command; the header timestamps in `headers.tsv` step by `N` from the next block or the one after |
 
@@ -518,11 +545,19 @@ the condition a block-time measurement on a sub-second chain has to handle.
 
 ## Known limits
 
-- `rounds.tsv` is keyed by node and round number. After a switch to another
-  round length the new contract's round numbers can repeat the old ones
-  (they fall when the length rises), so two rounds can share a row; the
-  `@redistribution_2` mark in each cell tells them apart. `wait-round` and
-  the round check use the run's first length only.
+- After `switch-block` to a set with another round length, the contracts'
+  round numbers jump at the switch block and, when the length rises,
+  repeat earlier numbers. `report` therefore keys the rows of `rounds.tsv`
+  by a run round: the contract round before the switch, and after it the
+  switch block divided by the first length plus the rounds of the new length
+  since the switch, so rounds stay in order and consecutive across it. The
+  columns `epoch` (0 before the switch, 1 after) and `contract_round` give
+  the contracts' own number, transactions are placed by their contract's
+  numbering and polls by the length at their block, and the summary names
+  the run round the new numbering starts at. This needs `switch_block` in
+  `run.json`, which `switch-block` writes; with `LC_SWITCH_BLOCK` alone,
+  set it there by hand. `wait-round` and the round check use the run's
+  first length only.
 - The second set does not take `LC_GAS_BURN_REVEAL` or `LC_GAS_BURN_CLAIM`:
   its Redistribution is built without the edit.
 

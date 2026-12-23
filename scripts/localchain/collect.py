@@ -147,6 +147,7 @@ def empty_row(node, rnd):
         "budget_warning": "n/a",
         "samples": "", "revealed": "", "truth": "", "commit_sent": "",
         "blocked_skip": 0, "stale": "", "stale_counter": "",
+        "epoch": 0, "contract_round": rnd,
     }
 
 
@@ -233,6 +234,74 @@ def revert_reason(err):
     return err[-60:]
 
 
+class Schedule:
+    """How a run numbers its rounds (wasp #1028). With one round length a
+    round is the contract round, block / L. After a switch to a contract
+    set with another length at block B, the contracts number rounds as
+    block / L1 from block 0, so their numbers jump at B and, when L1 > L,
+    repeat numbers of earlier rounds. The report therefore keys rounds by a
+    run round: the contract round before B, and after it B / L plus the
+    rounds of L1 blocks since B. It is ordered like the rounds themselves,
+    and consecutive rounds have consecutive run rounds across B.
+    contract_round gives a run round's (epoch, contract round)."""
+
+    def __init__(self, length, switches=(), contracts=None):
+        self.epochs = [(0, int(length), 0)]  # (first block, length, run round of the first block)
+        for b, ln in sorted(switches):
+            fb, fl, fr = self.epochs[-1]
+            self.epochs.append((int(b), int(ln), fr + (int(b) - fb) // fl))
+        # contract name -> epoch of its round numbers
+        self.contracts = dict(contracts or {})
+
+    def epoch(self, block):
+        i = 0
+        for j, (fb, _, _) in enumerate(self.epochs):
+            if block >= fb:
+                i = j
+        return i
+
+    def length_at(self, block):
+        return self.epochs[self.epoch(block)][1]
+
+    def key(self, block):
+        fb, ln, fr = self.epochs[self.epoch(block)]
+        return fr + (block - fb) // ln
+
+    def key_of(self, epoch, rnd):
+        """The run round of contract round rnd of epoch."""
+        fb, ln, fr = self.epochs[epoch]
+        return fr + rnd - fb // ln
+
+    def key_at(self, rnd, block):
+        """The run round of a contract round a node named while at block
+        (its epoch); without a block, the first epoch's."""
+        return self.key_of(self.epoch(block) if block is not None else 0, rnd)
+
+    def contract_round(self, key):
+        i = 0
+        for j, (_, _, fr) in enumerate(self.epochs):
+            if key >= fr:
+                i = j
+        fb, ln, fr = self.epochs[i]
+        return i, fb // ln + key - fr
+
+
+def schedule_of(rundir, meta):
+    """The run's Schedule: run.json's round_length and, when run.json has a
+    switch_block and deployed.json a redistribution_2 with another
+    round_length, a second epoch from that block."""
+    length = int(meta["round_length"])
+    try:
+        with open(os.path.join(rundir, "contracts", "deployed.json")) as f:
+            c = json.load(f)["contracts"]
+    except (OSError, ValueError, KeyError):
+        c = {}
+    l2 = int((c.get("redistribution_2") or {}).get("round_length", length))
+    if meta.get("switch_block") is not None and l2 != length:
+        return Schedule(length, [(int(meta["switch_block"]), l2)], {"redistribution_2": 1})
+    return Schedule(length)
+
+
 class PhaseEvents:
     """One node's "entered new phase" lines, in log order. Log lines are
     attributed to rounds through them, not through the chain head at the
@@ -240,8 +309,8 @@ class PhaseEvents:
     chain, and the line then belongs to the phase the node believes it is
     in."""
 
-    def __init__(self, entries, length):
-        self.length = length
+    def __init__(self, entries, sched):
+        self.sched = sched if isinstance(sched, Schedule) else Schedule(sched)
         self.events = []  # (index in entries, block, node phase)
         for i, d in enumerate(entries):
             if d["msg"] == "entered new phase" and d.get("block", "").isdigit():
@@ -263,7 +332,12 @@ class PhaseEvents:
     def current_round(self, i):
         """Contract round of the node's most recent phase change."""
         e = self._last(i)
-        return e[1] // self.length if e else None
+        return self.sched.key(e[1]) if e else None
+
+    def block(self, i):
+        """The block of the node's most recent phase change, or None."""
+        e = self._last(i)
+        return e[1] if e else None
 
     def next_round(self, i):
         """Contract round in which the node's next commit phase starts after
@@ -275,8 +349,8 @@ class PhaseEvents:
             return self.current_round(i)
         for e in self.events:
             if e[0] > anchor[0] and e[2] == "commit":
-                return e[1] // self.length
-        return anchor[1] // self.length + 1
+                return self.sched.key(e[1])
+        return self.sched.key(anchor[1]) + 1
 
 
 def add_reason(r, why):
@@ -289,7 +363,9 @@ def build_rows(length, logs, txs, heads, polls, checks, step_backs=(), sent=None
     (only for the head shown next to a noticed phase change); polls:
     poll.jsonl records; checks: {round: "ok"|"MISMATCH"}; step_backs: unix
     times of the step backs in faults.log; sent: {node: read_sent rows}.
-    Returns rows keyed (node, contract round)."""
+    length may be a Schedule (wasp #1028). Returns rows keyed (node, run
+    round), the contract round unless the round length changed."""
+    sched = length if isinstance(length, Schedule) else Schedule(length)
     rows = {}
     last_step = max(step_backs) if step_backs else None
 
@@ -298,32 +374,33 @@ def build_rows(length, logs, txs, heads, polls, checks, step_backs=(), sent=None
 
     sample_at = {}  # node: [(time, round)] of "produced sample" lines
     for node, entries in logs.items():
-        ev = PhaseEvents(entries, length)
+        ev = PhaseEvents(entries, sched)
         gave_up = None  # phase event of the node's last "after retries" line
         for i, d in enumerate(entries):
             msg = d["msg"]
             if msg == "entered new phase" and d.get("block", "").isdigit():
                 b = int(d["block"])
                 real = heads.at(d["_ts"]) if "_ts" in d and heads else None
-                r = row(node, b // length)
+                r = row(node, sched.key(b))
                 # The node's estimated block, its offset into the contract
                 # round, the contract's phase there and the recorder's head.
-                cell = f"{b}(+{b % length},{phase_of(b, length)},head={real if real is not None else '?'})"
+                ln = sched.length_at(b)
+                cell = f"{b}(+{b % ln},{phase_of(b, ln)},head={real if real is not None else '?'})"
                 key = "noticed_" + d.get("phase", "")
                 if key in r and not r[key]:
                     r[key] = cell
                 continue
             err = d.get("error", "")
             if msg in STALE_MESSAGES and d.get("round", "").isdigit():
-                r = row(node, int(d["round"]))
+                r = row(node, sched.key_at(int(d["round"]), ev.block(i)))
                 r["stale"] = count_kind(r["stale"], STALE_MESSAGES[msg])
                 continue
             m = _BLOCKED_SKIP.match(msg)
             if m:
-                row(node, int(m.group(1)))["blocked_skip"] += 1
+                row(node, sched.key_at(int(m.group(1)), ev.block(i)))["blocked_skip"] += 1
                 continue
             if msg.startswith("the node's round disagrees"):
-                rnd = int(d["contract_round"]) if d.get("contract_round", "").isdigit() else ev.current_round(i)
+                rnd = sched.key_at(int(d["contract_round"]), ev.block(i)) if d.get("contract_round", "").isdigit() else ev.current_round(i)
                 if rnd is not None:
                     row(node, rnd)["round_disagreement"] += 1
                     add_reason(row(node, rnd), msg)
@@ -374,7 +451,8 @@ def build_rows(length, logs, txs, heads, polls, checks, step_backs=(), sent=None
     for t in txs:
         if t.get("node") in (None, "", "other"):
             continue
-        r = row(t["node"], int(t["round"]))
+        # the round in the numbering of the transaction's contract
+        r = row(t["node"], sched.key_of(sched.contracts.get(t.get("contract") or "redistribution", 0), int(t["round"])))
         cell = f"{t['block']}(+{t['phase_block']},{t['phase']},{t['status']}{(',' + t['error']) if t['error'] else ''})"
         # a transaction to a later Redistribution (wasp #1028) names it
         if t.get("contract") not in (None, "", "redistribution"):
@@ -391,8 +469,8 @@ def build_rows(length, logs, txs, heads, polls, checks, step_backs=(), sent=None
                 r["truth"] = (r["truth"] + f" {t['hash']}:{t.get('depth', '')}").strip()
 
     for node, commits in (sent or {}).items():
-        for _, rnd, h, nonce in commits:
-            r = row(node, rnd)
+        for ts, rnd, h, nonce in commits:
+            r = row(node, sched.key_at(rnd, heads.at(ts) if heads else None))
             r["commit_sent"] = (r["commit_sent"] + f" {h[:10]}(nonce {nonce})").strip()
 
     last_sample = {}
@@ -400,7 +478,7 @@ def build_rows(length, logs, txs, heads, polls, checks, step_backs=(), sent=None
         node, blk = p.get("node"), p.get("block")
         if node is None or blk is None:
             continue
-        r = row(node, int(blk) // length)
+        r = row(node, sched.key(int(blk)))
         if p.get("batchTTL") is not None:
             r["batch_ttl"] = str(p["batchTTL"])
         # A new lastSampleDurationSeconds belongs to the latest sample the
@@ -418,7 +496,10 @@ def build_rows(length, logs, txs, heads, polls, checks, step_backs=(), sent=None
                     r2["sample_seconds"] = f"{s:.2f}" if isinstance(s, (int, float)) else str(s)
 
     for (node, rnd), r in rows.items():
-        r["round_check"] = checks.get(rnd, "")
+        epoch, cr = sched.contract_round(rnd)
+        r["epoch"], r["contract_round"] = epoch, cr
+        # roundcheck.tsv checks the first contracts' boundaries only
+        r["round_check"] = checks.get(rnd, "") if epoch == 0 else ""
     return rows
 
 
@@ -453,10 +534,11 @@ def longest_streak(rounds):
 COLUMNS = ["node", "round", "noticed_commit", "noticed_reveal", "noticed_claim", "commit", "reveal", "claim",
            "played", "not_played_reason", "winner_check_reverts", "winner_check_retries", "round_disagreement",
            "learned_length", "length_source", "round_check", "batch_ttl", "sample_seconds", "budget_warning",
-           "samples", "revealed", "truth", "commit_sent", "blocked_skip", "stale", "stale_counter"]
+           "samples", "revealed", "truth", "commit_sent", "blocked_skip", "stale", "stale_counter",
+           "epoch", "contract_round"]
 
 
-def summarise(meta, rows, nodes, txs, header_rows, no_chain=None):
+def summarise(meta, rows, nodes, txs, header_rows, no_chain=None, sched=None):
     """no_chain: the chain URL when report could not reach it, so that the
     summary says its transactions are from an earlier scan, or missing."""
     lines = [f"# Local test chain run {meta.get('run', '')}", ""]
@@ -496,6 +578,10 @@ def summarise(meta, rows, nodes, txs, header_rows, no_chain=None):
         lines.append(f"| {n} | {firsts[0] if firsts else 'none'} | {early} | {r2 or '-'} | {wr} | {wt} | {dis} |")
     fr = full_rounds(rows, nodes)
     lines.append("")
+    if sched is not None and len(sched.epochs) > 1:
+        for i, (fb, ln, frr) in enumerate(sched.epochs[1:], 1):
+            lines.append(f"- from block {fb}: {ln}-block rounds; the rounds below count on from run round {frr} "
+                         f"(contract round {fb // ln}); rounds.tsv gives each round's epoch and contract_round")
     lines.append(f"- rounds with every commit and reveal ok and a claim ok: {fr}; longest run of consecutive rounds: {longest_streak(fr)}")
     per = {}
     for t in txs:
@@ -543,13 +629,14 @@ def report(rundir, no_chain=None):
                 if len(parts) >= 5 and parts[0].isdigit():
                     checks[int(parts[0])] = parts[-1]
     sent = {n: read_sent(os.path.join(rundir, "proxy", n + ".log")) for n in nodes}
-    rows = build_rows(length, logs, txs, heads, polls, checks,
+    sched = schedule_of(rundir, meta)
+    rows = build_rows(sched, logs, txs, heads, polls, checks,
                       read_step_backs(os.path.join(rundir, "faults.log")), sent)
     with open(os.path.join(rundir, "rounds.tsv"), "w") as f:
         f.write("\t".join(COLUMNS) + "\n")
         for key in sorted(rows):
             f.write("\t".join(str(rows[key][c]) for c in COLUMNS) + "\n")
-    s = summarise(meta, rows, nodes, txs, header_rows, no_chain)
+    s = summarise(meta, rows, nodes, txs, header_rows, no_chain, sched)
     with open(os.path.join(rundir, "summary.md"), "w") as f:
         f.write(s)
     print(s)
