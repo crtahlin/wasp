@@ -145,3 +145,56 @@ func TestStartLaterSetStakingOracleDiffers(t *testing.T) {
 		t.Fatalf("later set whose Stakes() differs: link %+v, want disagreed", res.Links)
 	}
 }
+
+// TestStartLaterSetConfiguredOracle: with contracts.storage-price-oracle
+// set, a later set whose Redistribution.OracleContract() answers another
+// address is marked as disagreeing, with a warning that names the setting
+// and a counted failure; #1042 keeps this comparison.
+func TestStartLaterSetConfiguredOracle(t *testing.T) {
+	t.Parallel()
+
+	addrRD2 := common.HexToAddress("0x2002")
+	addrST2 := common.HexToAddress("0x2003")
+	addrPO2 := common.HexToAddress("0x2004")
+	for _, tc := range []struct {
+		name      string
+		oracle    common.Address
+		disagreed bool
+	}{
+		{"answers another oracle", addrPO2, true},
+		{"answers the configured oracle", addrPO, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			c := newChain(t)
+			c.code[addrRD2] = c.code[addrRD]
+			c.code[addrST2] = c.code[addrST]
+			c.answers[callKey{addrRD2, "PostageContract"}] = addrPS
+			c.answers[callKey{addrRD2, "Stakes"}] = addrST2
+			c.answers[callKey{addrRD2, "OracleContract"}] = tc.oracle
+			c.answers[callKey{addrST2, "OracleContract"}] = addrPO
+			o := options(c, true)
+			po := addrPO
+			o.Addresses.StoragePriceOracle = &po
+			o.OtherRedistribution = []chaincheck.ContractRef{{Address: addrRD2, ABI: abis.Redistribution, Staking: addrST2, StakingABI: abis.Staking}}
+			res, err := chaincheck.Start(t.Context(), o)
+			if err != nil {
+				t.Fatalf("a later set refused the start: %v", err)
+			}
+			if len(res.Links) != 2 || res.Links[1].Disagreed != tc.disagreed {
+				t.Fatalf("later set link %+v, want disagreed %v", res.Links, tc.disagreed)
+			}
+			warned := len(res.Warnings) == 1 && strings.Contains(res.Warnings[0], "contracts.storage-price-oracle")
+			if warned != tc.disagreed || (!tc.disagreed && len(res.Warnings) != 0) {
+				t.Fatalf("warnings %v, want a warning naming contracts.storage-price-oracle: %v", res.Warnings, tc.disagreed)
+			}
+			want := 0
+			if tc.disagreed {
+				want = 1
+			}
+			if got := o.Failures.Count(chaincheck.ContractLinks); got != float64(want) {
+				t.Fatalf("failures{check=contract-links} = %v, want %d", got, want)
+			}
+		})
+	}
+}
