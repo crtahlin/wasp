@@ -50,6 +50,8 @@ type contractLinks struct {
 	logger   log.Logger
 	failures *chaincheck.Failures
 	abis     []abi.ABI
+	// stakingABIs are the staking versions' ABIs, for the oracle read
+	stakingABIs []abi.ABI
 
 	mu sync.Mutex
 	// active is the Redistribution version the start checks checked as
@@ -58,6 +60,9 @@ type contractLinks struct {
 	redist    map[int]linkStatus
 	stakingOK map[int]bool
 	logged    map[int]bool
+	// oraclesRead marks each Redistribution version whose set's two
+	// OracleContract() answers were read at its first play (#1042)
+	oraclesRead map[int]bool
 }
 
 func newContractLinks(caller chaincheck.Caller, cfg config.ChainConfig, oracle *common.Address, logger log.Logger, failures *chaincheck.Failures) *contractLinks {
@@ -71,9 +76,14 @@ func newContractLinks(caller chaincheck.Caller, cfg config.ChainConfig, oracle *
 		redist:    make(map[int]linkStatus),
 		stakingOK: make(map[int]bool),
 		logged:    make(map[int]bool),
+
+		oraclesRead: make(map[int]bool),
 	}
 	for _, v := range cfg.RedistributionVersions {
 		l.abis = append(l.abis, parseABIOrEmpty(v.ABI))
+	}
+	for _, v := range cfg.StakingVersions {
+		l.stakingABIs = append(l.stakingABIs, parseABIOrEmpty(v.ABI))
 	}
 	return l
 }
@@ -161,7 +171,10 @@ func (l *contractLinks) stakingLinked(ctx context.Context, s int) bool {
 // version r. The active version at start is settled by the start checks,
 // which refuse the start on a disagreement. Another version whose links
 // disagreed is not played; one not settled is read now, and a read that
-// fails lets the node play, as a failed start check read does.
+// fails lets the node play, as a failed start check read does. At the
+// first play of a set other than the active one, the node warns once when
+// its staking contract reads another price oracle than its
+// Redistribution; that does not stop play (#1042).
 func (l *contractLinks) setMayPlay(ctx context.Context, set config.ContractSet) bool {
 	r := set.RedistributionIndex
 	l.mu.Lock()
@@ -171,12 +184,16 @@ func (l *contractLinks) setMayPlay(ctx context.Context, set config.ContractSet) 
 	case status == linkDisagreed:
 		l.logOnce(r, msgSetNotPlayed, set)
 		return false
-	case status == linkAgreed || r == active:
+	case r == active:
+		return true
+	case status == linkAgreed:
+		l.warnOracles(ctx, set)
 		return true
 	}
 	status, err := l.readSet(ctx, set)
 	if err != nil {
 		l.logger.Error(err, "the links of a redistribution contract version could not be read; playing as before this check", "version", r, "redistribution", set.Redistribution.Address)
+		l.warnOracles(ctx, set)
 		return true
 	}
 	l.mu.Lock()
@@ -187,7 +204,39 @@ func (l *contractLinks) setMayPlay(ctx context.Context, set config.ContractSet) 
 		l.logOnce(r, msgSetNotPlayed, set)
 		return false
 	}
+	l.warnOracles(ctx, set)
 	return true
+}
+
+// warnOracles reads the OracleContract() of a set's Redistribution and
+// staking contracts once and warns when they differ (#1042). The chain
+// allows it, so it neither stops play nor counts a failure. A read that
+// fails is tried again at the next play.
+func (l *contractLinks) warnOracles(ctx context.Context, set config.ContractSet) {
+	r := set.RedistributionIndex
+	l.mu.Lock()
+	done := l.oraclesRead[r]
+	l.mu.Unlock()
+	if done || set.StakingIndex >= len(l.stakingABIs) {
+		return
+	}
+	rOracle, err := chaincheck.ReadAddress(ctx, l.caller, set.Redistribution.Address, l.abis[r], "OracleContract")
+	if err != nil {
+		l.logger.Debug("price oracle of a redistribution contract version not read", "version", r, "redistribution", set.Redistribution.Address, "error", err)
+		return
+	}
+	sOracle, err := chaincheck.ReadAddress(ctx, l.caller, set.Staking.Address, l.stakingABIs[set.StakingIndex], "OracleContract")
+	if err != nil {
+		l.logger.Debug("price oracle of a staking contract version not read", "version", set.StakingIndex, "staking", set.Staking.Address, "error", err)
+		return
+	}
+	l.mu.Lock()
+	done = l.oraclesRead[r]
+	l.oraclesRead[r] = true
+	l.mu.Unlock()
+	if !done && rOracle != sOracle {
+		chaincheck.WarnOraclesDiffer(l.logger, set.Redistribution.Address, rOracle, set.Staking.Address, sOracle)
+	}
 }
 
 // readSet reads the links of a contract set's Redistribution.

@@ -224,8 +224,10 @@ func TestStartPassesCorrectDeployment(t *testing.T) {
 	}
 }
 
-// Each of the seven reads of check 3 that answers another address refuses
-// the start, naming the read; only check 3 is counted.
+// Each read of check 3 that answers another address refuses the start,
+// naming the read; only check 3 is counted. The two OracleContract()
+// reads differing from each other only warns (#1042,
+// TestStartStakingOracleDiffers).
 func TestStartContractLinks(t *testing.T) {
 	t.Parallel()
 
@@ -237,19 +239,12 @@ func TestStartContractLinks(t *testing.T) {
 		{callKey{addrST, "bzzToken"}, "Staking.bzzToken()"},
 		{callKey{addrRD, "PostageContract"}, "Redistribution.PostageContract()"},
 		{callKey{addrRD, "Stakes"}, "Redistribution.Stakes()"},
-		{callKey{addrRD, "OracleContract"}, "Staking.OracleContract()"}, // the two oracle answers differ
-		{callKey{addrST, "OracleContract"}, "Staking.OracleContract()"},
 		{callKey{addrPO, "postageStamp"}, "PriceOracle.postageStamp()"},
 	} {
 		t.Run(tc.what+"@"+tc.key.to.Hex()[38:], func(t *testing.T) {
 			t.Parallel()
 			c := newChain(t)
 			c.answers[tc.key] = addrOther
-			if tc.key == (callKey{addrRD, "OracleContract"}) {
-				// the PriceOracle check 2 then scans addrOther: give it the code
-				c.code[addrOther] = c.code[addrPO]
-				c.answers[callKey{addrOther, "postageStamp"}] = addrPS
-			}
 			o := options(c, true)
 			_, err := chaincheck.Start(t.Context(), o)
 			rs := refusals(err)
