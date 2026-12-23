@@ -257,7 +257,9 @@ func TestFileABINamesLoad(t *testing.T) {
 
 // TestTestdataProfilesLoad loads every profile file in testdata, which
 // holds the examples the documentation shows, and checks the switch round
-// each one gives (#948).
+// each one gives (#948), or, for a file whose last entry starts at a
+// block, that block, its round length and a staking switch at the same
+// block (#1028).
 func TestTestdataProfilesLoad(t *testing.T) {
 	t.Parallel()
 
@@ -266,16 +268,21 @@ func TestTestdataProfilesLoad(t *testing.T) {
 		t.Fatalf("no testdata: %v", err)
 	}
 	switchAt := map[string]struct {
-		chain int64
-		round uint64
+		chain  int64
+		round  uint64
+		block  uint64
+		length uint64
 	}{
-		"versions-local.yaml":        {12345, 26},
-		"versions-gnosis.yaml":       {100, 329983},
-		"single-address-gnosis.yaml": {100, 329983},
-		"other-chain.yaml":           {4242, 0},
+		"versions-local.yaml":        {12345, 26, 0, 0},
+		"versions-gnosis.yaml":       {100, 329983, 0, 0},
+		"single-address-gnosis.yaml": {100, 329983, 0, 0},
+		"other-chain.yaml":           {4242, 0, 0, 0},
 		// written by scripts/localchain's profile_yaml; its unit test
 		// compares the output with this file
-		"localchain-switch.yaml": {12345, 26},
+		"localchain-switch.yaml": {12345, 26, 0, 0},
+		// written by scripts/localchain's set_profile_yaml (#1028); its
+		// unit test compares the output with this file
+		"localchain-set-block.yaml": {12345, 0, 7600, 380},
 	}
 	for _, f := range files {
 		res, _ := load(t, f, 1, chainprofile.Flags{})
@@ -290,8 +297,13 @@ func TestTestdataProfilesLoad(t *testing.T) {
 		}
 		cfg, _ := res.Profile.ChainConfig(want.chain)
 		last := cfg.RedistributionVersions[len(cfg.RedistributionVersions)-1]
-		if last.FromRound != want.round {
-			t.Errorf("%s: last version from round %d, want %d", f, last.FromRound, want.round)
+		if last.FromRound != want.round || last.FromBlock != want.block || last.RoundLength != want.length {
+			t.Errorf("%s: last version from round %d, block %d, length %d; want %d, %d, %d", f, last.FromRound, last.FromBlock, last.RoundLength, want.round, want.block, want.length)
+		}
+		if want.block != 0 {
+			if n := len(cfg.StakingVersions); n != 2 || cfg.StakingVersions[n-1].FromBlock != want.block {
+				t.Errorf("%s: staking versions %+v, want a second one from block %d", f, cfg.StakingVersions, want.block)
+			}
 		}
 	}
 	if _, err := os.Stat(filepath.Join("testdata", "versions-gnosis.yaml")); err == nil {

@@ -1571,5 +1571,702 @@ class RateTest(unittest.TestCase):
         self.assertIn("- one block per transaction up to block 60; after the last step back, from block 90: 2.000 s per block", text)
 
 
+# ---------------------------------------------------------------------------
+# The second contract set of the contract switch measurements (wasp #1028).
+
+@unittest.skipUnless(shutil.which("cast"), "Foundry's cast is not installed")
+class CastConstantsTest(unittest.TestCase):
+    """Every selector, role and event topic the second set uses, computed
+    again with cast."""
+
+    def cast(self, *args):
+        return subprocess.run(["cast", *args], capture_output=True, text=True, timeout=30).stdout.strip()
+
+    def test_selectors_roles_and_topics(self):
+        sigs = {
+            chainctl.SEL_STAKES: "Stakes()",
+            chainctl.SEL_POSTAGE_CONTRACT: "PostageContract()",
+            chainctl.SEL_ORACLE_CONTRACT: "OracleContract()",
+            chainctl.SEL_POSTAGE_STAMP: "postageStamp()",
+            chainctl.SEL_HAS_ROLE: "hasRole(bytes32,address)",
+            chainctl.SEL_GRANT_ROLE: "grantRole(bytes32,address)",
+            chainctl.SEL_PAUSE: "pause()",
+            chainctl.SEL_PAUSED: "paused()",
+            chainctl.SEL_COPY_BATCH_BULK: "copyBatchBulk((bytes32,address,uint8,uint8,bool,uint256)[])",
+            chainctl.SEL_BATCHES: "batches(bytes32)",
+            chainctl.SEL_REMAINING_BALANCE: "remainingBalance(bytes32)",
+        }
+        for sel, sig in sigs.items():
+            self.assertEqual(self.cast("sig", sig), sel, sig)
+        hashes = {
+            chainctl.ROLE_REDISTRIBUTOR: "REDISTRIBUTOR_ROLE",
+            chainctl.ROLE_PRICE_UPDATER: "PRICE_UPDATER_ROLE",
+            chainctl.ROLE_PRICE_ORACLE: "PRICE_ORACLE_ROLE",
+            chainctl.TOPIC_BATCH_CREATED: "BatchCreated(bytes32,uint256,uint256,address,uint8,uint8,bool)",
+            chainctl.TOPIC_COPY_BATCH_FAILED: "CopyBatchFailed(uint256,bytes32)",
+        }
+        for h, text in hashes.items():
+            self.assertEqual(self.cast("keccak", text), h, text)
+
+    def test_copy_batch_bulk_calldata(self):
+        batches = [("0x" + "ab" * 32, "0x" + "11" * 20, 20, 16, False, 123456789),
+                   ("0x" + "cd" * 32, "0x" + "22" * 20, 22, 17, True, 2**70)]
+        want = self.cast("calldata", "copyBatchBulk((bytes32,address,uint8,uint8,bool,uint256)[])",
+                         "[(" + "),(".join(f"{b},{o},{d},{k},{str(i).lower()},{r}" for b, o, d, k, i, r in batches) + ")]")
+        self.assertEqual(chainctl.encode_copy_batch_bulk(batches), want)
+
+
+@unittest.skipUnless(shutil.which("node"), "node is not installed")
+class ExportSetTest(unittest.TestCase):
+    """deploy-helpers.js export-set: the set's artifacts, and the bytecode
+    comparison with the image's build."""
+
+    def tree(self, codes):
+        d = tempfile.mkdtemp()
+        for name, rel in [("Redistribution", "Redistribution.sol/Redistribution.json"), ("PriceOracle", "PriceOracle.sol/PriceOracle.json"),
+                          ("StakeRegistry", "Staking.sol/StakeRegistry.json"), ("PostageStamp", "PostageStamp.sol/PostageStamp.json")]:
+            os.makedirs(os.path.dirname(os.path.join(d, "src", rel)), exist_ok=True)
+            with open(os.path.join(d, "src", rel), "w") as f:
+                json.dump({"abi": [{"name": name}], "bytecode": "0x60" + codes[name], "deployedBytecode": "0x" + codes[name]}, f)
+        return d
+
+    def test_export_and_compare(self):
+        same = {"Redistribution": "01", "PriceOracle": "02", "StakeRegistry": "03", "PostageStamp": "04"}
+        new = self.tree(dict(same, PriceOracle="22", Redistribution="11"))
+        out = os.path.join(tempfile.mkdtemp(), "set")
+        here = os.path.dirname(os.path.abspath(__file__))
+        p = subprocess.run(["node", os.path.join(here, "deploy-helpers.js"), "export-set", new, self.tree(same), out],
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.stdout.splitlines(), ["set_same_bytecode_as_image_PriceOracle false",
+                                                 "set_same_bytecode_as_image_StakeRegistry true",
+                                                 "set_same_bytecode_as_image_PostageStamp true"])
+        with open(os.path.join(out, "Redistribution.json")) as f:
+            self.assertEqual(json.load(f), {"abi": [{"name": "Redistribution"}], "bytecode": "0x6011"})
+        self.assertEqual(sorted(os.listdir(out)), ["PostageStamp.json", "PriceOracle.json", "Redistribution.json", "StakeRegistry.json"])
+
+
+class DeployOptionsTest(unittest.TestCase):
+    """deploy.sh refuses a bad second-set option before it starts docker."""
+
+    def test_refusals(self):
+        here = os.path.dirname(os.path.abspath(__file__))
+        for env, want in [({"LC_SECOND_STAKING": "2"}, "must be 1 or unset"), ({"LC_SECOND_POSTAGE": "yes"}, "must be 1 or unset"),
+                          ({"LC_SECOND_ROUND_LENGTH": "x"}, "must be a number"), ({"LC_SECOND_ROUND_LENGTH": "152"}, "not the run's 152"),
+                          ({"LC_SECOND_ROUND_LENGTH": "20"}, "32..65535")]:
+            out = tempfile.mkdtemp()
+            p = subprocess.run(["bash", os.path.join(here, "deploy.sh"), "152", "dry", out], capture_output=True, text=True,
+                               env=dict(os.environ, PATH="/usr/bin:/bin", **env), timeout=30)
+            self.assertEqual(p.returncode, 2, (env, p.stderr))
+            self.assertIn(want, p.stderr)
+
+
+class SetPlanTest(unittest.TestCase):
+    """Which contracts the second set deploys, with which constructor links,
+    roles and read-back checks, for each option alone and together."""
+
+    def deploys(self, steps):
+        return {s[1]: (s[2], s[3]) for s in steps if s[0] == "deploy"}
+
+    def grants(self, steps):
+        return {(s[1], s[2], s[3]) for s in steps if s[0] == "grant"}
+
+    def links(self, steps):
+        return {(s[1], s[2], s[3]) for s in steps if s[0] == "link"}
+
+    def test_staking(self):
+        steps, warning = chainctl.set_plan(True, False, None, 152)
+        self.assertEqual(self.deploys(steps), {
+            "staking_2": ("StakeRegistry", [("addr", "bzzToken"), ("uint", 4242), ("addr", "priceOracle")]),
+            "redistribution_2": ("Redistribution", [("addr", "staking_2"), ("addr", "postageStamp"), ("addr", "priceOracle")]),
+        })
+        self.assertEqual(self.grants(steps), {
+            ("priceOracle", chainctl.ROLE_PRICE_UPDATER, "redistribution_2"),
+            ("staking_2", chainctl.ROLE_REDISTRIBUTOR, "redistribution_2"),
+            ("postageStamp", chainctl.ROLE_REDISTRIBUTOR, "redistribution_2"),
+        })
+        self.assertIn(("staking_2", chainctl.SEL_ORACLE_CONTRACT, "priceOracle"), self.links(steps))
+        self.assertIn(("call", "redistribution_2", chainctl.SEL_SET_SAMPLE_MAX + chainctl.word(chainctl.MAX_UINT)), steps)
+        self.assertEqual(warning, "")
+        # the deploys come before the contracts that link to them
+        order = [s[1] for s in steps if s[0] == "deploy"]
+        self.assertEqual(order, ["staking_2", "redistribution_2"])
+
+    def test_round_length(self):
+        steps, warning = chainctl.set_plan(False, False, 380, 152)
+        self.assertEqual(self.deploys(steps), {
+            "priceOracle_2": ("PriceOracle", [("addr", "postageStamp")]),
+            "redistribution_2": ("Redistribution", [("addr", "staking"), ("addr", "postageStamp"), ("addr", "priceOracle_2")]),
+        })
+        self.assertIn(("postageStamp", chainctl.ROLE_PRICE_ORACLE, "priceOracle_2"), self.grants(steps))
+        self.assertIn(("priceOracle_2", chainctl.ROLE_PRICE_UPDATER, "redistribution_2"), self.grants(steps))
+        # the first staking keeps the first oracle; wasp does not play that
+        self.assertIn(("staking", chainctl.SEL_ORACLE_CONTRACT, "priceOracle"), self.links(steps))
+        self.assertIn("LC_SECOND_STAKING=1", warning)
+
+    def test_staking_and_round_length(self):
+        steps, warning = chainctl.set_plan(True, False, 76, 152)
+        d = self.deploys(steps)
+        self.assertEqual(d["staking_2"], ("StakeRegistry", [("addr", "bzzToken"), ("uint", 4242), ("addr", "priceOracle_2")]))
+        self.assertEqual(d["redistribution_2"][1], [("addr", "staking_2"), ("addr", "postageStamp"), ("addr", "priceOracle_2")])
+        self.assertEqual([s[1] for s in steps if s[0] == "deploy"], ["priceOracle_2", "staking_2", "redistribution_2"])
+        self.assertIn(("staking_2", chainctl.SEL_ORACLE_CONTRACT, "priceOracle_2"), self.links(steps))
+        self.assertEqual(warning, "")
+
+    def test_postage(self):
+        steps, warning = chainctl.set_plan(False, True, None, 152)
+        d = self.deploys(steps)
+        self.assertEqual(d["postageStamp_2"], ("PostageStamp", [("addr", "bzzToken"), ("uint", 16)]))
+        self.assertEqual(d["priceOracle_2"], ("PriceOracle", [("addr", "postageStamp_2")]))
+        self.assertEqual(d["redistribution_2"][1], [("addr", "staking"), ("addr", "postageStamp_2"), ("addr", "priceOracle_2")])
+        self.assertEqual(self.grants(steps), {
+            ("priceOracle_2", chainctl.ROLE_PRICE_UPDATER, "redistribution_2"),
+            ("staking", chainctl.ROLE_REDISTRIBUTOR, "redistribution_2"),
+            ("postageStamp_2", chainctl.ROLE_REDISTRIBUTOR, "redistribution_2"),
+            ("postageStamp_2", chainctl.ROLE_PRICE_ORACLE, "priceOracle_2"),
+            # copyBatchBulk needs the postage stamp to be its own admin
+            ("postageStamp_2", chainctl.ROLE_ADMIN, "postageStamp_2"),
+        })
+        self.assertEqual(self.links(steps), {
+            ("redistribution_2", chainctl.SEL_STAKES, "staking"),
+            ("redistribution_2", chainctl.SEL_POSTAGE_CONTRACT, "postageStamp_2"),
+            ("redistribution_2", chainctl.SEL_ORACLE_CONTRACT, "priceOracle_2"),
+            ("priceOracle_2", chainctl.SEL_POSTAGE_STAMP, "postageStamp_2"),
+            ("staking", chainctl.SEL_ORACLE_CONTRACT, "priceOracle"),
+        })
+        self.assertNotEqual(warning, "")
+
+    def test_refusals(self):
+        with self.assertRaises(ValueError):
+            chainctl.set_plan(False, False, None, 152)
+        with self.assertRaises(ValueError):
+            chainctl.set_plan(True, False, 152, 152)
+
+
+SET_FIRST = {"contracts": {
+    "bzzToken": {"address": "0x1000000000000000000000000000000000000004", "block": 5},
+    "postageStamp": {"address": "0x1000000000000000000000000000000000000001", "block": 7},
+    "priceOracle": {"address": "0x1000000000000000000000000000000000000006", "block": 8},
+    "staking": {"address": "0x1000000000000000000000000000000000000003", "block": 8},
+    "redistribution": {"address": "0x1000000000000000000000000000000000000002", "block": 9},
+}}
+DEPLOYER = "0x" + "cc" * 20
+# the first bytes of each fake artifact's creation code name its contract
+SET_MARKERS = {"a001": "Redistribution", "a002": "PriceOracle", "a003": "StakeRegistry", "a004": "PostageStamp"}
+
+
+class SetChain(BaseHTTPRequestHandler):
+    """A chain for the second set: it deploys the fake artifacts (their
+    constructor arguments are kept), grants roles, pauses, copies batches
+    and answers the getters from what it was sent. `wrong` makes one getter
+    answer another address; `fail_copy` makes copyBatchBulk fail every
+    batch, as v0.9.4 does when the postage stamp is not its own admin."""
+    protocol_version = "HTTP/1.1"
+
+    @classmethod
+    def reset(cls):
+        f = SET_FIRST["contracts"]
+        cls.contracts = {
+            f["staking"]["address"]: ("StakeRegistry", [f["bzzToken"]["address"], 4242, f["priceOracle"]["address"]]),
+            f["priceOracle"]["address"]: ("PriceOracle", [f["postageStamp"]["address"]]),
+            f["postageStamp"]["address"]: ("PostageStamp", [f["bzzToken"]["address"], 16]),
+        }
+        cls.roles, cls.paused, cls.sent, cls.head, cls.receipts = set(), set(), [], 100, {}
+        cls.wrong, cls.fail_copy = None, False
+        # batches on the first postage stamp: id -> (owner, depth, bucket, immutable, remaining)
+        cls.batches = {}
+        cls.order = []
+
+    def log_message(self, *a):
+        pass
+
+    def answer(self, rid, res):
+        body = json.dumps({"jsonrpc": "2.0", "id": rid, "result": res}).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        m, p, cls = req["method"], req.get("params") or [], SetChain
+        res = None
+        if m == "eth_sendTransaction":
+            tx = p[0]
+            cls.sent.append(tx)
+            cls.head += 1
+            h = "0x" + format(cls.head, "064x")
+            rc = {"status": "0x1", "blockNumber": hex(cls.head), "logs": []}
+            data = tx["data"][2:]
+            if "to" not in tx:
+                addr = "0x" + format(0x2000 + cls.head, "040x")
+                words = [data[4 + i:4 + i + 64] for i in range(0, len(data) - 4, 64)]
+                kind = SET_MARKERS[data[:4]]
+                args = [int(w, 16) if kind == "PostageStamp" and i == 1 or kind == "StakeRegistry" and i == 1 else "0x" + w[-40:] for i, w in enumerate(words)]
+                cls.contracts[addr] = (kind, args)
+                rc["contractAddress"] = addr
+            else:
+                to, sel = tx["to"].lower(), "0x" + data[:8]
+                w = [data[8 + i:8 + i + 64] for i in range(0, len(data) - 8, 64)]
+                if sel == chainctl.SEL_GRANT_ROLE:
+                    cls.roles.add((to, "0x" + w[0], "0x" + w[1][-40:]))
+                elif sel == chainctl.SEL_PAUSE:
+                    cls.paused.add(to)
+                elif sel == chainctl.SEL_COPY_BATCH_BULK:
+                    n = int(w[1], 16)
+                    for i in range(n):
+                        bid = "0x" + w[2 + 6 * i]
+                        if cls.fail_copy:
+                            rc["logs"].append({"address": to, "topics": [chainctl.TOPIC_COPY_BATCH_FAILED], "data": "0x" + chainctl.word(i) + w[2 + 6 * i]})
+                        else:
+                            rc["logs"].append({"address": to, "topics": [chainctl.TOPIC_BATCH_CREATED, bid], "data": "0x"})
+            cls.receipts[h] = rc
+            res = h
+        elif m == "eth_getTransactionReceipt":
+            res = cls.receipts.get(p[0])
+        elif m == "eth_getLogs":
+            res = [{"blockNumber": hex(20 + i), "logIndex": "0x0", "topics": [chainctl.TOPIC_BATCH_CREATED, bid]} for i, bid in enumerate(cls.order)]
+            res.reverse()  # the order of the answer must not matter
+        elif m == "eth_call":
+            to, data = p[0]["to"].lower(), p[0]["data"]
+            sel, w = data[:10], [data[10 + i:10 + i + 64] for i in range(0, len(data) - 10, 64)]
+            kind, args = cls.contracts.get(to, ("", []))
+            getters = {("Redistribution", chainctl.SEL_STAKES): 0, ("Redistribution", chainctl.SEL_POSTAGE_CONTRACT): 1,
+                       ("Redistribution", chainctl.SEL_ORACLE_CONTRACT): 2, ("StakeRegistry", chainctl.SEL_ORACLE_CONTRACT): 2,
+                       ("PriceOracle", chainctl.SEL_POSTAGE_STAMP): 0}
+            if (kind, sel) in getters:
+                a = args[getters[(kind, sel)]]
+                if cls.wrong == (kind, sel):
+                    a = "0x" + "99" * 20
+                res = "0x" + chainctl.word(a)
+            elif sel == chainctl.SEL_HAS_ROLE:
+                res = "0x" + chainctl.word(1 if (to, "0x" + w[0], "0x" + w[1][-40:]) in cls.roles else 0)
+            elif sel == chainctl.SEL_PAUSED:
+                res = "0x" + chainctl.word(1 if to in cls.paused else 0)
+            elif sel == chainctl.SEL_BATCHES:
+                o, d, k, imm, _ = cls.batches.get("0x" + w[0], ("0x" + "00" * 20, 0, 0, False, 0))
+                res = "0x" + chainctl.word(o) + chainctl.word(d) + chainctl.word(k) + chainctl.word(1 if imm else 0) + chainctl.word(5) + chainctl.word(6)
+            elif sel == chainctl.SEL_REMAINING_BALANCE:
+                res = "0x" + chainctl.word(cls.batches["0x" + w[0]][4])
+            else:
+                res = "0x"
+        self.answer(req["id"], res)
+
+
+def set_outdir(deployed=None):
+    """A contracts directory with deployed.json, deployer.txt and a fake
+    artifact for each set contract."""
+    d = tempfile.mkdtemp()
+    os.makedirs(os.path.join(d, "set"))
+    with open(os.path.join(d, "deployed.json"), "w") as f:
+        json.dump(deployed or SET_FIRST, f)
+    with open(os.path.join(d, "deployer.txt"), "w") as f:
+        f.write(DEPLOYER + "\n")
+    for marker, name in SET_MARKERS.items():
+        with open(os.path.join(d, "set", name + ".json"), "w") as f:
+            json.dump({"abi": [], "bytecode": "0x" + marker}, f)
+    return d
+
+
+class DeploySetTest(unittest.TestCase):
+    """chainctl deploy-set against SetChain: what is sent, what deployed.json
+    and set.txt get, and that a wrong link or a missing role stops it."""
+
+    def setUp(self):
+        SetChain.reset()
+        self.srv = serve(SetChain)
+        self.url = f"http://127.0.0.1:{self.srv.server_address[1]}"
+
+    def tearDown(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+
+    def test_staking_and_round_length(self):
+        out = set_outdir()
+        chainctl.deploy_set(self.url, out, True, False, 380, 152)
+        with open(os.path.join(out, "deployed.json")) as f:
+            c = json.load(f)["contracts"]
+        for name in ("priceOracle_2", "staking_2", "redistribution_2"):
+            self.assertIn(name, c)
+        self.assertEqual(c["redistribution_2"]["round_length"], 380)
+        self.assertEqual(c["priceOracle_2"]["round_length"], 380)
+        self.assertNotIn("round_length", c["staking_2"])
+        # the first contracts are untouched
+        self.assertEqual(c["staking"], SET_FIRST["contracts"]["staking"])
+        # constructor links as deployed
+        kind, args = SetChain.contracts[c["redistribution_2"]["address"]]
+        self.assertEqual((kind, args), ("Redistribution", [c["staking_2"]["address"], c["postageStamp"]["address"], c["priceOracle_2"]["address"]]))
+        self.assertEqual(SetChain.contracts[c["staking_2"]["address"]][1], [c["bzzToken"]["address"], 4242, c["priceOracle_2"]["address"]])
+        # every transaction from the deployer
+        self.assertEqual({t["from"] for t in SetChain.sent}, {DEPLOYER})
+        r2 = c["redistribution_2"]["address"]
+        self.assertIn((c["postageStamp"]["address"], chainctl.ROLE_PRICE_ORACLE, c["priceOracle_2"]["address"]), SetChain.roles)
+        self.assertIn((c["staking_2"]["address"], chainctl.ROLE_REDISTRIBUTOR, r2), SetChain.roles)
+        self.assertIn({"to": r2, "data": chainctl.SEL_SET_SAMPLE_MAX + chainctl.word(chainctl.MAX_UINT), "from": DEPLOYER}, SetChain.sent)
+        with open(os.path.join(out, "set.txt")) as f:
+            text = f.read()
+        self.assertIn(f"redistribution_2 {r2} block", text)
+        self.assertIn(f"link staking_2 {chainctl.SEL_ORACLE_CONTRACT} = priceOracle_2", text)
+        self.assertNotIn("warning", text)
+
+    def test_round_length_alone_is_written_with_the_warning(self):
+        out = set_outdir()
+        chainctl.deploy_set(self.url, out, False, False, 76, 152)
+        with open(os.path.join(out, "set.txt")) as f:
+            self.assertIn("warning the set's staking contract is the first one", f.read())
+
+    def test_postage(self):
+        out = set_outdir()
+        chainctl.deploy_set(self.url, out, False, True, None, 152)
+        with open(os.path.join(out, "deployed.json")) as f:
+            c = json.load(f)["contracts"]
+        p2 = c["postageStamp_2"]["address"]
+        self.assertEqual(SetChain.contracts[p2], ("PostageStamp", [c["bzzToken"]["address"], 16]))
+        self.assertIn((p2, chainctl.ROLE_ADMIN, p2), SetChain.roles)
+        self.assertEqual(c["priceOracle_2"]["round_length"], 152)
+
+    def test_a_wrong_link_stops_it(self):
+        SetChain.wrong = ("Redistribution", chainctl.SEL_POSTAGE_CONTRACT)
+        with self.assertRaises(SystemExit) as e:
+            chainctl.deploy_set(self.url, set_outdir(), False, True, None, 152)
+        self.assertIn("link redistribution_2", str(e.exception))
+
+    def test_a_role_that_is_not_there_stops_it(self):
+        orig = SetChain.do_POST
+
+        def no_grant(handler):
+            # a grantRole the chain ignores
+            n = int(handler.headers["Content-Length"])
+            raw = handler.rfile.read(n)
+            req = json.loads(raw)
+            if req["method"] == "eth_sendTransaction" and req["params"][0].get("data", "").startswith(chainctl.SEL_GRANT_ROLE):
+                req["params"][0]["data"] = "0x00000000"
+            body = json.dumps(req).encode()
+            handler.headers.replace_header("Content-Length", str(len(body)))
+            import io
+            handler.rfile = io.BytesIO(body)
+            orig(handler)
+        SetChain.do_POST = no_grant
+        try:
+            with self.assertRaises(SystemExit) as e:
+                chainctl.deploy_set(self.url, set_outdir(), True, False, None, 152)
+        finally:
+            SetChain.do_POST = orig
+        self.assertIn("not granted", str(e.exception))
+
+
+def set_run(url_port=None, extra=None):
+    """A run directory whose deployed.json has the first contracts and the
+    given second-set entries."""
+    d = make_run()
+    dep = {"contracts": dict(SET_FIRST["contracts"], **(extra or {}))}
+    with open(os.path.join(d, "contracts", "deployed.json"), "w") as f:
+        json.dump(dep, f)
+    with open(os.path.join(d, "contracts", "deployer.txt"), "w") as f:
+        f.write(DEPLOYER + "\n")
+    return d
+
+
+class PauseTest(unittest.TestCase):
+    def setUp(self):
+        SetChain.reset()
+        self.srv = serve(SetChain)
+        self.url = f"http://127.0.0.1:{self.srv.server_address[1]}"
+
+    def tearDown(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+
+    def test_spec_names_reach_the_first_contracts(self):
+        d = set_run()
+        chainctl.pause(self.url, d, "staking_1")
+        chainctl.pause(self.url, d, "postage_1")
+        self.assertEqual(SetChain.paused, {SET_FIRST["contracts"]["staking"]["address"], SET_FIRST["contracts"]["postageStamp"]["address"]})
+        self.assertEqual([(t["to"], t["data"], t["from"]) for t in SetChain.sent],
+                         [(SET_FIRST["contracts"]["staking"]["address"], chainctl.SEL_PAUSE, DEPLOYER),
+                          (SET_FIRST["contracts"]["postageStamp"]["address"], chainctl.SEL_PAUSE, DEPLOYER)])
+
+    def test_unknown_or_not_paused(self):
+        with self.assertRaises(SystemExit):
+            chainctl.pause(self.url, set_run(), "staking_2")  # no second set
+        with self.assertRaises(SystemExit):
+            chainctl.pause(self.url, set_run(), "deployer")
+        orig = SetChain.paused
+        SetChain.paused = type("NeverPaused", (set,), {"add": lambda self, x: None})()
+        try:
+            with self.assertRaises(SystemExit) as e:
+                chainctl.pause(self.url, set_run(), "staking_1")
+        finally:
+            SetChain.paused = orig
+        self.assertIn("does not report paused", str(e.exception))
+
+
+P2 = {"postageStamp_2": {"address": "0x1000000000000000000000000000000000000007", "block": 30}}
+B = ["0x" + c * 64 for c in "abcd"]
+
+
+class CopyBatchesTest(unittest.TestCase):
+    def setUp(self):
+        SetChain.reset()
+        SetChain.order = list(B)
+        SetChain.batches = {
+            B[0]: (NODE, 20, 16, False, 1000),
+            B[1]: (NODE, 22, 17, True, 2000),
+            B[2]: ("0x" + "00" * 20, 0, 0, False, 0),  # no longer on the first postage stamp
+            B[3]: (NODE, 18, 16, False, 4000),
+        }
+        self.srv = serve(SetChain)
+        self.url = f"http://127.0.0.1:{self.srv.server_address[1]}"
+
+    def tearDown(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+
+    def test_options(self):
+        self.assertEqual(chainctl.parse_copy_args([]), (set(), {}))
+        self.assertEqual(chainctl.parse_copy_args(["--except", "1,3", "--balance", "0=77", "--balance", "2=5"]), ({1, 3}, {0: 77, 2: 5}))
+        for bad in (["--except"], ["--except", "x"], ["--balance", "1"], ["--balance", "1=0"], ["--other"],
+                    ["--except", "1", "--balance", "1=5"], ["--except", "-1"]):
+            with self.assertRaises(ValueError, msg=bad):
+                chainctl.parse_copy_args(bad)
+
+    def test_import_list(self):
+        p1 = SET_FIRST["contracts"]["postageStamp"]["address"]
+        ids = chainctl.batch_ids(self.url, p1, 7)
+        self.assertEqual(ids, B)
+        todo, left = chainctl.import_list(self.url, p1, ids, {3}, {1: 99})
+        self.assertEqual(todo, [(0, B[0], NODE, 20, 16, False, 1000), (1, B[1], NODE, 22, 17, True, 99)])
+        self.assertEqual([(i, why) for i, _, why in left], [(2, "not on the first postage stamp any more"), (3, "left out")])
+        with self.assertRaises(ValueError):
+            chainctl.import_list(self.url, p1, ids, {4}, {})
+        with self.assertRaises(ValueError):
+            chainctl.import_list(self.url, p1, ids, set(), {7: 1})
+
+    def test_copy_funds_and_copies(self):
+        d = set_run(extra=P2)
+        chainctl.copy_batches(self.url, d, ["--except", "0", "--balance", "3=5000"])
+        bzz, p2 = SET_FIRST["contracts"]["bzzToken"]["address"], P2["postageStamp_2"]["address"]
+        fund, bulk = SetChain.sent
+        # 2000 * 2^22 + 5000 * 2^18 BZZ units, to postageStamp_2
+        self.assertEqual((fund["to"], fund["data"]), (bzz, chainctl.SEL_TRANSFER + chainctl.word(p2) + chainctl.word(2000 * 2**22 + 5000 * 2**18)))
+        self.assertEqual(bulk["to"], p2)
+        self.assertEqual(bulk["data"], chainctl.encode_copy_batch_bulk([(B[1], NODE, 22, 17, True, 2000), (B[3], NODE, 18, 16, False, 5000)]))
+
+    def test_failed_copies_stop_it(self):
+        SetChain.fail_copy = True
+        with self.assertRaises(SystemExit) as e:
+            chainctl.copy_batches(self.url, set_run(extra=P2), [])
+        self.assertIn("CopyBatchFailed", str(e.exception))
+
+    def test_without_the_second_postage_stamp(self):
+        with self.assertRaises(SystemExit):
+            chainctl.copy_batches(self.url, set_run(), [])
+
+
+SET_DEPLOYED = {"contracts": dict(SWITCH_DEPLOYED["contracts"], **{
+    "redistribution_2": {"address": "0x1000000000000000000000000000000000000008", "block": 14, "round_length": 380},
+    "staking_2": {"address": "0x1000000000000000000000000000000000000009", "block": 13},
+    "priceOracle_2": {"address": "0x100000000000000000000000000000000000000a", "block": 12, "round_length": 380},
+})}
+GO_SET_TESTDATA = os.path.join(os.path.dirname(GO_TESTDATA), "localchain-set-block.yaml")
+
+
+class SetProfileTest(unittest.TestCase):
+    """The chain profile of a switch to the second set (wasp #1028).
+    pkg/chainprofile loads localchain-set-block.yaml in
+    TestTestdataProfilesLoad, so the harness writes what the node loads."""
+
+    def same_length(self):
+        c = json.loads(json.dumps(SET_DEPLOYED))
+        for k in ("redistribution_2", "priceOracle_2"):
+            c["contracts"][k]["round_length"] = 152
+        return c
+
+    def test_matches_the_file_the_go_test_loads(self):
+        with open(GO_SET_TESTDATA) as f:
+            self.assertEqual(chainctl.set_profile_yaml(SET_DEPLOYED, 1.0, 152, switch_block=7600), f.read())
+
+    def test_block_switch_with_staking(self):
+        text = chainctl.set_profile_yaml(SET_DEPLOYED, 1.0, 152, switch_block=7600)
+        self.assertIn('      - address: "0x1000000000000000000000000000000000000008"\n        abi: v0.9.5\n        from-block: 7600\n        round-length: 380\n', text)
+        self.assertIn('      - address: "0x1000000000000000000000000000000000000009"\n        abi: v0.9.4\n        from-block: 7600\n        round-length: 380\n', text)
+        self.assertIn("  blocks-per-round: 152\n", text)
+        self.assertNotIn("postage versions", text)
+
+    def test_round_switch_and_shorter_length(self):
+        text = chainctl.set_profile_yaml(self.same_length(), 2.0, 152, switch_round=40)
+        self.assertEqual(text.count("        from-round: 40\n"), 2)
+        self.assertNotIn("from-block", text)
+        self.assertNotIn("cancel-at-remaining-blocks", text)
+        # the reveal guard fits the shorter length, here the second one
+        c = json.loads(json.dumps(SET_DEPLOYED))
+        c["contracts"]["redistribution_2"]["round_length"] = 76
+        self.assertIn("cancel-at-remaining-blocks: 10\n", chainctl.set_profile_yaml(c, 1.0, 152, switch_block=152 * 10))
+        # without staking_2 the staking contract stays a single address
+        del c["contracts"]["staking_2"]
+        text = chainctl.set_profile_yaml(c, 1.0, 152, switch_block=1520)
+        self.assertIn('  staking:\n    address: "0x1000000000000000000000000000000000000003"\n', text)
+        # a postage stamp the file cannot list yet is named in a comment
+        c["contracts"]["postageStamp_2"] = {"address": "0x" + "77" * 20, "block": 15}
+        self.assertIn("# postageStamp_2 is not listed: postage versions need wasp #1027.\n", chainctl.set_profile_yaml(c, 1.0, 152, switch_block=1520))
+
+    def test_refusals(self):
+        for dep, kw in [
+            (SWITCH_DEPLOYED, {"switch_round": 5}),  # no second set
+            (SET_DEPLOYED, {"switch_round": 5}),  # another length needs a block
+            (SET_DEPLOYED, {"switch_block": 7448}),  # a multiple of 152, not of 380
+            (SET_DEPLOYED, {"switch_block": 7980}),  # a multiple of 380, not of 152
+            (SET_DEPLOYED, {}),
+            (SET_DEPLOYED, {"switch_round": 5, "switch_block": 7600}),
+            (self.same_length(), {"switch_round": 0}),
+        ]:
+            with self.assertRaises(ValueError, msg=kw):
+                chainctl.set_profile_yaml(dep, 1.0, 152, **kw)
+
+
+class SwitchBlockCommandTest(unittest.TestCase):
+    """localchain.sh switch-block and switch-round with a second set,
+    fault logsdelay, and the pause and copy-batches commands."""
+
+    def setUp(self):
+        self.run_dir = make_run()
+        with open(os.path.join(self.run_dir, "contracts", "deployed.json"), "w") as f:
+            json.dump(SET_DEPLOYED, f)
+        with open(os.path.join(self.run_dir, "run.json"), "w") as f:
+            json.dump({"round_length": 152, "block_time": 1, "switch_round": 9}, f)
+        self.nd = os.path.join(self.run_dir, "nodes", "n1")
+        with open(os.path.join(self.nd, "bee.yaml"), "w") as f:
+            f.write("api-addr: x\n")
+        os.makedirs(os.path.join(self.run_dir, "proxy"))
+        self.vars = {"LC_RUN": self.run_dir, "LC_PORT": str(free_port()), "LC_NODES": "1", "PYTHONDONTWRITEBYTECODE": "1"}
+
+    def read(self, name):
+        with open(os.path.join(self.nd, name)) as f:
+            return f.read()
+
+    def run_json(self):
+        with open(os.path.join(self.run_dir, "run.json")) as f:
+            return json.load(f)
+
+    def test_switch_block(self):
+        r = sh(self.vars, "switch-block", "7600")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.read("chain-profile.yaml"), chainctl.set_profile_yaml(SET_DEPLOYED, 1.0, 152, switch_block=7600))
+        self.assertIn("chain-profile: " + os.path.join(self.nd, "chain-profile.yaml") + "\n", self.read("bee.yaml"))
+        m = self.run_json()
+        self.assertEqual(m["switch_block"], 7600)
+        self.assertNotIn("switch_round", m)
+        with open(os.path.join(self.run_dir, "faults.log")) as f:
+            self.assertIn("switch block 7600 written", f.read())
+        # a block that does not fit both lengths is refused
+        self.assertNotEqual(sh(self.vars, "switch-block", "7448").returncode, 0)
+        self.assertNotEqual(sh(self.vars, "switch-block", "x").returncode, 0)
+        # switch-round needs the same length; with it, the set's profile
+        self.assertNotEqual(sh(self.vars, "switch-round", "40").returncode, 0)
+
+    def test_switch_round_to_a_set_of_the_same_length(self):
+        dep = json.loads(json.dumps(SET_DEPLOYED))
+        for k in ("redistribution_2", "priceOracle_2"):
+            dep["contracts"][k]["round_length"] = 152
+        with open(os.path.join(self.run_dir, "contracts", "deployed.json"), "w") as f:
+            json.dump(dep, f)
+        r = sh(dict(self.vars, LC_SWITCH_BLOCK="7600"), "switch-round", "40")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.read("chain-profile.yaml"), chainctl.set_profile_yaml(dep, 1.0, 152, switch_round=40))
+        self.assertNotIn("switch_block", self.run_json())
+
+    def test_logsdelay(self):
+        r = sh(self.vars, "fault", "logsdelay", "n1", "12")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with open(os.path.join(self.run_dir, "proxy", "n1.json")) as f:
+            self.assertEqual(json.load(f), {"mode": "logs-delay", "delay": 12})
+        for bad in ("50", "x", ""):
+            self.assertNotEqual(sh(self.vars, "fault", "logsdelay", "n1", bad).returncode, 0, bad)
+
+    def test_pause_and_copy_batches_reach_chainctl(self):
+        SetChain.reset()
+        srv = serve(SetChain)
+        try:
+            with open(os.path.join(self.run_dir, "contracts", "deployed.json"), "w") as f:
+                json.dump({"contracts": dict(SET_FIRST["contracts"])}, f)
+            with open(os.path.join(self.run_dir, "run.json"), "w") as f:
+                json.dump({"round_length": 152, "block_time": 1, "port": srv.server_address[1], "nodes": 1}, f)
+            r = sh(self.vars, "pause", "postage_1")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(SetChain.paused, {SET_FIRST["contracts"]["postageStamp"]["address"]})
+            r = sh(self.vars, "pause")
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("pause NAME: staking_1, postage_1", r.stderr)
+            # no postageStamp_2 in this run
+            r = sh(self.vars, "copy-batches", "--except", "1")
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("LC_SECOND_POSTAGE", r.stderr)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        with open(os.path.join(self.run_dir, "faults.log")) as f:
+            self.assertIn("paused postage_1", f.read())
+
+
+class LogsDelayTest(ProxyTest):
+    """The logs-delay proxy mode (wasp #1028, M9): only eth_getLogs waits."""
+
+    def test_only_get_logs_waits(self):
+        self.set_mode({"mode": "logs-delay", "delay": 1.5})
+        t = time.time()
+        self.assertEqual(self.call("eth_blockNumber")["result"], hex(500))
+        self.assertEqual(self.call("eth_call")["result"], "0x01")
+        self.assertLess(time.time() - t, 1)
+        FakeChain.calls.clear()
+        t = time.time()
+        self.call("eth_getLogs")
+        self.assertGreaterEqual(time.time() - t, 1.5)
+        # forwarded once, complete
+        self.assertEqual([c["method"] for c in FakeChain.calls], ["eth_getLogs"])
+        with open(os.path.join(self.tmp, "log")) as f:
+            self.assertIn("delayed eth_getLogs 1.5s", f.read())
+
+
+class TwoContractScanTest(unittest.TestCase):
+    """txscan reads every Redistribution of deployed.json, each with its
+    own round length, and the report names the later ones (wasp #1028)."""
+
+    class Chain(FakeLotteryChain):
+        # the reveal and the claim go to redistribution_2
+        TO = dict(FakeLotteryChain.TO, **{"0xc2": "0x" + "ab" * 20, "0xc3": "0x" + "ab" * 20})
+        LOGS = {"0xc2": [{"address": "0x" + "ab" * 20, "topics": [chainctl.TOPIC_REVEALED],
+                          "data": "0x" + chainctl.word(1) + "11" * 32 + chainctl.word(5) + chainctl.word(6) + "ef" * 32 + chainctl.word(4)}]}
+
+    def test_scan_and_report(self):
+        srv = serve(self.Chain)
+        try:
+            d = make_run()
+            with open(os.path.join(d, "contracts", "deployed.json")) as f:
+                dep = json.load(f)
+            dep["contracts"]["redistribution_2"] = {"address": "0x" + "ab" * 20, "block": 1, "round_length": 38}
+            with open(os.path.join(d, "contracts", "deployed.json"), "w") as f:
+                json.dump(dep, f)
+            chainctl.txscan(f"http://127.0.0.1:{srv.server_address[1]}", d, 76)
+            rows = collect.read_tsv(os.path.join(d, "txs.tsv"))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        got = [(r["block"], r["round"], r["phase_block"], r["phase"], r["kind"], r["node"], r["contract"], r["hash"]) for r in rows]
+        self.assertEqual(got, [
+            ("80", "1", "4", "commit", "commit", "n1", "redistribution", ""),
+            # 100 // 38 = 2, 100 % 38 = 24: claim phase of a 38-block round
+            ("100", "2", "24", "claim", "reveal", "n1", "redistribution_2", "0x" + "ef" * 32),
+            ("152", "4", "0", "commit", "claim", "n1", "redistribution_2", ""),
+            ("152", "2", "0", "commit", "commit", "other", "redistribution", ""),
+        ])
+        out = collect.build_rows(76, {}, rows, collect.Heads([]), [], {})
+        cells = out
+        self.assertIn("@redistribution_2", cells[("n1", 2)]["reveal"])
+        self.assertNotIn("@", cells[("n1", 1)]["commit"])
+        text = collect.summarise({"run": "t"}, out, ["n1"], rows, [])
+        self.assertIn("- lottery transactions per contract: redistribution 2, redistribution_2 2", text)
+        self.assertIn("claim by n1 on redistribution_2, NotClaimPhase", text)
+
+
 if __name__ == "__main__":
     unittest.main()
