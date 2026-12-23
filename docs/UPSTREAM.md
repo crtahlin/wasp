@@ -38,7 +38,12 @@ and the history, last revised 2026-10-07, against the upstream base
 `v2.8.2`. Re-checked on 2026-10-15 for the sync of Bee v2.8.3: four rows
 (#91, #92, #541, #578) note what that release changed. Bee v2.8.3 makes
 the same fix as #578; whether that issue keeps its label is for the
-operator to decide, and the label is unchanged here. Three issues (#73, #76, #430) were closed not planned. Wasp issue
+operator to decide, and the label is unchanged here. Three issues (#73, #76, #430) were closed not planned. Checked again on 2026-12-23 against Bee v2.8.5, which wasp has
+not merged: #541 is unchanged there (the chequebook transactions are still
+estimated with no minimum); for #440, Bee v2.8.4 answers 503, not 500, on
+`GET /chunks` when the peer walk is exhausted, while `POST /pins/{reference}`
+still answers 500. Whether #440 keeps its label is for the operator to
+decide, and the label is unchanged here. Wasp issue
 numbers can collide with upstream Bee pull-request numbers in the shared
 history, so the commits here were resolved from fork-only merges, not by issue
 number alone.
