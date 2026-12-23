@@ -64,7 +64,9 @@ environment variables:
 | `LC_BIN_N<i>` | the binary of node `i`, for example `LC_BIN_N2` for `n2`, so that two builds can be compared in one run on the same chain | `LC_BIN` |
 | `LC_NODE_BLOCK_TIME` | `unset` leaves `block-time` out of every `bee.yaml`, so the nodes use the block time they measure from the chain's headers (an explicit `block-time` wins over the measured one) | the chain's block time in whole seconds |
 | `LC_SECOND_REDISTRIBUTION` | `v0.9.5` also builds storage-incentives v0.9.5 (commit `86242daa`, archive checked against a pinned sha256), checks its Redistribution bytecode against ABI module v0.9.5 at L = 152, deploys it with the first deploy's staking, postage stamp and price oracle, grants it `PRICE_UPDATER_ROLE` and `REDISTRIBUTOR_ROLE`, and adds it to `deployed.json` as `redistribution_v095` (#1001) | unset: one contract |
-| `LC_SWITCH_ROUND` | with `LC_SECOND_REDISTRIBUTION=v0.9.5`: each node gets a chain profile file, `nodes/n<i>/chain-profile.yaml`, whose redistribution `versions` list has the first contract (ABI `v0.9.4`) from round 0 and the second (ABI `v0.9.5`) from this round (#948); `bee.yaml` then has `chain-profile` instead of `redistribution-address`. The file also states `L` and, for `L` / 4 of 20 or less, a `cancel-at-remaining-blocks` that fits (10 at `L` = 76) | unset: no profile file |
+| `LC_SWITCH_ROUND` | with a second contract set (below), the profile file switches to that set at this round instead; otherwise, with `LC_SECOND_REDISTRIBUTION=v0.9.5`: each node gets a chain profile file, `nodes/n<i>/chain-profile.yaml`, whose redistribution `versions` list has the first contract (ABI `v0.9.4`) from round 0 and the second (ABI `v0.9.5`) from this round (#948); `bee.yaml` then has `chain-profile` instead of `redistribution-address`. The file also states `L` and, for `L` / 4 of 20 or less, a `cancel-at-remaining-blocks` that fits (10 at `L` = 76) | unset: no profile file |
+| `LC_SECOND_STAKING`, `LC_SECOND_POSTAGE`, `LC_SECOND_ROUND_LENGTH` | a second contract set for the contract switch measurements (#1028): `1`, `1` and a round length `L1` (32 to 65535, not `L`), alone or together. See "Contract set switch runs" | unset: no second set |
+| `LC_SWITCH_BLOCK` | with a second set: each node's chain profile file switches to it at this block, with `from-block` and the set's `round-length`. The block must be a multiple of both round lengths | unset |
 | `LC_GAS_BURN_REVEAL`, `LC_GAS_BURN_CLAIM` | numbers from 0 to 1000: Redistribution's `reveal()` and `claim()` each write that many storage slots that were zero, new ones on every call, so that each uses a known larger amount of gas, as state gas under EIP-8037 would (#910; anvil 1.5.1 cannot run the Amsterdam hardfork). The edit is in `contracts/diff.patch`, the counts in `contracts/build.txt` (`gas_burn_slots`). With either set, Redistribution's bytecode is not compared with the image's; PriceOracle's still must match at `L` = 152. The contract's ABI does not change | unset: no edit |
 | `LC_RUN` | run directory | `~/.cache/wasp-localchain/runs/<UTC time>` |
 | `LC_PORT` | anvil port; node `i` uses `LC_PORT+10i+88` (API), `+89` (p2p), `+90` (its proxy). Read by `up`, `start` and `selftest` and recorded in `run.json`; every later command (`nodes`, `status`, `fault`, `wait-round`, `wait-block`, `node`, `anchor`, `lottery`, `switch-round`, `report`) takes the port and the node count from there, so it reaches the run's chain whatever `LC_PORT` says then (#923). A `run.json` from before #923 has neither, and the environment decides | 19545 |
@@ -80,7 +82,10 @@ environment variables:
 | `node stop NODE` | stops one node (SIGTERM, up to 60 s, as `down` does); `faults.log` gets a line |
 | `node start NODE [--resync] [--reset-nonce-floor]` | starts one node again with the same configuration; `--resync` and `--reset-nonce-floor` (the node's `transaction-reset-nonce-floor`) apply to this start only. It waits for the API, raises `node/storageincentives` to debug again and connects the node to the others with `POST /connect`. The binary is `LC_BIN_N<i>` or `LC_BIN` when set, otherwise the one the run started the node with (`run.json`) |
 | `anchor [BLOCK]` | prints Redistribution's `currentRoundAnchor()` at `BLOCK` (default the head) and adds the line to `faults.log` |
-| `switch-round R` | writes every node's `bee.yaml` and chain profile file again with the switch at round `R` (as `LC_SWITCH_ROUND` does) and records it in `run.json` and `faults.log`; each node reads it at its next start, so stop and start the nodes after it. Needs `redistribution_v095` in `deployed.json` |
+| `switch-round R` | writes every node's `bee.yaml` and chain profile file again with the switch at round `R` (as `LC_SWITCH_ROUND` does) and records it in `run.json` and `faults.log`; each node reads it at its next start, so stop and start the nodes after it. Needs `redistribution_v095` in `deployed.json`, or a second contract set with the run's round length, which it then switches to |
+| `switch-block B` | the same for a second contract set at block `B` (`from-block` and `round-length`, as `LC_SWITCH_BLOCK` does); recorded as `switch_block` in `run.json` |
+| `pause NAME` | `pause()` on a contract, sent by the deployer (the contracts' admin) through impersonation, then `paused()` must answer true. `NAME` is `staking_1`, `postage_1`, `staking_2`, `postage_2` or a `deployed.json` name. `faults.log` gets the line |
+| `copy-batches [--except I[,I]] [--balance I=V]` | copies the first postage stamp's batches into `postageStamp_2`; see "Contract set switch runs" |
 | `lottery NODE off\|on` | `PATCH /redistributionstate` on that node: switched off, it stays connected (so the other node stays healthy) but enters no new round |
 | `fault ...` | see "Faults" |
 | `report` | scans the chain and writes `rounds.tsv` and `summary.md`. When the chain does not answer (after `down`, for example), it says so on stderr and in `summary.md`, and the summary has only the transactions of an earlier `txs.tsv`, or none |
@@ -238,7 +243,8 @@ In the run directory:
 | `contracts/diff.patch` | every change to the sources and the deploy configuration |
 | `headers.tsv` | each block: number, header timestamp, local time it was seen |
 | `roundcheck.tsv` | at each boundary `kL`: `currentRound()` on Redistribution and PriceOracle at `kL-1` and `kL`, and the phase split read at `kL+L/4` and `kL+L/2` |
-| `txs.tsv` | every transaction to Redistribution: block, contract round, phase block, phase, commit/reveal/claim, node, status, revert error name, and the revealed hash and depth (a reveal's `Revealed` event), the truth (a claim's `TruthSelected`), a commit's round argument and the transaction hash |
+| `txs.tsv` | every transaction to a Redistribution contract of `deployed.json` (the first, and every `redistribution_*` added later, #1028): block, contract round, phase block, phase, commit/reveal/claim, node, status, revert error name, and the revealed hash and depth (a reveal's `Revealed` event), the truth (a claim's `TruthSelected`), a commit's round argument, the transaction hash and the contract's name. Round and phase are the contract's own, by its `round_length` in `deployed.json` |
+| `contracts/set.txt` | with a second contract set: each contract deployed (address, block), each link read back, and a warning when wasp would not play the set; also in `run.json` as `second_set`, with the set build's bytecode checks as `second_set_build` |
 | `poll.jsonl` | each node's `/redistributionstate`, the first batch of `/batches` (`batchID`, `batchTTL`, `batchValue`) and `/chainstate` (`chainTip`, `totalAmount`, `currentPrice`), every half block. The block time the TTL implies is `batchTTL * currentPrice / (batchValue - totalAmount)` |
 | `rounds.tsv` | per node and contract round, see below |
 | `summary.md` | first commit round, round-2 reason, winner-check reverts and retries, round disagreements, consecutive full rounds, every reverted lottery transaction, the seconds per block of the timed blocks (after the last step back, if any; the mean over all recorded blocks counts the blocks recorded again after a step back as well), and a line when the chain scan could not be made |
@@ -319,10 +325,114 @@ scripts/localchain/localchain.sh node stop n2 && scripts/localchain/localchain.s
 ```
 
 The commit, reveal and claim of round `S-1` must go to the first contract and
-the commit of round `S` to the second. `report` and `txscan` read the first
-contract only, so the transactions to `redistribution_v095` are read from the
-blocks directly. A node with the profile logs `using chain profile` with the
+the commit of round `S` to the second. `report` and `txscan` read every
+Redistribution of `deployed.json` (#1028): a transaction to a later one has
+`@<name>` in its `rounds.tsv` cell and its name in the `contract` column of
+`txs.tsv`, and the summary counts the transactions per contract. A node with the profile logs `using chain profile` with the
 profile name `localchain` and source `file`.
+
+## Contract set switch runs
+
+The measurements of `docs/experiments/contract-set-switch/spec.md` (#914,
+conditions M1 to M10) switch the staking contract, the postage contract or
+the round length at a declared round or block. Every link between the
+contracts is set in a constructor (spec, "Contract facts"), so each of these
+switches needs a new Redistribution, and a new postage stamp or a new round
+length also a new PriceOracle. `LC_SECOND_STAKING=1`,
+`LC_SECOND_POSTAGE=1` and `LC_SECOND_ROUND_LENGTH=L1` (#1028) each add to
+one **second contract set**, so together they make the combined set of M7.
+One set per run is enough, since each condition switches once.
+
+**Build.** `deploy.sh` builds the set in its own copy of the image's tree,
+with the v0.9.5 `Redistribution.sol` of `LC_SECOND_REDISTRIBUTION` (the
+same pinned file, fetched when any of the three options is set) and
+`ROUND_LENGTH` = `L1`, or `L` without `LC_SECOND_ROUND_LENGTH`, in both
+`Redistribution.sol` and `PriceOracle.sol`. Its StakeRegistry and
+PostageStamp must reproduce the image's bytecode, and at 152 its PriceOracle
+too and its Redistribution the ABI module v0.9.5 code, or the build stops.
+The results are in `contracts/build.txt` (`set_*` lines) and the source
+edits in `contracts/diff.patch`.
+
+**Deploy.** `chainctl.py deploy-set` then deploys from the host, as the
+deployer through impersonation, while anvil still mines one block per
+transaction:
+
+| Option | New contracts, with their constructor links | Roles granted to the new contracts |
+|---|---|---|
+| staking | `staking_2` = StakeRegistry(BZZ, 4242, the set's oracle); `redistribution_2` = Redistribution(`staking_2`, postage stamp, oracle) | `REDISTRIBUTOR_ROLE` on `staking_2` and on the postage stamp, `PRICE_UPDATER_ROLE` on the oracle |
+| round length | `priceOracle_2` = PriceOracle(postage stamp) with `L1`; `redistribution_2` with `L1` and `priceOracle_2` | as above, and `PRICE_ORACLE_ROLE` on the postage stamp for `priceOracle_2` |
+| postage | `postageStamp_2` = PostageStamp(BZZ, 16), `priceOracle_2` = PriceOracle(`postageStamp_2`), `redistribution_2` linked to both | as above, on `postageStamp_2`; also `DEFAULT_ADMIN_ROLE` on `postageStamp_2` for itself (see `copy-batches`) |
+
+`redistribution_2` gets the same `setSampleMaxValue` as the first contract.
+Every role is read back with `hasRole`, and every link with its getter:
+`Stakes()`, `PostageContract()`, `OracleContract()` of `redistribution_2`,
+`postageStamp()` of the set's oracle and `OracleContract()` of the set's
+staking contract. A role or link that does not read back stops the deploy.
+`deployed.json` gets each new contract with its deploy block, and
+`redistribution_2` and `priceOracle_2` their `round_length`.
+
+**wasp plays a set only with a staking contract of the same oracle.** The
+start check compares `Staking.OracleContract()` with
+`Redistribution.OracleContract()` (`pkg/chaincheck/start.go`), and a later
+version that disagrees is not played. A set with a new PriceOracle and the
+first staking contract (postage alone, or round length alone) therefore
+disagrees: `contracts/set.txt` ends with a warning line, and a node logs
+`chain check of a listed redistribution contract version other than the
+current one disagrees` at start (seen on 2026-12-23, below). To play
+such a set, add `LC_SECOND_STAKING=1`, whose `staking_2` uses the new
+oracle.
+
+**Profile.** With a second set, `LC_SWITCH_ROUND=R` (or `switch-round R`)
+writes each node's chain profile with `redistribution_2` (ABI `v0.9.5`)
+from round `R`, and with `staking_2`, when there is one, a staking
+`versions` list switching at the same round. A set with another round length
+needs a block instead: `LC_SWITCH_BLOCK=B` (or `switch-block B`) writes
+`from-block: B` and `round-length: L1` in both lists; `B` must be a multiple
+of both lengths (rule V4 of the spec), and the file states
+`blocks-per-round: L`, which a `from-block` entry requires. The reveal
+guard's `cancel-at-remaining-blocks` is chosen as for `LC_SWITCH_ROUND`,
+for the shorter of the two lengths. `postageStamp_2` is not listed, only
+named in a comment: a postage `versions` list needs #1027.
+
+**Postage.** `copy-batches` lists the first postage stamp's batches from
+its `BatchCreated` events; batch `I` is the `I`-th created (from 0). For each
+it reads the current depth and owner with `batches(id)` and the remaining
+balance with `remainingBalance(id)`, leaves out the batches of
+`--except` and the ones the first stamp no longer has, and takes
+`--balance I=V` as batch `I`'s copied remaining balance per chunk (M10: a
+batch that expires on the first stamp before the switch and stays valid on
+the second). It sends `postageStamp_2` the BZZ the copies represent (sum of
+remaining balance times 2^depth), because `copyBatch` moves none, then calls
+`copyBatchBulk` once. Each batch must come back as a `BatchCreated` on
+`postageStamp_2`; a `CopyBatchFailed` stops the command. `copyBatchBulk` of
+v0.9.4 calls `this.copyBatch`, whose admin check then sees the postage
+stamp itself as the caller, so without `DEFAULT_ADMIN_ROLE` for itself every
+copy fails; the harness grants it at deploy. This is a deviation from a
+plain deployment: how Swarm would run the copy is not announced (spec,
+section 3.5).
+
+**Pause.** `pause staking_1` or `pause postage_1` pauses the first contract
+(M2, M3). On `main`, a paused postage stamp stops the node (`postage
+contract is paused`, seen on 2026-12-23); keeping an earlier version's
+listener running through a pause is part of #1027.
+
+**What waits on #1027.** The second postage set deploys, copies and pauses,
+but no wasp node can use it before #1027: the profile cannot list it, the
+start check reports `redistribution_2`'s `PostageContract()` as different
+from the configured postage stamp, and a pause of the first stamp stops the
+node. M3, M4, M9 and M10 can be run only with a build that has #1027.
+
+**Smoke runs on 2026-12-23** (`L` = 76, 1 s blocks, 2 nodes, a build of
+`main` at `d894bc1d2`; one run each, so they show that the harness works,
+not how a switch behaves):
+
+| Options | Seen |
+|---|---|
+| staking and round length 152, `LC_SWITCH_BLOCK=15200` | links read back; both nodes load the profile and pass their start checks with no warning; `GET /stake` lists version 1 at `staking_2` |
+| staking, `LC_SWITCH_ROUND=200` | the same; `pause staking_1` then `paused()` true |
+| round length 152 alone | the node starts and logs the `Staking.OracleContract()` disagreement for `redistribution_2` |
+| postage | the node logs the `PostageContract()` and `OracleContract()` disagreements; `copy-batches` copied the one batch, `postageStamp_2` holds its BZZ; before the self-admin grant was added, the same call ended in `CopyBatchFailed`; `--balance` gave the copy 5 times the first stamp's remaining balance; `pause postage_1` stopped both nodes |
+| `fault logsdelay n2 5` | `n2`'s postage synced block 5 blocks behind `n1`'s, read once |
 
 ## Faults
 
@@ -335,6 +445,7 @@ profile name `localchain` and source `file`.
 | `fault nocall NODE` | that node's proxy answers every `eth_call` with an error; everything else passes | |
 | `fault nocall NODE silent` | `eth_call` gets no answer for 60 s | |
 | `fault nologs NODE` | that node's proxy answers every `eth_getLogs` with an error; everything else passes (an endpoint fault; added for the join-early lane of #1001, which #1008 removed) | |
+| `fault logsdelay NODE S` | that node's proxy holds every `eth_getLogs` for `S` seconds (a whole number below 50), then forwards it; everything else passes at once. The answer is complete, only late, so the node's postage view falls behind by about `S` / block time blocks plus its confirmation depth, without losing an event (#1028, condition M9 of the contract switch spec). The node gives up an `eth_getLogs` after 60 s (`pkg/postage/listener`) | a `delayed eth_getLogs` line per request in `proxy/NODE.log` |
 | `fault pass NODE` | back to normal | |
 | `fault blocktime N` | `evm_setIntervalMining`: from now on anvil mines a block every `N` seconds, a whole number; the chain keeps running | the line in `faults.log` names the head at the command; the header timestamps in `headers.tsv` step by `N` from the next block or the one after |
 
@@ -374,7 +485,17 @@ mining switch of `up`, `start` and `nodes` against a stub anvil, a stub
 deploy (`LC_DEPLOY_SCRIPT`) and stub nodes: one `evm_setIntervalMining`
 for a whole-second block time, a restart with `--load-state` for a
 fractional one, `start` switching only after the stakes, and `nodes`
-leaving a run from before #922 alone.
+leaving a run from before #922 alone. For the second contract set (#1028):
+the contracts, links and roles each option deploys, the deploy against a
+stand-in chain (with a wrong link and a missing role refused), `pause`,
+`copy-batches` (its options, the batch list and order, the funding, the
+`copyBatchBulk` calldata compared with `cast calldata`, and a
+`CopyBatchFailed` refused), the set's profile file, which must equal
+`pkg/chainprofile/testdata/localchain-set-block.yaml` that the Go test
+loads, `switch-block`, `fault logsdelay` and the proxy mode behind it, a
+scan of two Redistribution contracts of different lengths, `export-set`,
+`deploy.sh`'s option checks, and every selector, role hash and event topic
+computed again with `cast` (skipped without Foundry).
 Each test was checked by breaking the
 code it covers and confirming that it fails.
 
@@ -396,6 +517,14 @@ advance in whole seconds, so four blocks in a row share a timestamp. That is
 the condition a block-time measurement on a sub-second chain has to handle.
 
 ## Known limits
+
+- `rounds.tsv` is keyed by node and round number. After a switch to another
+  round length the new contract's round numbers can repeat the old ones
+  (they fall when the length rises), so two rounds can share a row; the
+  `@redistribution_2` mark in each cell tells them apart. `wait-round` and
+  the round check use the run's first length only.
+- The second set does not take `LC_GAS_BURN_REVEAL` or `LC_GAS_BURN_CLAIM`:
+  its Redistribution is built without the edit.
 
 - Without `LC_SWITCH_ROUND`, `nodes` does not write a chain profile file
   (#902); it configures the contracts through the address settings. The
