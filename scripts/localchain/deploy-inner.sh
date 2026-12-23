@@ -162,9 +162,11 @@ if [ -n "${SET_LENGTH:-}" ]; then
 		tail -20 /out/compile-set.log >&2
 		exit 10
 	fi
-	echo "set_round_length $SET_LENGTH" >>/out/build.txt
-	node "$H" export-set "$W/artifacts" /tmp/orig-artifacts /out/set >>/out/build.txt
-	node "$H" compare-bin "$W/artifacts/src/Redistribution.sol/Redistribution.json" 80c1d9bad26847f5d33cf28e188876550be23356d47ad4c7e5871de907882ea0 586ee8f87e0dd38843bd208f6f229df38c76ff0b3343d562f2567e13beb3ae56 | sed 's/^/set_/' >>/out/build.txt
+	{
+		echo "set_round_length $SET_LENGTH"
+		node "$H" export-set "$W/artifacts" /tmp/orig-artifacts /out/set
+		node "$H" compare-bin "$W/artifacts/src/Redistribution.sol/Redistribution.json" 80c1d9bad26847f5d33cf28e188876550be23356d47ad4c7e5871de907882ea0 586ee8f87e0dd38843bd208f6f229df38c76ff0b3343d562f2567e13beb3ae56 | sed 's/^/set_/'
+	} >>/out/build.txt
 	for c in StakeRegistry PostageStamp; do
 		if ! grep -q "^set_same_bytecode_as_image_$c true$" /out/build.txt; then
 			echo "the second set's $c did not reproduce the image bytecode" >&2
