@@ -14,7 +14,7 @@
 #   status           processes, head, node state
 #   fault KIND ...   reorg DEPTH | snapshot | revert ID | save NAME |
 #                    stepback NAME | lag NODE N | nocall NODE [silent] |
-#                    nologs NODE |
+#                    nologs NODE | logsdelay NODE SECONDS |
 #                    pass NODE | blocktime SECONDS
 #   wait-round R     return once the contract round is at least R
 #   wait-block B     return once the head is at least B
@@ -29,7 +29,19 @@
 #   switch-round R   rewrite every node's configuration so that the
 #                    redistribution contract switches to the second one at
 #                    round R, through a chain profile file (wasp #948);
-#                    each node reads it at its next start
+#                    each node reads it at its next start; with a second
+#                    contract set (redistribution_2), to that set
+#   switch-block B   the same for a second set with another round length:
+#                    the switch at block B, from-block and round-length
+#                    (wasp #1028)
+#   sync-price       give priceOracle_2 and its postage stamp the first
+#                    oracle's price (wasp #1028); switch-round,
+#                    switch-block and copy-batches do it too
+#   pause NAME       pause() a contract as its admin: staking_1,
+#                    postage_1, staking_2, postage_2 (wasp #1028)
+#   copy-batches [--except I[,I]] [--balance I=V]
+#                    copy the first postage stamp's batches into
+#                    postageStamp_2 with copyBatchBulk (wasp #1028)
 #   report           scan the chain and write rounds.tsv and summary.md;
 #                    says so when the chain does not answer
 #   down             stop everything this run started
@@ -62,7 +74,17 @@
 #   LC_SWITCH_ROUND  with LC_SECOND_REDISTRIBUTION=v0.9.5: the nodes get a
 #                    chain profile file whose redistribution versions list
 #                    switches to the second contract at this round (wasp
-#                    #948); unset: no profile file, one contract
+#                    #948); unset: no profile file, one contract. With a
+#                    second contract set, the switch goes to that set
+#   LC_SECOND_STAKING, LC_SECOND_POSTAGE
+#                    1 deploys a second contract set (wasp #1028) with a
+#                    new staking contract, or a new postage stamp and its
+#                    price oracle; see deploy.sh
+#   LC_SECOND_ROUND_LENGTH
+#                    L1: the second set's Redistribution and PriceOracle
+#                    are built with L1-block rounds (wasp #1028)
+#   LC_SWITCH_BLOCK  with a second set: the nodes' chain profile switches
+#                    to it at this block (from-block, round-length)
 #   LC_DEPLOY_SCRIPT for the unit tests: a script run with bash in place of
 #                    deploy.sh, with the same arguments
 #
@@ -288,6 +310,14 @@ m = json.load(open(r + "/run.json"))
 b = dict(l.split(" ", 1) for l in open(r + "/contracts/build.txt").read().splitlines())
 m["source_commit"] = b.get("source_commit")
 m["bytecode_matches_image"] = {k: v for k, v in b.items() if k.startswith("same_bytecode")}
+# the second contract set (wasp #1028): its build checks and what deploy-set
+# deployed and read back
+if any(k.startswith("set_") for k in b):
+    m["second_set_build"] = {k: v for k, v in b.items() if k.startswith("set_")}
+try:
+    m["second_set"] = open(r + "/contracts/set.txt").read().splitlines()
+except FileNotFoundError:
+    pass
 m["image"] = open(r + "/contracts/image.txt").read().strip()
 m["contract_diff"] = "contracts/diff.patch"
 try:
@@ -322,8 +352,25 @@ write_config() { # run node-index bootnode
 	# With a switch round, the redistribution contract comes from a chain
 	# profile file with a versions list (wasp #948) instead of the
 	# redistribution-address setting, which would replace its version 0.
-	local redisline
-	if [ -n "${LC_SWITCH_ROUND:-}" ]; then
+	# A second contract set (redistribution_2, wasp #1028) is switched to
+	# at LC_SWITCH_ROUND or LC_SWITCH_BLOCK; without one, LC_SWITCH_ROUND
+	# switches to redistribution_v095.
+	local redisline set=
+	if "$PY" -c 'import json,sys; sys.exit(0 if "redistribution_2" in json.load(open(sys.argv[1]))["contracts"] else 1)' "$c"; then
+		set=1
+	fi
+	if [ -n "${LC_SWITCH_ROUND:-}" ] && [ -n "${LC_SWITCH_BLOCK:-}" ]; then
+		die "set LC_SWITCH_ROUND or LC_SWITCH_BLOCK, not both"
+	fi
+	if [ -n "${LC_SWITCH_BLOCK:-}" ]; then
+		"$PY" "$HERE/chainctl.py" set-profile "$c" block "$LC_SWITCH_BLOCK" "$BT" "$L" "$nd/chain-profile.yaml" ||
+			die "could not write the chain profile of n$i"
+		redisline="chain-profile: $nd/chain-profile.yaml"
+	elif [ -n "${LC_SWITCH_ROUND:-}" ] && [ -n "$set" ]; then
+		"$PY" "$HERE/chainctl.py" set-profile "$c" round "$LC_SWITCH_ROUND" "$BT" "$L" "$nd/chain-profile.yaml" ||
+			die "could not write the chain profile of n$i"
+		redisline="chain-profile: $nd/chain-profile.yaml"
+	elif [ -n "${LC_SWITCH_ROUND:-}" ]; then
 		"$PY" "$HERE/chainctl.py" profile "$c" "$LC_SWITCH_ROUND" "$BT" "$L" "$nd/chain-profile.yaml" ||
 			die "could not write the chain profile of n$i"
 		redisline="chain-profile: $nd/chain-profile.yaml"
@@ -626,6 +673,15 @@ cmd_fault() {
 		fi
 		;;
 	nologs) set_proxy "$R" "${1:?node}" '{"mode": "nologs-error"}' ;;
+	logsdelay)
+		# below the node's 60 s eth_getLogs timeout (pkg/postage/listener
+		# filterLogsTimeout), so the answer arrives late but arrives
+		case ${2:-} in '' | *[!0-9]*) die "fault logsdelay NODE SECONDS: whole seconds" ;; esac
+		# M9 wants a lag of 10 blocks: this works for block times up to
+		# about 4 s
+		[ "$2" -lt 50 ] || die "fault logsdelay: below 50 s, the node gives up an eth_getLogs after 60 s"
+		set_proxy "$R" "${1:?node}" "{\"mode\": \"logs-delay\", \"delay\": $2}"
+		;;
 	pass) set_proxy "$R" "${1:?node}" '{"mode": "pass"}' ;;
 	blocktime) "$PY" "$HERE/chainctl.py" blocktime "$URL" "${1:?seconds}" | tee -a "$R/faults.log" ;;
 	*) die "unknown fault $kind" ;;
@@ -720,10 +776,64 @@ cmd_switch_round() {
 		[ -f "$R/nodes/n$i/bee.yaml" ] || die "no node n$i in $R"
 	done
 	for i in $(span 1 "$N"); do
-		LC_SWITCH_ROUND=$round write_config "$R" "$i" "" >/dev/null
+		LC_SWITCH_BLOCK='' LC_SWITCH_ROUND=$round write_config "$R" "$i" "" >/dev/null
 	done
-	"$PY" -c 'import json,sys; m=json.load(open(sys.argv[1])); m["switch_round"]=int(sys.argv[2]); json.dump(m, open(sys.argv[1], "w"), indent=2)' "$R/run.json" "$round"
+	"$PY" -c 'import json,sys; m=json.load(open(sys.argv[1])); m.pop("switch_block", None); m["switch_round"]=int(sys.argv[2]); json.dump(m, open(sys.argv[1], "w"), indent=2)' "$R/run.json" "$round"
 	echo "$(date -u +%FT%TZ) switch round $round written for $N nodes; each reads it at its next start" | tee -a "$R/faults.log"
+	sync_set_price "$R"
+}
+
+# sync_set_price RUN: with a priceOracle_2 in deployed.json, give it and
+# its postage stamp the first oracle's price (wasp #1028), so that the new
+# set does not start at price 0 or at the oracle's minimum.
+sync_set_price() {
+	if "$PY" -c 'import json,sys; sys.exit(0 if "priceOracle_2" in json.load(open(sys.argv[1]))["contracts"] else 1)' "$1/contracts/deployed.json"; then
+		"$PY" "$HERE/chainctl.py" sync-price "$URL" "$1" | tee -a "$1/faults.log"
+	fi
+}
+
+cmd_sync_price() {
+	local R
+	R=$(run_dir)
+	run_settings "$R"
+	"$PY" "$HERE/chainctl.py" sync-price "$URL" "$R" | tee -a "$R/faults.log"
+}
+
+# switch-block B: as switch-round, for a second contract set whose round
+# length differs from the run's (wasp #1028): the profile switches at block
+# B with from-block and round-length.
+cmd_switch_block() {
+	local R block i
+	R=$(run_dir)
+	run_settings "$R"
+	block=${1:-}
+	case $block in '' | *[!0-9]*) die "switch-block: give a block number" ;; esac
+	BT=$(json_get "$R/run.json" block_time)
+	L=$(json_get "$R/run.json" round_length)
+	for i in $(span 1 "$N"); do
+		[ -f "$R/nodes/n$i/bee.yaml" ] || die "no node n$i in $R"
+	done
+	for i in $(span 1 "$N"); do
+		LC_SWITCH_ROUND='' LC_SWITCH_BLOCK=$block write_config "$R" "$i" "" >/dev/null
+	done
+	"$PY" -c 'import json,sys; m=json.load(open(sys.argv[1])); m.pop("switch_round", None); m["switch_block"]=int(sys.argv[2]); json.dump(m, open(sys.argv[1], "w"), indent=2)' "$R/run.json" "$block"
+	echo "$(date -u +%FT%TZ) switch block $block written for $N nodes; each reads it at its next start" | tee -a "$R/faults.log"
+	sync_set_price "$R"
+}
+
+cmd_pause() {
+	local R
+	R=$(run_dir)
+	run_settings "$R"
+	[ -n "${1:-}" ] || die "pause NAME: staking_1, postage_1, staking_2, postage_2 or a deployed.json name"
+	"$PY" "$HERE/chainctl.py" pause "$URL" "$R" "$1" | tee -a "$R/faults.log"
+}
+
+cmd_copy_batches() {
+	local R
+	R=$(run_dir)
+	run_settings "$R"
+	"$PY" "$HERE/chainctl.py" copy-batches "$URL" "$R" "$@" | tee -a "$R/faults.log"
 }
 
 cmd_anchor() {
@@ -840,11 +950,18 @@ node)
 anchor) cmd_anchor "${2:-}" ;;
 lottery) cmd_lottery "${2:-}" "${3:-}" ;;
 switch-round) cmd_switch_round "${2:-}" ;;
+switch-block) cmd_switch_block "${2:-}" ;;
+pause) cmd_pause "${2:-}" ;;
+sync-price) cmd_sync_price ;;
+copy-batches)
+	shift
+	cmd_copy_batches "$@"
+	;;
 report) cmd_report ;;
 down) cmd_down ;;
 selftest) cmd_selftest ;;
 *)
-	sed -n '2,67p' "$0"
+	sed -n '2,89p' "$0"
 	exit 2
 	;;
 esac
