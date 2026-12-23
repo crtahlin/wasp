@@ -19,8 +19,11 @@ both through anvil impersonation, so no private key is read or written.
   chainctl.py boundary URL RUNDIR L K|auto
                                          one boundary check: exit 1 on a
                                          mismatch, 2 when it cannot be read
-  chainctl.py txscan URL RUNDIR L        every transaction to Redistribution:
-                                         RUNDIR/txs.tsv, with the revealed
+  chainctl.py txscan URL RUNDIR L        every transaction to a
+                                         Redistribution of deployed.json
+                                         (every redistribution_* too, wasp
+                                         #1028): RUNDIR/txs.tsv, with the
+                                         contract's name, the revealed
                                          hash and depth of each reveal, the
                                          truth of each claim and the round
                                          argument of each commit
@@ -38,6 +41,24 @@ both through anvil impersonation, so no private key is read or written.
                                          redistribution versions list
                                          switches to the second contract at
                                          ROUND (wasp #948); URL is not used
+  chainctl.py deploy-set URL OUTDIR STAKING POSTAGE LENGTH BASE_L
+                                         deploy the second contract set
+                                         (wasp #1028) from OUTDIR/set/;
+                                         STAKING, POSTAGE 0 or 1, LENGTH
+                                         a round length or -
+  chainctl.py set-profile DEPLOYED round|block N BLOCK_TIME L OUT
+                                         a chain profile file that switches
+                                         to the second set at round N or
+                                         block N; URL is not used
+  chainctl.py pause URL RUNDIR NAME      pause() a contract: staking_1,
+                                         postage_1, staking_2, postage_2
+                                         or a deployed.json name
+  chainctl.py copy-batches URL RUNDIR [--except I[,I]] [--balance I=V]
+                                         copy the first postage stamp's
+                                         batches into postageStamp_2 with
+                                         copyBatchBulk; I is a batch's
+                                         index in creation order, V its
+                                         copied remaining balance per chunk
 """
 import gzip
 import json
@@ -158,7 +179,9 @@ def call(url, to, data, block="latest"):
     return rpc(url, "eth_call", [{"to": to, "data": data}, tag])
 
 
-def send_as(url, frm, tx, wait=120):
+def send_receipt(url, frm, tx, wait=120):
+    """Sends tx from frm through anvil impersonation and returns its
+    receipt once mined; a revert or no receipt in wait seconds exits."""
     rpc(url, "anvil_impersonateAccount", [frm])
     try:
         h = rpc(url, "eth_sendTransaction", [dict(tx, **{"from": frm})])
@@ -170,9 +193,13 @@ def send_as(url, frm, tx, wait=120):
         if rc:
             if int(rc["status"], 16) != 1:
                 raise SystemExit(f"transaction from {frm} to {tx.get('to')} reverted")
-            return int(rc["blockNumber"], 16)
+            return rc
         time.sleep(0.2)
     raise SystemExit(f"transaction from {frm} not mined in {wait} s")
+
+
+def send_as(url, frm, tx, wait=120):
+    return int(send_receipt(url, frm, tx, wait)["blockNumber"], 16)
 
 
 def load_run(rundir):
@@ -353,9 +380,24 @@ def round_anchor(url, rundir, block="latest"):
     return call(url, c["redistribution"], SEL_CURRENT_ROUND_ANCHOR, block)
 
 
+def redistribution_contracts(rundir, length):
+    """Every Redistribution contract of deployed.json (redistribution and
+    each redistribution_* added later, wasp #1028), as {address: (name,
+    round length)}; a contract without round_length has the run's."""
+    with open(os.path.join(rundir, "contracts", "deployed.json")) as f:
+        d = json.load(f)["contracts"]
+    out = {}
+    for name, v in d.items():
+        if name == "redistribution" or name.startswith("redistribution_"):
+            out[v["address"].lower()] = (name, int(v.get("round_length", length)))
+    return out
+
+
 def txscan(url, rundir, length):
-    c = load_run(rundir)
-    redis = c["redistribution"].lower()
+    """Every transaction to a Redistribution contract of the run, with the
+    contract's name, and its round and phase by that contract's round
+    length."""
+    contracts = redistribution_contracts(rundir, length)
     names = {}
     for nd in node_dirs(rundir):
         with open(os.path.join(nd, "address")) as f:
@@ -363,19 +405,21 @@ def txscan(url, rundir, length):
     n = head(url)
     out = os.path.join(rundir, "txs.tsv")
     with open(out, "w") as f:
-        f.write("block\tround\tphase_block\tphase\tkind\tnode\tstatus\terror\thash\tdepth\targ_round\ttx\n")
+        f.write("block\tround\tphase_block\tphase\tkind\tnode\tstatus\terror\thash\tdepth\targ_round\ttx\tcontract\n")
         for b in range(0, n + 1):
             blk = rpc(url, "eth_getBlockByNumber", [hex(b), True])
             for t in blk["transactions"]:
-                if (t.get("to") or "").lower() != redis:
+                to = (t.get("to") or "").lower()
+                if to not in contracts:
                     continue
+                cname, cl = contracts[to]
                 rc = rpc(url, "eth_getTransactionReceipt", [t["hash"]])
                 ok = int(rc["status"], 16) == 1
                 kind = TX_KIND.get(t["input"][:10], t["input"][:10])
                 err = "" if ok else error_name(revert_data(url, t["hash"]))
                 who = names.get(t["from"].lower(), "other")
-                h, depth, arg = tx_detail(kind, t["input"], rc.get("logs"), redis)
-                f.write(f"{b}\t{b // length}\t{b % length}\t{phase_of(b, length)}\t{kind}\t{who}\t{'ok' if ok else 'reverted'}\t{err}\t{h}\t{depth}\t{arg}\t{t['hash']}\n")
+                h, depth, arg = tx_detail(kind, t["input"], rc.get("logs"), to)
+                f.write(f"{b}\t{b // cl}\t{b % cl}\t{phase_of(b, cl)}\t{kind}\t{who}\t{'ok' if ok else 'reverted'}\t{err}\t{h}\t{depth}\t{arg}\t{t['hash']}\t{cname}\n")
     print(f"scanned blocks 0..{n} into {out}")
 
 
@@ -488,6 +532,370 @@ def profile_yaml(deployed, switch_round, block_time, length):
     return "\n".join(lines) + "\n"
 
 
+# ---------------------------------------------------------------------------
+# The second contract set of the contract switch measurements (wasp #1028,
+# docs/experiments/contract-set-switch/spec.md, Measurement): a second
+# staking contract, a second postage stamp, a second round length, or any
+# of them together, always with a new Redistribution, because every link
+# between the contracts is set in a constructor.
+
+# Selectors and role hashes, keccak-256 of the signature or the role name,
+# computed with Foundry's cast; TestCastConstants checks them again.
+SEL_STAKES = "0x5d4844ea"  # Stakes()
+SEL_POSTAGE_CONTRACT = "0x18350096"  # PostageContract()
+SEL_ORACLE_CONTRACT = "0x69da9114"  # OracleContract()
+SEL_POSTAGE_STAMP = "0xe0632c64"  # postageStamp()
+SEL_HAS_ROLE = "0x91d14854"  # hasRole(bytes32,address)
+SEL_GRANT_ROLE = "0x2f2ff15d"  # grantRole(bytes32,address)
+SEL_PAUSE = "0x8456cb59"  # pause()
+SEL_PAUSED = "0x5c975abb"  # paused()
+SEL_COPY_BATCH_BULK = "0x4bb13e34"  # copyBatchBulk((bytes32,address,uint8,uint8,bool,uint256)[])
+SEL_BATCHES = "0xc81e25ab"  # batches(bytes32)
+SEL_REMAINING_BALANCE = "0xd71ba7c4"  # remainingBalance(bytes32)
+ROLE_ADMIN = "0x" + "00" * 32  # DEFAULT_ADMIN_ROLE
+ROLE_REDISTRIBUTOR = "0x3e35b14a9f4fef84b59f9bdcd3044fc28783144b7e42bfb2cd075e6a02cb0828"
+ROLE_PRICE_UPDATER = "0xd96ba01d6560c2ab35f2940dd8d70c5f5fe06236c72674237120515918198fb0"
+ROLE_PRICE_ORACLE = "0x1337d7d57528a8879766fdf2d0456253114c66c4fc263c97168bfdb007c64c66"
+# BatchCreated(bytes32,uint256,uint256,address,uint8,uint8,bool), batch ID
+# indexed; CopyBatchFailed(uint256,bytes32), nothing indexed
+TOPIC_BATCH_CREATED = "0x9b088e2c89b322a3c1d81515e1c88db3d386d022926f0e2d0b9b5813b7413d58"
+TOPIC_COPY_BATCH_FAILED = "0x7ded044f9ef68a0ffb6bdb48c80387f300787e7492659224ad140db77893950d"
+
+NETWORK_ID = 4242  # the StakeRegistry's network ID, as in deploy.sh
+MIN_BUCKET_DEPTH = 16  # PostageStamp's, as the image's deploy/local/001 sets it
+
+# The names the second set gets in deployed.json; pause takes the spec's
+# names for the first contracts too.
+PAUSE_NAMES = {"staking_1": "staking", "postage_1": "postageStamp", "staking_2": "staking_2", "postage_2": "postageStamp_2"}
+
+
+def set_plan(staking, postage, length, base_length):
+    """The second contract set as a list of steps, and a warning or "":
+
+      ("deploy", NAME, ARTIFACT, ARGS)  ARGS: ("addr", NAME) or ("uint", N)
+      ("grant", NAME, ROLE, GRANTEE)    NAME.grantRole(ROLE, GRANTEE),
+                                        read back with hasRole
+      ("call", NAME, DATA)
+      ("link", NAME, SELECTOR, WANT)    NAME's getter must answer WANT
+
+    The new Redistribution is always redistribution_2. A new postage stamp
+    or a new round length needs a new PriceOracle (its postage stamp link
+    and its ROUND_LENGTH are fixed at deploy), priceOracle_2. The warning
+    says when the set's staking contract keeps the first PriceOracle while
+    the set has another: wasp compares Staking.OracleContract() with
+    Redistribution.OracleContract() (pkg/chaincheck, start.go) and does not
+    play such a set."""
+    if not (staking or postage or length):
+        raise ValueError("no second contract set asked for")
+    if length is not None and length == base_length:
+        raise ValueError(f"LC_SECOND_ROUND_LENGTH {length} is the run's round length; leave it unset for no length change")
+    new_oracle = bool(postage) or length is not None
+    p = "postageStamp_2" if postage else "postageStamp"
+    o = "priceOracle_2" if new_oracle else "priceOracle"
+    s = "staking_2" if staking else "staking"
+    r = "redistribution_2"
+    steps = []
+    if postage:
+        steps.append(("deploy", p, "PostageStamp", [("addr", "bzzToken"), ("uint", MIN_BUCKET_DEPTH)]))
+    if new_oracle:
+        steps.append(("deploy", o, "PriceOracle", [("addr", p)]))
+    if staking:
+        steps.append(("deploy", s, "StakeRegistry", [("addr", "bzzToken"), ("uint", NETWORK_ID), ("addr", o)]))
+    steps.append(("deploy", r, "Redistribution", [("addr", s), ("addr", p), ("addr", o)]))
+    steps.append(("grant", o, ROLE_PRICE_UPDATER, r))
+    steps.append(("grant", s, ROLE_REDISTRIBUTOR, r))
+    steps.append(("grant", p, ROLE_REDISTRIBUTOR, r))
+    if new_oracle:
+        # the new oracle sets the price on the set's postage stamp
+        steps.append(("grant", p, ROLE_PRICE_ORACLE, o))
+    if postage:
+        # copyBatchBulk calls this.copyBatch, whose admin check then sees
+        # the postage stamp itself as the caller; without this role every
+        # copy fails with CopyBatchFailed (PostageStamp.sol 252-330 of
+        # v0.9.4; seen on the local chain on 2026-12-23)
+        steps.append(("grant", p, ROLE_ADMIN, p))
+    # the same sample limit change as for the first contract (setup)
+    steps.append(("call", r, SEL_SET_SAMPLE_MAX + word(MAX_UINT)))
+    staking_oracle = o if staking else "priceOracle"
+    steps += [("link", r, SEL_STAKES, s), ("link", r, SEL_POSTAGE_CONTRACT, p), ("link", r, SEL_ORACLE_CONTRACT, o),
+              ("link", o, SEL_POSTAGE_STAMP, p), ("link", s, SEL_ORACLE_CONTRACT, staking_oracle)]
+    warning = ""
+    if staking_oracle != o:
+        warning = ("the set's staking contract is the first one, whose OracleContract() is priceOracle, not priceOracle_2; "
+                   "wasp's start check compares the two and does not play redistribution_2 (add LC_SECOND_STAKING=1)")
+    return steps, warning
+
+
+def encode_args(args, addrs):
+    out = ""
+    for kind, v in args:
+        out += word(addrs[v]) if kind == "addr" else word(int(v))
+    return out
+
+
+def deploy_set(url, outdir, staking, postage, length, base_length):
+    """Deploys the second set of set_plan from the deployer of
+    OUTDIR/deployer.txt, with the artifacts of OUTDIR/set/ (built by
+    deploy-inner.sh), checks every role and link, and adds each new
+    contract to OUTDIR/deployed.json with its deploy block and, for
+    Redistribution and PriceOracle, its round length. OUTDIR/set.txt gets
+    one line per contract and the warning, if any."""
+    steps, warning = set_plan(staking, postage, length, base_length)
+    path = os.path.join(outdir, "deployed.json")
+    with open(path) as f:
+        d = json.load(f)
+    with open(os.path.join(outdir, "deployer.txt")) as f:
+        deployer = f.read().strip()
+    addrs = {k: v["address"] for k, v in d["contracts"].items()}
+    set_length = length if length is not None else base_length
+    lines = []
+    for st in steps:
+        if st[0] == "deploy":
+            _, name, art, args = st
+            with open(os.path.join(outdir, "set", art + ".json")) as f:
+                code = json.load(f)["bytecode"]
+            rc = send_receipt(url, deployer, {"data": code + encode_args(args, addrs), "gas": hex(16_000_000)})
+            addr = rc.get("contractAddress")
+            if not addr:
+                raise SystemExit(f"deploy of {name}: no contract address in the receipt")
+            addrs[name] = addr
+            entry = {"address": addr, "block": int(rc["blockNumber"], 16)}
+            if art in ("Redistribution", "PriceOracle"):
+                entry["round_length"] = set_length
+            d["contracts"][name] = entry
+            lines.append(f"{name} {addr} block {entry['block']}")
+        elif st[0] == "grant":
+            _, name, role, grantee = st
+            send_as(url, deployer, {"to": addrs[name], "data": SEL_GRANT_ROLE + word(role) + word(addrs[grantee])})
+            if int(call(url, addrs[name], SEL_HAS_ROLE + word(role) + word(addrs[grantee])), 16) != 1:
+                raise SystemExit(f"role {role} on {name} not granted to {grantee}")
+        elif st[0] == "call":
+            send_as(url, deployer, {"to": addrs[st[1]], "data": st[2]})
+        elif st[0] == "link":
+            _, name, sel, want = st
+            got = "0x" + call(url, addrs[name], sel)[-40:]
+            if got.lower() != addrs[want].lower():
+                raise SystemExit(f"link {name} {sel} answered {got}, want {want} {addrs[want]}")
+            lines.append(f"link {name} {sel} = {want}")
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(d, f, indent=2)
+        f.write("\n")
+    os.replace(tmp, path)
+    if warning:
+        lines.append("warning " + warning)
+    with open(os.path.join(outdir, "set.txt"), "w") as f:
+        f.write("\n".join(lines) + "\n")
+    print("\n".join(lines))
+    return d
+
+
+def pause(url, rundir, name):
+    """pause() on a contract of the run, sent by the deployer (the admin,
+    and the postage stamp's pauser), then paused() must be true. NAME is a
+    deployed.json name or staking_1, postage_1, staking_2, postage_2."""
+    c = load_run(rundir)
+    key = PAUSE_NAMES.get(name, name)
+    if key not in c or key == "deployer":
+        raise SystemExit(f"pause: no contract {name} in deployed.json")
+    b = send_as(url, c["deployer"], {"to": c[key], "data": SEL_PAUSE})
+    if int(call(url, c[key], SEL_PAUSED), 16) != 1:
+        raise SystemExit(f"pause: {name} does not report paused after block {b}")
+    print(f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} paused {name} ({key}) in block {b}")
+
+
+def parse_copy_args(args):
+    """copy-batches options: --except I[,I...] and --balance I=V
+    (repeatable). Returns (set of indexes, {index: balance})."""
+    skip, balances = set(), {}
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("--except", "--balance") and i + 1 < len(args):
+            v = args[i + 1]
+            i += 2
+            try:
+                if a == "--except":
+                    skip |= {int(x) for x in v.split(",")}
+                else:
+                    k, bal = v.split("=", 1)
+                    balances[int(k)] = int(bal)
+            except ValueError:
+                raise ValueError(f"copy-batches: {a} {v}: give numbers")
+        else:
+            raise ValueError(f"copy-batches: unknown option {a}")
+    if any(x < 0 for x in skip) or any(k < 0 or v < 1 for k, v in balances.items()):
+        raise ValueError("copy-batches: indexes from 0, balances from 1")
+    if skip & set(balances):
+        raise ValueError("copy-batches: a batch is both left out and given a balance")
+    return skip, balances
+
+
+def batch_ids(url, postage, from_block):
+    """The IDs of every batch created on postage, in the order of their
+    BatchCreated events."""
+    logs = rpc(url, "eth_getLogs", [{"address": postage, "topics": [TOPIC_BATCH_CREATED], "fromBlock": hex(from_block), "toBlock": "latest"}])
+    logs = sorted(logs, key=lambda lg: (int(lg["blockNumber"], 16), int(lg["logIndex"], 16)))
+    return ["0x" + lg["topics"][1][2:].lower().rjust(64, "0") for lg in logs]
+
+
+def import_list(url, postage, ids, skip, balances):
+    """The ImportBatch tuples (id, owner, depth, bucket depth, immutable,
+    remaining balance) of the batches of ids, read from postage now: the
+    current depth from batches(id), the remaining balance from
+    remainingBalance(id) unless balances gives another. Batches in skip,
+    and batches postage no longer has (owner 0), are left out. An index of
+    skip or balances that is not a batch is refused."""
+    bad = [i for i in sorted(skip | set(balances)) if i >= len(ids)]
+    if bad:
+        raise ValueError(f"copy-batches: no batch with index {bad[0]}; the postage stamp has {len(ids)}")
+    out, left = [], []
+    for i, bid in enumerate(ids):
+        if i in skip:
+            left.append((i, bid, "left out"))
+            continue
+        w = data_words(call(url, postage, SEL_BATCHES + word(bid)))
+        owner = "0x" + w[0][-40:]
+        if int(owner, 16) == 0:
+            left.append((i, bid, "not on the first postage stamp any more"))
+            continue
+        if i in balances:
+            rem = balances[i]
+        else:
+            rem = int(call(url, postage, SEL_REMAINING_BALANCE + word(bid)), 16)
+        out.append((i, bid, owner, int(w[1], 16), int(w[2], 16), int(w[3], 16) != 0, rem))
+    return out, left
+
+
+def encode_copy_batch_bulk(batches):
+    """copyBatchBulk calldata for (id, owner, depth, bucket depth,
+    immutable, remaining) tuples: a dynamic array of static tuples, so the
+    offset, the length, then six words per batch."""
+    data = SEL_COPY_BATCH_BULK + word(32) + word(len(batches))
+    for bid, owner, depth, bucket, immutable, rem in batches:
+        data += word(bid) + word(owner) + word(depth) + word(bucket) + word(1 if immutable else 0) + word(rem)
+    return data
+
+
+def copy_batches(url, rundir, args):
+    """Copies the batches of the first postage stamp into postageStamp_2
+    with copyBatchBulk, sent by the deployer, after funding postageStamp_2
+    with the BZZ the copies represent (sum of remaining balance times
+    2^depth), because copyBatch moves none. Every copy must emit
+    BatchCreated on postageStamp_2; a CopyBatchFailed exits."""
+    skip, balances = parse_copy_args(args)
+    c = load_run(rundir)
+    if "postageStamp_2" not in c:
+        raise SystemExit("copy-batches: deployed.json has no postageStamp_2: deploy with LC_SECOND_POSTAGE=1")
+    with open(os.path.join(rundir, "contracts", "deployed.json")) as f:
+        start = int(json.load(f)["contracts"]["postageStamp"]["block"])
+    ids = batch_ids(url, c["postageStamp"], start)
+    todo, left = import_list(url, c["postageStamp"], ids, skip, balances)
+    if not todo:
+        raise SystemExit("copy-batches: no batch to copy")
+    total = sum(rem << depth for _, _, _, depth, _, _, rem in todo)
+    send_as(url, c["deployer"], {"to": c["bzzToken"], "data": SEL_TRANSFER + word(c["postageStamp_2"]) + word(total)})
+    rc = send_receipt(url, c["deployer"], {"to": c["postageStamp_2"], "data": encode_copy_batch_bulk([t[1:] for t in todo]), "gas": hex(16_000_000)})
+    p2 = c["postageStamp_2"].lower()
+    created = [lg["topics"][1] for lg in rc.get("logs") or [] if (lg.get("address") or "").lower() == p2 and lg["topics"][0].lower() == TOPIC_BATCH_CREATED]
+    failed = [lg for lg in rc.get("logs") or [] if (lg.get("address") or "").lower() == p2 and lg["topics"][0].lower() == TOPIC_COPY_BATCH_FAILED]
+    b = int(rc["blockNumber"], 16)
+    now = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+    for i, bid, owner, depth, bucket, imm, rem in todo:
+        print(f"{now} copy batch {i} {bid} depth {depth} remaining {rem}{' (given)' if i in balances else ''}")
+    for i, bid, why in left:
+        print(f"{now} copy batch {i} {bid} {why}")
+    print(f"{now} copyBatchBulk in block {b}: {len(created)} of {len(todo)} copied, {total} BZZ units sent to postageStamp_2")
+    if failed or len(created) != len(todo):
+        raise SystemExit(f"copy-batches: {len(failed)} CopyBatchFailed events, {len(created)} of {len(todo)} batches created")
+
+
+def set_profile_yaml(deployed, block_time, length, switch_round=None, switch_block=None):
+    """A chain profile file for a switch to the second set (wasp #1028):
+    the redistribution versions list switches from redistribution (ABI
+    v0.9.4) to redistribution_2 (ABI v0.9.5) at switch_round, or at
+    switch_block with redistribution_2's round length; with staking_2, the
+    staking list switches at the same point. The block must be a first
+    block of a round under both lengths (rule V4 of the spec). The reveal
+    guard's cancel-at-remaining-blocks is set as profile_yaml does, for the
+    shorter of the two lengths. postageStamp_2 is not listed: a postage
+    versions list needs wasp #1027."""
+    c = deployed["contracts"]
+    if "redistribution_2" not in c:
+        raise ValueError("deployed.json has no redistribution_2: deploy with LC_SECOND_STAKING, LC_SECOND_POSTAGE or LC_SECOND_ROUND_LENGTH")
+    if (switch_round is None) == (switch_block is None):
+        raise ValueError("give either a switch round or a switch block")
+    l2 = int(c["redistribution_2"].get("round_length", length))
+    if switch_round is not None:
+        if l2 != length:
+            raise ValueError(f"redistribution_2 has {l2}-block rounds and the run {length}: give a switch block (switch-block), not a round")
+        if switch_round < 1:
+            raise ValueError("the switch round must be at least 1")
+        at = [f"from-round: {switch_round}"]
+        what = f"round {switch_round}"
+    else:
+        if switch_block < 1 or switch_block % length or switch_block % l2:
+            raise ValueError(f"the switch block {switch_block} must be a multiple of both round lengths, {length} and {l2}")
+        at = [f"from-block: {switch_block}", f"round-length: {l2}"]
+        what = f"block {switch_block} ({l2}-block rounds from there)"
+    ind = "        "
+    lines = [
+        "# Written by scripts/localchain (wasp #1028): the contracts switch",
+        f"# to the second set at {what}.",
+    ]
+    if "postageStamp_2" in c:
+        lines.append("# postageStamp_2 is not listed: postage versions need wasp #1027.")
+    lines += [
+        "name: localchain",
+        f"chain-id: {CHAIN_ID}",
+        "block-time:",
+        f"  fallback: {block_time:g}s",
+        "randomness: beacon",
+        "contracts:",
+        "  postage-stamp:",
+        f"    address: \"{c['postageStamp']['address']}\"",
+        f"    deploy-block: {int(c['postageStamp']['block'])}",
+        "  redistribution:",
+        "    versions:",
+        f"      - address: \"{c['redistribution']['address']}\"",
+        f"{ind}abi: v0.9.4",
+        f"{ind}from-round: 0",
+        f"      - address: \"{c['redistribution_2']['address']}\"",
+        f"{ind}abi: v0.9.5",
+    ] + [ind + a for a in at] + ["  staking:"]
+    if "staking_2" in c:
+        lines += [
+            "    versions:",
+            f"      - address: \"{c['staking']['address']}\"",
+            f"{ind}abi: v0.9.4",
+            f"{ind}from-round: 0",
+            f"      - address: \"{c['staking_2']['address']}\"",
+            f"{ind}abi: v0.9.4",
+        ] + [ind + a for a in at]
+    else:
+        lines.append(f"    address: \"{c['staking']['address']}\"")
+    lines += [
+        "tokens:",
+        "  swarm:",
+        f"    address: \"{c['bzzToken']['address']}\"",
+        "storage-incentives:",
+        f"  blocks-per-round: {length}",
+    ]
+    shortest = min(length, l2)
+    if shortest // 4 <= 20:
+        cancel = max(5, min(10, shortest // 4 - 1))
+        lines += ["  reveal-guard:", f"    cancel-at-remaining-blocks: {cancel}"]
+    lines += ["postage:", "  snapshot: off"]
+    return "\n".join(lines) + "\n"
+
+
+def write_atomic(path, text):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
 def main(argv):
     if len(argv) < 3:
         print(__doc__)
@@ -502,10 +910,21 @@ def main(argv):
         except ValueError as e:
             print(f"profile: {e}", file=sys.stderr)
             return 2
-        tmp = a[4] + ".tmp"
-        with open(tmp, "w") as f:
-            f.write(text)
-        os.replace(tmp, a[4])
+        write_atomic(a[4], text)
+        return 0
+    if cmd == "set-profile":
+        # chainctl.py set-profile DEPLOYED round|block N BLOCK_TIME L OUT
+        a = argv[2:]
+        try:
+            if len(a) != 6 or a[1] not in ("round", "block"):
+                raise ValueError("usage: set-profile DEPLOYED round|block N BLOCK_TIME L OUT")
+            n = int(a[2])
+            kw = {"switch_round": n} if a[1] == "round" else {"switch_block": n}
+            text = set_profile_yaml(json.load(open(a[0])), float(a[3]), int(a[4]), **kw)
+        except ValueError as e:
+            print(f"set-profile: {e}", file=sys.stderr)
+            return 2
+        write_atomic(a[5], text)
         return 0
     if cmd == "head":
         n = head(url)
@@ -551,6 +970,22 @@ def main(argv):
         save(url, a[0])
     elif cmd == "blocktime":
         blocktime(url, int(a[0]))
+    elif cmd == "deploy-set":
+        # deploy-set URL OUTDIR STAKING POSTAGE LENGTH BASE_L; STAKING and
+        # POSTAGE 0 or 1, LENGTH a round length or - for none
+        try:
+            deploy_set(url, a[0], a[1] == "1", a[2] == "1", None if a[3] == "-" else int(a[3]), int(a[4]))
+        except ValueError as e:
+            print(f"deploy-set: {e}", file=sys.stderr)
+            return 2
+    elif cmd == "pause":
+        pause(url, a[0], a[1])
+    elif cmd == "copy-batches":
+        try:
+            copy_batches(url, a[0], a[1:])
+        except ValueError as e:
+            print(e, file=sys.stderr)
+            return 2
     else:
         print(__doc__)
         return 2

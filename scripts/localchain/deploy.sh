@@ -31,7 +31,20 @@
 # oracle, and granted their roles. Its address goes to deployed.json as
 # redistribution_v095.
 #
-# RPC_PORT dry compiles both builds and checks their bytecode without a
+# With LC_SECOND_STAKING=1, LC_SECOND_POSTAGE=1 or LC_SECOND_ROUND_LENGTH=L1
+# (any of them together) it also builds a second contract set for the
+# contract switch measurements (wasp #1028): a copy of the image's tree with
+# the v0.9.5 Redistribution.sol (the same pinned file) and ROUND_LENGTH set
+# to L1, or to the run's length without LC_SECOND_ROUND_LENGTH, in both
+# Redistribution.sol and PriceOracle.sol. Its StakeRegistry and PostageStamp
+# must reproduce the image's bytecode, and at 152 its PriceOracle too and
+# its Redistribution the ABI module v0.9.5 code. Their artifacts go to
+# OUT_DIR/set/, and chainctl.py deploy-set deploys the set from the host:
+# redistribution_2 always, staking_2, postageStamp_2 and priceOracle_2 as
+# needed, each added to deployed.json, with every role and link read back
+# (OUT_DIR/set.txt).
+#
+# RPC_PORT dry compiles every build and checks their bytecode without a
 # chain: the step to run before a local-chain run. The container keeps
 # network access for the compiler download.
 #
@@ -76,13 +89,47 @@ if [ "$L" -lt 32 ] || [ "$L" -gt 65535 ]; then
 	echo "round length $L outside 32..65535" >&2
 	exit 2
 fi
+# The second contract set (wasp #1028): SET_LENGTH is the round length it
+# is built with, empty when no set is asked for.
+SET_STAKING=${LC_SECOND_STAKING:-}
+SET_POSTAGE=${LC_SECOND_POSTAGE:-}
+SET_L=${LC_SECOND_ROUND_LENGTH:-}
+for v in "$SET_STAKING" "$SET_POSTAGE"; do
+	case $v in '' | 1) ;; *)
+		echo "LC_SECOND_STAKING and LC_SECOND_POSTAGE must be 1 or unset" >&2
+		exit 2
+		;;
+	esac
+done
+case $SET_L in
+'') ;;
+*[!0-9]*)
+	echo "LC_SECOND_ROUND_LENGTH must be a number" >&2
+	exit 2
+	;;
+*)
+	if [ "$SET_L" -lt 32 ] || [ "$SET_L" -gt 65535 ] || [ "$SET_L" = "$L" ]; then
+		echo "LC_SECOND_ROUND_LENGTH $SET_L: 32..65535 and not the run's $L" >&2
+		exit 2
+	fi
+	;;
+esac
+SET_LENGTH=
+if [ -n "$SET_STAKING$SET_POSTAGE$SET_L" ]; then
+	SET_LENGTH=${SET_L:-$L}
+fi
 mkdir -p "$OUT" "$CACHE"
 OUT=$(cd "$OUT" && pwd)
 
-SECOND_MOUNT=()
 case $SECOND in
-'') ;;
-v0.9.5)
+'' | v0.9.5) ;;
+*)
+	echo "LC_SECOND_REDISTRIBUTION $SECOND: only v0.9.5 is known" >&2
+	exit 2
+	;;
+esac
+SECOND_MOUNT=()
+if [ -n "$SECOND$SET_LENGTH" ]; then
 	SRC=$(dirname "$CACHE")/Redistribution-$SI_V095_COMMIT.sol
 	if [ ! -f "$SRC" ]; then
 		curl -sSfL -o "$SRC.part" "https://raw.githubusercontent.com/ethersphere/storage-incentives/$SI_V095_COMMIT/src/Redistribution.sol"
@@ -96,12 +143,7 @@ v0.9.5)
 	echo "second_source_commit $SI_V095_COMMIT" >"$OUT/second.txt"
 	echo "second_source_sha256 $SI_V095_SHA256" >>"$OUT/second.txt"
 	SECOND_MOUNT=(-v "$SRC:/si-v095/Redistribution.sol:ro")
-	;;
-*)
-	echo "LC_SECOND_REDISTRIBUTION $SECOND: only v0.9.5 is known" >&2
-	exit 2
-	;;
-esac
+fi
 
 if [ "$PORT" = dry ]; then
 	# no chain; the network stays for hardhat's compiler download, which
@@ -132,7 +174,7 @@ docker run --rm --name "$NAME" --network "$NET" \
 	-v "$OUT:/out" \
 	-v "$HERE/deploy-inner.sh:/lc/deploy-inner.sh:ro" \
 	-v "$HERE/deploy-helpers.js:/lc/deploy-helpers.js:ro" \
-	-e "GAS_BURN_REVEAL=$BURN_REVEAL" -e "GAS_BURN_CLAIM=$BURN_CLAIM" \
+	-e "GAS_BURN_REVEAL=$BURN_REVEAL" -e "GAS_BURN_CLAIM=$BURN_CLAIM" -e "SET_LENGTH=$SET_LENGTH" \
 	${SECOND_MOUNT[@]+"${SECOND_MOUNT[@]}"} \
 	--entrypoint sh "$IMG" /lc/deploy-inner.sh "$L" "$URL" "$NETWORK_ID" "$SECOND"
 
@@ -144,6 +186,15 @@ fi
 grep -q '"redistribution"' "$OUT/deployed.json"
 if [ -n "$SECOND" ]; then
 	grep -q '"redistribution_v095"' "$OUT/deployed.json"
+fi
+if [ -n "$SET_LENGTH" ]; then
+	# from the host, which reaches anvil on its loopback
+	PYTHONDONTWRITEBYTECODE=1 "${PYTHON:-python3}" "$HERE/chainctl.py" deploy-set "http://127.0.0.1:$PORT" "$OUT" \
+		"${SET_STAKING:-0}" "${SET_POSTAGE:-0}" "${SET_L:--}" "$L" >"$OUT/deploy-set.log" 2>&1 || {
+		tail -20 "$OUT/deploy-set.log" >&2
+		exit 2
+	}
+	grep -q '"redistribution_2"' "$OUT/deployed.json"
 fi
 echo "deployed round length $L"
 cat "$OUT/build.txt"

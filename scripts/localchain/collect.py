@@ -376,6 +376,9 @@ def build_rows(length, logs, txs, heads, polls, checks, step_backs=(), sent=None
             continue
         r = row(t["node"], int(t["round"]))
         cell = f"{t['block']}(+{t['phase_block']},{t['phase']},{t['status']}{(',' + t['error']) if t['error'] else ''})"
+        # a transaction to a later Redistribution (wasp #1028) names it
+        if t.get("contract") not in (None, "", "redistribution"):
+            cell += "@" + t["contract"]
         k = t["kind"]
         if k in ("commit", "reveal", "claim"):
             r[k] = (r[k] + " " + cell).strip()
@@ -494,10 +497,19 @@ def summarise(meta, rows, nodes, txs, header_rows, no_chain=None):
     fr = full_rounds(rows, nodes)
     lines.append("")
     lines.append(f"- rounds with every commit and reveal ok and a claim ok: {fr}; longest run of consecutive rounds: {longest_streak(fr)}")
+    per = {}
+    for t in txs:
+        k = t.get("contract") or "redistribution"
+        per[k] = per.get(k, 0) + 1
+    if len(per) > 1:
+        # wasp #1028: every listed Redistribution is scanned, and the round
+        # of a transaction is that contract's round
+        lines.append("- lottery transactions per contract: " + ", ".join(f"{k} {v}" for k, v in sorted(per.items())))
     reverted = [t for t in txs if t["status"] != "ok"]
     lines.append(f"- reverted lottery transactions: {len(reverted)}")
     for t in reverted:
-        lines.append(f"  - round {t['round']} block {t['block']} (+{t['phase_block']}, contract phase {t['phase']}): {t['kind']} by {t['node']}, {t['error'] or 'no data'}")
+        on = f" on {t['contract']}" if t.get("contract") not in (None, "", "redistribution") else ""
+        lines.append(f"  - round {t['round']} block {t['block']} (+{t['phase_block']}, contract phase {t['phase']}): {t['kind']} by {t['node']}{on}, {t['error'] or 'no data'}")
     return "\n".join(lines) + "\n"
 
 

@@ -21,6 +21,13 @@ CONTROL is a JSON file read again whenever it changes:
   {"mode": "nologs-error"}            eth_getLogs answers with an error;
                                       every other method is forwarded (wasp
                                       #1001)
+  {"mode": "logs-delay", "delay": S}  every eth_getLogs is held S seconds,
+                                      then forwarded; every other method
+                                      is forwarded at once. The answer is
+                                      complete, only late, so a node's
+                                      postage view falls behind by about
+                                      S / block time blocks without losing
+                                      an event (wasp #1028, condition M9)
 
 Every eth_sendRawTransaction passed on, in any mode, is written to LOG as
 one line: "<unix time> sent" with the transaction hash the upstream
@@ -268,6 +275,11 @@ class Proxy:
         if mode == "nologs-error" and m == "eth_getLogs":
             self.log.write(f"{time.time():.3f} refused eth_getLogs\n")
             return error(req.get("id"), "localchain proxy: eth_getLogs refused", -32603)
+        if mode == "logs-delay" and m == "eth_getLogs":
+            d = float(ctl.get("delay", 0))
+            self.log.write(f"{time.time():.3f} delayed eth_getLogs {d:g}s\n")
+            time.sleep(d)
+            return self.forward(req)
         if mode == "nocall-silent" and m == "eth_call":
             self.log.write(f"{time.time():.3f} held eth_call\n")
             time.sleep(float(ctl.get("hold", 60)))

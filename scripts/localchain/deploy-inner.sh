@@ -2,7 +2,9 @@
 # Runs inside the ethersphere/bee-localchain image (busybox sh), started by
 # deploy.sh. Usage: deploy-inner.sh ROUND_LENGTH RPC_URL NETWORK_ID [SECOND]
 # SECOND v0.9.5 also builds and deploys the storage-incentives v0.9.5
-# Redistribution mounted at /si-v095 (wasp #1001).
+# Redistribution mounted at /si-v095 (wasp #1001). The environment
+# variable SET_LENGTH also builds the second contract set of wasp #1028
+# with that round length, from the same file.
 set -eu
 L=$1
 URL=$2
@@ -16,7 +18,8 @@ mkdir -p /tmp/orig
 cp src/Redistribution.sol src/PriceOracle.sol hardhat.config.ts helper-hardhat-config.ts /tmp/orig/
 cp -R artifacts /tmp/orig-artifacts
 # a clean copy of the v0.9.4 tree, with node_modules, for the second build
-if [ -n "$SECOND" ]; then
+# and the second set's
+if [ -n "$SECOND${SET_LENGTH:-}" ]; then
 	mkdir -p /tmp/orig-app
 	cp -R /app/. /tmp/orig-app/
 fi
@@ -125,6 +128,54 @@ if [ "$SECOND" = v0.9.5 ]; then
 		if ! node "$H" deploy-second "$URL" "$ART" /out/deployed.json >/out/deploy-v095.log 2>&1; then
 			tail -20 /out/deploy-v095.log >&2
 			exit 9
+		fi
+	fi
+fi
+
+# The second contract set (wasp #1028), when SET_LENGTH is set: a copy of
+# the v0.9.4 tree with the v0.9.5 Redistribution.sol and ROUND_LENGTH =
+# SET_LENGTH in Redistribution.sol and PriceOracle.sol. Its StakeRegistry
+# and PostageStamp must reproduce the image's bytecode; at 152 its
+# PriceOracle must too, and its Redistribution the ABI module v0.9.5 code.
+# The artifacts go to /out/set; chainctl.py deploy-set deploys them from
+# the host.
+if [ -n "${SET_LENGTH:-}" ]; then
+	W=/tmp/si-set
+	rm -rf "$W"
+	mkdir -p "$W" /out/set
+	cp -R /tmp/orig-app/. "$W"/
+	cp /si-v095/Redistribution.sol "$W/src/Redistribution.sol"
+	cp /si-v095/Redistribution.sol /tmp/orig-set-redis.sol
+	cp "$W/src/PriceOracle.sol" /tmp/orig-set-oracle.sol
+	edit "$W/src/Redistribution.sol" "uint256 private constant ROUND_LENGTH = 152;" "uint256 private constant ROUND_LENGTH = $SET_LENGTH;"
+	if [ "$SET_LENGTH" -gt 255 ]; then
+		edit "$W/src/PriceOracle.sol" "uint8 private constant ROUND_LENGTH = 152;" "uint16 private constant ROUND_LENGTH = $SET_LENGTH;"
+	else
+		edit "$W/src/PriceOracle.sol" "uint8 private constant ROUND_LENGTH = 152;" "uint8 private constant ROUND_LENGTH = $SET_LENGTH;"
+	fi
+	{
+		echo "# second contract set (wasp #1028)"
+		diff -u /tmp/orig-set-redis.sol "$W/src/Redistribution.sol" || true
+		diff -u /tmp/orig-set-oracle.sol "$W/src/PriceOracle.sol" || true
+	} >>/out/diff.patch
+	if ! (cd "$W" && npx hardhat compile --force) >/out/compile-set.log 2>&1; then
+		tail -20 /out/compile-set.log >&2
+		exit 10
+	fi
+	echo "set_round_length $SET_LENGTH" >>/out/build.txt
+	node "$H" export-set "$W/artifacts" /tmp/orig-artifacts /out/set >>/out/build.txt
+	node "$H" compare-bin "$W/artifacts/src/Redistribution.sol/Redistribution.json" 80c1d9bad26847f5d33cf28e188876550be23356d47ad4c7e5871de907882ea0 586ee8f87e0dd38843bd208f6f229df38c76ff0b3343d562f2567e13beb3ae56 | sed 's/^/set_/' >>/out/build.txt
+	for c in StakeRegistry PostageStamp; do
+		if ! grep -q "^set_same_bytecode_as_image_$c true$" /out/build.txt; then
+			echo "the second set's $c did not reproduce the image bytecode" >&2
+			exit 11
+		fi
+	done
+	if [ "$SET_LENGTH" = 152 ]; then
+		if ! grep -q '^set_same_bytecode_as_image_PriceOracle true$' /out/build.txt ||
+			! grep -q '^set_same_code_as_abi_module_Redistribution_v095 true$' /out/build.txt; then
+			echo "the second set at 152 did not reproduce the image's PriceOracle or the ABI module v0.9.5 Redistribution" >&2
+			exit 11
 		fi
 	fi
 fi

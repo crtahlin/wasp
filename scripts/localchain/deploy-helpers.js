@@ -31,6 +31,12 @@
 //                             that were zero, fresh ones on every call, so
 //                             that each uses a known larger amount of gas
 //                             (wasp #910); the contract's ABI does not change
+//   export-set ART ORIG OUT   the second contract set (wasp #1028): write the
+//                             abi and creation bytecode of Redistribution,
+//                             PriceOracle, StakeRegistry and PostageStamp of
+//                             the build ART to OUT/<name>.json, and print
+//                             whether all but Redistribution have the
+//                             deployed bytecode of the image's build ORIG
 'use strict';
 const fs = require('fs');
 const path = require('path');
@@ -138,6 +144,31 @@ const BURN_ANCHORS = {
   claim: '        winnerSelection();',
 };
 
+// The contracts of the second set (wasp #1028), by artifact path under
+// artifacts/src.
+const SET_CONTRACTS = {
+  Redistribution: 'Redistribution.sol/Redistribution.json',
+  PriceOracle: 'PriceOracle.sol/PriceOracle.json',
+  StakeRegistry: 'Staking.sol/StakeRegistry.json',
+  PostageStamp: 'PostageStamp.sol/PostageStamp.json',
+};
+
+// exportSet writes the abi and creation bytecode of each set contract of
+// the build in artDir to outDir/<name>.json, and prints, for every one but
+// Redistribution, whether its deployed bytecode equals the image's in
+// origDir.
+function exportSet(artDir, origDir, outDir) {
+  fs.mkdirSync(outDir, { recursive: true });
+  for (const [name, rel] of Object.entries(SET_CONTRACTS)) {
+    const a = JSON.parse(fs.readFileSync(path.join(artDir, 'src', rel), 'utf8'));
+    if (!/^0x[0-9a-fA-F]+$/.test(a.bytecode || '')) throw new Error('export-set: no bytecode for ' + name);
+    fs.writeFileSync(path.join(outDir, name + '.json'), JSON.stringify({ abi: a.abi, bytecode: a.bytecode }) + '\n');
+    if (name === 'Redistribution') continue;
+    const b = JSON.parse(fs.readFileSync(path.join(origDir, 'src', rel), 'utf8'));
+    console.log('set_same_bytecode_as_image_' + name + ' ' + (a.deployedBytecode === b.deployedBytecode));
+  }
+}
+
 function burnLoop(n) {
   return ' for (uint256 gasBurnI = 0; gasBurnI < ' + n + '; gasBurnI++) { gasBurnSlots[++gasBurnNext] = 1; }';
 }
@@ -172,6 +203,7 @@ function burnGas(file, reveal, claim) {
     case 'summarise': return summarise(a1);
     case 'compare-bin': return compareBin(a1, a2, a3);
     case 'deploy-second': return deploySecond(a1, a2, a3);
+    case 'export-set': return exportSet(a1, a2, a3);
     default: throw new Error('unknown command ' + cmd);
   }
 })().catch((e) => {
