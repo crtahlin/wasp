@@ -313,3 +313,18 @@ func (db *DB) HoldReserveHasSlots() (release func()) {
 		}
 	}
 }
+
+// gatedStorage stands in for the transaction store: StopAdmitting blocks
+// until release is closed, as it does while admitted work finishes.
+type gatedStorage struct {
+	transaction.Storage
+	release <-chan struct{}
+}
+
+func (s gatedStorage) StopAdmitting(func(int64)) { <-s.release }
+
+// BlockStoreWork makes Close's wait for admitted store work last until
+// release is closed (#1053).
+func BlockStoreWork(db *DB, release <-chan struct{}) {
+	db.storage = gatedStorage{release: release}
+}

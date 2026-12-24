@@ -137,6 +137,11 @@ type Bee struct {
 	// built, so a stop can wait for a pending reveal.
 	revealGuard       revealGuard
 	stopWaitForReveal bool
+	// stopProgressInterval and stopProgressWarnAfter time the stop progress
+	// line; zero means the packaged values. Fields so a test can shorten
+	// them (#1053).
+	stopProgressInterval  time.Duration
+	stopProgressWarnAfter time.Duration
 }
 
 // revealGuard is what Shutdown needs of the storage-lottery Revealer.
@@ -2234,9 +2239,20 @@ type shutdownSteps struct {
 	chain         func()                    // revealer, transactions, chain client
 	rest          func()                    // the remaining services
 	stateStore    func()                    // last
+	// progress writes the stop progress line until its channel is closed
+	// (#1053); nil writes none.
+	progress func(done <-chan struct{})
 }
 
 func runShutdown(ctx context.Context, s shutdownSteps) {
+	if s.progress != nil {
+		done := make(chan struct{})
+		var reporter sync.WaitGroup
+		reporter.Go(func() { s.progress(done) })
+		defer reporter.Wait()
+		defer close(done)
+	}
+
 	s.refuseCommits()
 	s.api()
 	s.services()
@@ -2310,26 +2326,40 @@ func (b *Bee) Shutdown(ctx context.Context) error {
 	if b.p2pHalter != nil {
 		b.p2pHalter.Halt()
 	}
-	// tryClose is a convenient closure which decrease
-	// repetitive io.Closer tryClose procedure.
-	tryClose := func(c io.Closer, component string) {
+	// progress names what the stop waits on in the "stop in progress"
+	// line (#1053).
+	progress := newStopProgress(b.localstoreCloser)
+	interval, warnAfter := b.stopProgressTiming()
+
+	// closeComponent closes c, records an error in mErr and returns it.
+	closeComponent := func(c io.Closer, component string) error {
 		if c == nil {
-			return
+			return nil
 		}
 
 		start := time.Now()
 		b.logger.Debug("starting shutdown", "component", component)
+		progress.begin(component)
 		defer func() {
+			progress.end(component)
 			b.logger.Debug("finished shutdown", "component", component, "elapsed", time.Since(start))
 		}()
-		if err := c.Close(); err != nil {
+		err := c.Close()
+		if err != nil {
 			mErrMu.Lock()
 			mErr = multierror.Append(mErr, fmt.Errorf("%s: %w", component, err))
 			mErrMu.Unlock()
 		}
+		return err
 	}
+	// tryClose is a convenient closure which decrease
+	// repetitive io.Closer tryClose procedure.
+	tryClose := func(c io.Closer, component string) { _ = closeComponent(c, component) }
 
 	runShutdown(ctx, shutdownSteps{
+		progress: func(done <-chan struct{}) {
+			progress.report(done, b.logger, interval, warnAfter)
+		},
 		refuseCommits: func() {
 			if b.revealGuard != nil {
 				b.revealGuard.BeginShutdown()
@@ -2342,6 +2372,8 @@ func (b *Bee) Shutdown(ctx context.Context) error {
 			defer cancel()
 
 			if b.apiServer != nil {
+				progress.begin(stopStepAPIServer)
+				defer progress.end(stopStepAPIServer)
 				if err := b.apiServer.Shutdown(ctx); err != nil {
 					mErrMu.Lock()
 					mErr = multierror.Append(mErr, fmt.Errorf("api server: %w", err))
@@ -2365,12 +2397,15 @@ func (b *Bee) Shutdown(ctx context.Context) error {
 			// the agent samples the localstore, so it stops first; the
 			// reveal wait does not need it
 			tryClose(b.storageIncetivesCloser, "storage incentives agent")
-			tryClose(b.localstoreCloser, "localstore")
+			// with no localstore there is no store to leave dirty
+			progress.storeDone(closeComponent(b.localstoreCloser, stopStepLocalstore))
 		},
 		waitReveal: func(ctx context.Context) {
 			if b.revealGuard == nil || !b.stopWaitForReveal {
 				return
 			}
+			progress.begin(stopStepRevealWait)
+			defer progress.end(stopStepRevealWait)
 			if err := b.revealGuard.Wait(ctx); err != nil {
 				b.logger.Info("stop: the storage-lottery reveal wait ended early", "error", err)
 			}
