@@ -74,13 +74,24 @@ times more per commit (measured: below).
    files (names ending in `.log`) and passes every other call and every
    other file through unchanged. Pebble's own syncs of its table files, its
    MANIFEST and its directories are untouched. The in-memory store (empty
-   path) is not wrapped.
+   path) is not wrapped. Closing a WAL file still syncs it: Pebble closes
+   the previous WAL when it starts a new one (once per memtable) and
+   relies on that file being synced, so that after a power loss only the
+   newest WAL can end in a torn record; otherwise the store can refuse to
+   open (Pebble v1.1.5 `rotateWAL` in `db.go`, and the strict WAL tail
+   check in `open.go`). That is one `fsync` per WAL file, as before.
+   (Amended during implementation, after review.)
 3. `Store.PutSync` keeps its meaning, a write that survives a power loss.
-   It must still `fsync` the WAL: for example by keeping a handle to the
-   current WAL file in the wrapper and calling its real `Sync` after the
-   write returns. No index store caller uses `PutSync` today (code: its
-   callers are on the state store, which is goleveldb), so this is about
-   not breaking the interface, not about a current path.
+   It must still `fsync` the WAL. The wrapper keeps a count of `PutSync`
+   calls in progress, and while it is above zero the WAL file's syncs reach
+   the disk, so the sync that Pebble's WAL writer makes for that write is a
+   real one, made by the only goroutine that touches the file. (The first
+   implementation kept a handle to the current WAL file and synced it from
+   `PutSync`; review found that this panics in Pebble's disk-health
+   checker under concurrent writes and can sync a file Pebble has closed.)
+   No index store caller uses `PutSync` today (code: its callers are on the
+   state store, which is goleveldb), so this is about not breaking the
+   interface, not about a current path.
 
 So each commit costs one `write` call, shared by concurrent commits, and
 no `fsync`. This is the protection goleveldb gives, and so what Bee gives:
