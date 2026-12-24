@@ -116,6 +116,17 @@ and write-slowdown triggers exposed as settings. The index store is closed after
 the reserve worker stops, rather than racing it, which is what caused a shutdown
 segfault and a write-ahead log replay on the next start. Optional SIMD hashing.
 
+**Stopping a node.** The packaged stop timeouts are 600 s (systemd) and 10
+minutes (Docker Compose), so a stop that waits for a storage-lottery reveal is
+not killed: a kill before the store closes costs a full recovery at the next
+start. A stop that lasts more than 30 s says what it waits on and whether the
+store has closed. On upgrading: the stop during the upgrade itself still runs
+under the old unit, which kills the node after 90 s from v0.1.5 and 300 s from
+a v0.1.6 release candidate, so upgrade when `revealPending` is `false`; a deb or
+rpm upgrade holds `apt` or `dnf` for the whole stop; after an rpm upgrade run
+`systemctl daemon-reload`. See
+[stopping a node](docs/operators/stopping-a-node.md).
+
 **Accounting and settlement.** Overdraft limits and payment amounts stay correct
 when the clock steps backwards. Cheque allocation is serialized per beneficiary.
 Chain calls are off the cheque path.
@@ -135,6 +146,8 @@ numbers are this fork's own line and `bee version` reports both.
 - [`docs/operators/chain-switch.md`](docs/operators/chain-switch.md): what an
   operator does before, during and after a change of the chain under the node,
   such as Gnosis Chain's move to 2-second blocks
+- [`docs/operators/stopping-a-node.md`](docs/operators/stopping-a-node.md): how
+  long a stop takes, what a kill costs, and how to restart a node safely
 - [`docs/ROADMAP.md`](docs/ROADMAP.md), what is planned
 - [`docs/experiments/INDEX.md`](docs/experiments/INDEX.md), what has landed, and
   what came of it, including the things that did not work
