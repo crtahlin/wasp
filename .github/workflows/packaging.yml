@@ -54,6 +54,10 @@ jobs:
       - name: Check deb/rpm Conflicts and Replaces
         run: python3 packaging/check-package-relationships.py
 
+      - name: Test the stop timeout check
+        # #1053: the duration parser and the unit reading behind the check.
+        run: python3 packaging/test_check_package_relationships.py
+
       - name: Check the release notes can be built
         # release.yaml assembles a release's notes by pattern, from the README
         # highlights block and the newest CHANGELOG.md section. Neither

@@ -120,12 +120,14 @@ segfault and a write-ahead log replay on the next start. Optional SIMD hashing.
 minutes (Docker Compose), so a stop that waits for a storage-lottery reveal is
 not killed: a kill before the store closes costs a full recovery at the next
 start. A stop that lasts more than 30 s says what it waits on and whether the
-store has closed. On upgrading: the stop during the upgrade itself still runs
-under the old unit, which kills the node after 90 s from v0.1.5 and 300 s from
-a v0.1.6 release candidate, so upgrade when `revealPending` is `false`; a deb or
-rpm upgrade holds `apt` or `dnf` for the whole stop; after an rpm upgrade run
-`systemctl daemon-reload`. See
-[stopping a node](docs/operators/stopping-a-node.md).
+store has closed. On upgrading, the stop during the upgrade itself still runs
+under the old unit's timeout. From v0.1.5, which has no reveal wait, that is
+90 s, and a stop between a commit and its reveal loses the reveal: upgrade
+only when `GET /redistributionstate` shows `phase` `claim`, or a
+`lastPlayedRound` below `round`. From a v0.1.6 release candidate it is 300 s:
+upgrade when `revealPending` is `false`. A deb or rpm upgrade holds `apt` or
+`dnf` for the whole stop; after an rpm upgrade run `systemctl daemon-reload`.
+See [stopping a node](docs/operators/stopping-a-node.md).
 
 **Accounting and settlement.** Overdraft limits and payment amounts stay correct
 when the clock steps backwards. Cheque allocation is serialized per beneficiary.

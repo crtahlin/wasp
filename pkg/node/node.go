@@ -2331,10 +2331,12 @@ func (b *Bee) Shutdown(ctx context.Context) error {
 	progress := newStopProgress(b.localstoreCloser)
 	interval, warnAfter := b.stopProgressTiming()
 
-	// closeComponent closes c, records an error in mErr and returns it.
-	closeComponent := func(c io.Closer, component string) error {
+	// closeComponent closes c and records an error in mErr. closed, when
+	// not nil, gets Close's result before the component leaves waiting_on,
+	// so no progress line misses both.
+	closeComponent := func(c io.Closer, component string, closed func(error)) {
 		if c == nil {
-			return nil
+			return
 		}
 
 		start := time.Now()
@@ -2345,16 +2347,18 @@ func (b *Bee) Shutdown(ctx context.Context) error {
 			b.logger.Debug("finished shutdown", "component", component, "elapsed", time.Since(start))
 		}()
 		err := c.Close()
+		if closed != nil {
+			closed(err)
+		}
 		if err != nil {
 			mErrMu.Lock()
 			mErr = multierror.Append(mErr, fmt.Errorf("%s: %w", component, err))
 			mErrMu.Unlock()
 		}
-		return err
 	}
 	// tryClose is a convenient closure which decrease
 	// repetitive io.Closer tryClose procedure.
-	tryClose := func(c io.Closer, component string) { _ = closeComponent(c, component) }
+	tryClose := func(c io.Closer, component string) { closeComponent(c, component, nil) }
 
 	runShutdown(ctx, shutdownSteps{
 		progress: func(done <-chan struct{}) {
@@ -2397,8 +2401,12 @@ func (b *Bee) Shutdown(ctx context.Context) error {
 			// the agent samples the localstore, so it stops first; the
 			// reveal wait does not need it
 			tryClose(b.storageIncetivesCloser, "storage incentives agent")
-			// with no localstore there is no store to leave dirty
-			progress.storeDone(closeComponent(b.localstoreCloser, stopStepLocalstore))
+			if b.localstoreCloser == nil {
+				// no store, so none to leave dirty
+				progress.storeDone(nil)
+				return
+			}
+			closeComponent(b.localstoreCloser, stopStepLocalstore, progress.storeDone)
 		},
 		waitReveal: func(ctx context.Context) {
 			if b.revealGuard == nil || !b.stopWaitForReveal {

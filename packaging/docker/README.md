@@ -43,11 +43,14 @@ From logs find URL line with `on sepolia you can get both sepolia eth and sepoli
 docker-compose logs -f bee-1
 ```
 
-Update services with
+Update services by changing the release tag in the `image:` line of
+`docker-compose.yml` to the new version, then
 
 ```bash
 docker-compose pull && docker-compose up -d
 ```
+
+The tag is pinned, so `pull` alone does not bring a new release.
 
 ## Stopping a staked node
 
@@ -67,12 +70,14 @@ or a shorter `docker stop -t`. See
 [stopping a node](../../docs/operators/stopping-a-node.md).
 
 The compose file runs `ghcr.io/crtahlin/wasp` at a release tag. Change the
-tag to the release you want; there is no `stable` tag.
+tag to the release you want; there is no `stable` tag. The image is built
+for linux/amd64 only, so an arm64 host cannot run it; install the arm64
+package there instead.
 
 ## Running multiple Bee nodes
 
 It is easy to run multiple bee nodes with docker compose by adding more services to `docker-compose.yaml`
-To do so, open `docker-compose.yaml`, copy lines 4-54 and past this after line 54 (whole bee-1 section).
+To do so, open `docker-compose.yaml`, copy lines 4-96 and paste them after line 96 (the whole bee-1 section, from `bee-1:` to `command: start`).
 In the copied lines, replace all occurrences of `bee-1` with `bee-2` and adjust the `API_ADDR` and `P2P_ADDR` to respectively `1733`, `1734.`
 Lastly, add your newly configured services under `volumes` (last lines), such that it looks like:
 

@@ -418,7 +418,9 @@ on a node that has stake stranded in one of them. `stake-recovery-on-startup` is
   [#1053](https://github.com/crtahlin/wasp/issues/1053); in `main`; v0.1.5
   packages no stop timeout, and the v0.1.6 release candidates have 300 s and
   5m). The stop during an upgrade still runs under the old unit's timeout:
-  90 s from v0.1.5, 300 s from a v0.1.6 release candidate. See
+  300 s from a v0.1.6 release candidate; 90 s from v0.1.5, which has no
+  reveal wait at all, so there a stop between a commit and its reveal loses
+  the reveal whatever the timeout. See
   [stopping a node](operators/stopping-a-node.md). As a Windows service
   the node reports "stop pending" once, with no wait hint or progress, and
   runs the stop to its end: a stop from the service manager is expected to
@@ -434,6 +436,11 @@ on a node that has stake stranded in one of them. `stake-recovery-on-startup` is
   nothing on Docker Hub, Quay, Gemfury, Homebrew or Scoop, no GPG signing, no
   `stable` image tag, and no ARM container images
   ([#51](https://github.com/crtahlin/wasp/pull/51)).
+- **The compose file runs wasp.** `packaging/docker/docker-compose.yml` runs
+  `ghcr.io/crtahlin/wasp` pinned to a release tag, set after each release;
+  Bee v2.8.5's runs `ethersphere/bee:stable`. Before this, wasp's compose file
+  also ran Bee's image, so its stop timeout protected no wasp node (`main`,
+  [#1053](https://github.com/crtahlin/wasp/issues/1053)).
 
 ## Repository and CI
 

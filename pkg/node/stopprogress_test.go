@@ -7,6 +7,8 @@ package node
 import (
 	"context"
 	"errors"
+	"net"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -223,6 +225,73 @@ func TestStopProgressQuietForAShortStop(t *testing.T) {
 	time.Sleep(20 * time.Millisecond)
 	if lines := progressLines(buf); len(lines) != 0 {
 		t.Fatalf("a short stop wrote %d progress lines: %v", len(lines), lines)
+	}
+}
+
+// With no localstore there is no store to leave dirty: store_closed=true.
+func TestStopProgressNoLocalstore(t *testing.T) {
+	t.Parallel()
+
+	buf := &syncBuffer{}
+	reveal := make(chan struct{})
+	b := newProgressTestBee(buf, nil, reveal, 10*time.Millisecond, time.Hour)
+	b.localstoreCloser = nil
+	done := shutdownAsync(t, b)
+
+	waitForLine(t, buf, []string{"reveal-wait", `"store_closed"="true"`}, []string{"localstore"})
+
+	close(reveal)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The API server's shutdown is named while it waits for a request in
+// progress.
+func TestStopProgressNamesTheAPIServer(t *testing.T) {
+	t.Parallel()
+
+	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	inHandler, releaseHandler := make(chan struct{}), make(chan struct{})
+	srv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			close(inHandler)
+			<-releaseHandler
+		}),
+		ReadHeaderTimeout: time.Second,
+	}
+	go func() { _ = srv.Serve(ln) }()
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://"+ln.Addr().String(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		resp, err := http.DefaultClient.Do(req)
+		if err == nil {
+			_ = resp.Body.Close()
+		}
+	}()
+	select {
+	case <-inHandler:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the request did not reach the handler")
+	}
+
+	buf := &syncBuffer{}
+	reveal := make(chan struct{})
+	close(reveal)
+	b := newProgressTestBee(buf, &blockingStore{}, reveal, 10*time.Millisecond, time.Hour)
+	b.apiServer = srv
+	done := shutdownAsync(t, b)
+
+	waitForLine(t, buf, []string{"api server", `"store_closed"="false"`}, nil)
+
+	close(releaseHandler)
+	if err := <-done; err != nil {
+		t.Fatal(err)
 	}
 }
 

@@ -29,7 +29,7 @@ Each statement that is not an instruction says where it comes from: **code**
 ## How long a stop takes
 
 - A normal stop takes seconds.
-- With a reveal pending, a stop waits for the reveal: about 3 minutes at
+- With a reveal pending, a stop waits for the reveal: about 200 s at
   5-second blocks when the reveal is mined early in its phase, and at most
   about 7 minutes (415 s) for a stop right after a commit at the start of a
   round (calculated from the code). At 12-second blocks (Sepolia) the limit
@@ -109,7 +109,10 @@ the first 60 s and at warning level after (time stamp left out):
   (closing the index store and the chunk files, no timer). `reveal-wait` is
   the reveal wait.
 - `store_closed` is `false` until the store's close returns, then `true`, or
-  `closed_with_error` if the close returned an error. **A kill while it is
+  `closed_with_error` if the close returned an error. That error can be a
+  drain that ran out of time even though the store then closed and the dirty
+  marker was removed, so `closed_with_error` does not by itself mean the
+  next start runs a recovery. **A kill while it is
   `false` costs a full recovery at the next start**, and until #1046's fix,
   index entries on Pebble.
 - To end only the reveal wait, send a second SIGTERM:
@@ -168,15 +171,34 @@ host:
 
 ## Upgrading to the release with these timeouts
 
-- The stop during the upgrade itself runs under the **old** unit: the
-  package stops the service before the new unit is installed. That unit
-  kills the node after 90 s when you upgrade from v0.1.5 or earlier (it sets
-  no timeout, so systemd's default applies), and after 300 s from a v0.1.6
-  release candidate. If `revealPending` is `true`, wait as described above
-  before you upgrade.
+The stop during the upgrade itself runs under the timeout of the **old**
+unit, which systemd has loaded. What that means depends on the version you
+upgrade from.
+
+**From v0.1.5 or earlier.** That unit sets no timeout, so systemd's default
+of 90 s applies. These versions have no reveal wait and no `revealPending`
+field (code, read at v0.1.5): a stop does not wait for a reveal, so a stop
+between the node's commit and its reveal loses the reveal however long the
+timeout is. Do not upgrade in that window. In `GET /redistributionstate`,
+when `phase` is `commit` or `reveal` and `lastPlayedRound` equals `round`,
+the node has committed in this round (v0.1.5 sets `lastPlayedRound` after
+its commit); wait until `phase` is `claim`. The node log line `entered new
+phase` shows the same. Here the 90 s limit matters only if the store's close
+is slow.
+
+**From a v0.1.6 release candidate.** That unit kills the node after 300 s. If
+`revealPending` is `true`, wait until the chain is past
+`safeToRestartAfterBlock` before you upgrade, as described above.
+
+**For both:**
+
 - On deb and rpm, the upgrade holds `apt`, `dnf` or unattended upgrades for
   as long as the stop takes, up to the timeout.
-- The deb package reloads systemd after the upgrade. The rpm package does
-  not: run `systemctl daemon-reload` after upgrading, or the next stop still
-  uses the old timeout.
+- The deb package runs `systemctl daemon-reload` after the upgrade, so the
+  next stop uses 600 s. The rpm package does not. On an rpm upgrade the new
+  package's install script runs before the old package's removal script
+  stops the service, so the new unit file is already on disk at that stop,
+  but without a reload systemd keeps the old timeout it has loaded, for that
+  stop and every later one. Run `systemctl daemon-reload` after upgrading.
+  This is reasoned from rpm's documented script order, not tested.
 - A drop-in you already have still wins over the packaged value.

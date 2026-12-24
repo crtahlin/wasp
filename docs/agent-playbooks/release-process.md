@@ -71,6 +71,13 @@ load-bearing, git-cliff takes the first match.
    (something was squash-merged) and the job fails rather than publishing a
    changelog that misattributes upstream's work to this fork.
 
+4. After the release is published, set `image:` in
+   `packaging/docker/docker-compose.yml` to the new version, for example
+   `ghcr.io/crtahlin/wasp:0.1.6` (no `v`), in a pull request of its own. The
+   tag does not exist before publishing, so this cannot be done earlier.
+   `packaging/check-package-relationships.py` requires a version tag there
+   ([#1053](https://github.com/crtahlin/wasp/issues/1053)).
+
 ## What gets built
 
 Five build targets (linux amd64/386/arm64/armv7, a upx-compressed linux-slim,
