@@ -825,6 +825,9 @@ type DB struct {
 	// shorten it per store, instead of mutating package state that
 	// parallel tests would race. See #428.
 	drainWindow time.Duration
+	// closePhase is the part of Close that is running, for the stop
+	// progress line (#1053). See ClosePhase.
+	closePhase atomic.Pointer[string]
 	// reserveHasLimiter bounds concurrent ReserveHas lookups. Nil when
 	// unbounded, which is the default.
 	reserveHasLimiter chan struct{}
@@ -1185,9 +1188,31 @@ func (db *DB) StatusMetrics() []prometheus.Collector {
 	return collectors
 }
 
+// Sub-phases of Close, reported by ClosePhase (#1053).
+const (
+	closePhaseDrain       = "drain"        // waiting for background workers
+	closePhaseStoreWork   = "store-work"   // waiting for admitted store work
+	closePhaseEngineClose = "engine-close" // closing the index store and sharky
+	closePhaseClosed      = "closed"       // Close has returned
+)
+
+// ClosePhase names the part of Close that is running: drain, store-work or
+// engine-close, then closed once Close has returned. It is empty before
+// Close starts. The stop progress line reports it (#1053).
+func (db *DB) ClosePhase() string {
+	if p := db.closePhase.Load(); p != nil {
+		return *p
+	}
+	return ""
+}
+
+func (db *DB) setClosePhase(p string) { db.closePhase.Store(&p) }
+
 func (db *DB) Close() error {
 	// Idempotent: TriggerQuit (tests) and a double Close share this guard.
 	db.quitOnce.Do(func() { close(db.quit) })
+	db.setClosePhase(closePhaseDrain)
+	defer db.setClosePhase(closePhaseClosed)
 
 	// wasp #428: Close used to give up on ShutdownTimeout, three seconds by
 	// default, while each drain waited five. A drain between the two made
@@ -1253,11 +1278,13 @@ func (db *DB) Close() error {
 	// chance to stop at a safe point): new calls get ErrDBQuit, iterations
 	// end at their next item, and Close waits only for the units already
 	// inside, each a transaction until done or a single read.
+	db.setClosePhase(closePhaseStoreWork)
 	if g, ok := db.storage.(interface{ StopAdmitting(func(int64)) }); ok {
 		g.StopAdmitting(func(inside int64) {
 			db.logger.Warning("db shutdown waiting for store work in progress", "units", inside)
 		})
 	}
+	db.setClosePhase(closePhaseEngineClose)
 	err := db.dbCloser.Close()
 
 	if !reserveOK || !cacheOK {

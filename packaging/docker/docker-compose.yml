@@ -2,11 +2,15 @@ version: "3"
 
 services:
   bee-1:
-    image: ethersphere/bee:stable
+    # wasp's image, pinned to a release: there is no stable tag (issue #1053)
+    image: ghcr.io/crtahlin/wasp:0.1.5
     restart: unless-stopped
-    # a stop waits for a pending storage-lottery reveal, up to about 200 s;
-    # Docker's default kills the container 10 s after SIGTERM (issue #725)
-    stop_grace_period: 5m
+    # Docker's default kills the container 10 s after SIGTERM. A stop waits
+    # for a pending storage-lottery reveal, up to 415 s at 5 s blocks, and a
+    # kill before the store closes costs a full recovery at the next start
+    # (issues #725, #1053). Use 20m on a network with 12 s blocks.
+    # See docs/operators/stopping-a-node.md.
+    stop_grace_period: 10m
     environment:
       - BEE_ALLOW_PRIVATE_CIDRS
       - BEE_API_ADDR

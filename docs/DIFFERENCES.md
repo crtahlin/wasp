@@ -341,6 +341,7 @@ on a node that has stake stranded in one of them. `stake-recovery-on-startup` is
 | `bee_kademlia_total_inbound_disconnections` counts only peers kademlia had in its peer list. In Bee it also counts every light peer and every full peer kademlia refused. | main | | [#594](https://github.com/crtahlin/wasp/issues/594) |
 | A handshake refused by the picker, for a light peer at the light limit or a full peer in a saturated bin, is logged at debug level only. In Bee it is also logged, since v2.8.3 at warning level (before at error level), as `stream handler: handshake: handle failed`. Other handshake failures are logged at warning level in both. | main | | [#593](https://github.com/crtahlin/wasp/issues/593) |
 | Adds the gauges `bee_storageincentives_stop_waited_for_reveal`, `bee_storageincentives_reveal_missed_on_stop` and `bee_storageincentives_reveal_after_restart`, counts kept in the state store across restarts. Adds a warning `stop waits for the storage-lottery reveal` (`round`, `up_to_block`) and an Info line when the wait ends (`stop: storage-lottery reveal mined, stopping` or `... missed, stopping`), and Info lines for an early reveal, a rebroadcast, a replacement and a skipped reveal. | `main` | | [#725](https://github.com/crtahlin/wasp/issues/725) |
+| Adds the line `stop in progress`, every 30 s while a stop runs, at Info level for the first 60 s and at Warning level after; a stop shorter than 30 s writes none. It carries `elapsed`, `waiting_on` (the steps started and not finished, with the localstore's part of its close: `drain`, `store-work` or `engine-close`) and `store_closed` (`false` until the localstore's close returns, then `true`, or `closed_with_error`). A kill while `store_closed` is `false` costs a full recovery at the next start. See [stopping a node](operators/stopping-a-node.md). | `main` | | [#1053](https://github.com/crtahlin/wasp/issues/1053) |
 | Adds `bee_retrieval_light_peer_debit_refusals`, retrieval requests from light peers refused before serving because the debit would have reached the peer's disconnect limit. Most are a disconnect that did not happen at that moment; some, in the second after a refresh, are requests the old path would have served. | `main` | | [#596](https://github.com/crtahlin/wasp/issues/596) |
 | Adds `bee_storageincentives_reveal_not_owed` (rounds whose commit cannot be on chain, so no reveal was sent: a commit not mined in the commit phase, or one whose newest receipt reverted), `bee_storageincentives_late_lottery_cancellations{phase}` and `bee_storageincentives_reveal_last_chance_sends`. Adds the Warning `commit not mined in the commit phase; not revealing` (`round`, `tx`, `nonce`, `fee_cap`, `tip`, `base_fee`), the Info line `cancelled the late commit` (counted only when the cancellation was accepted), the Warning `the late commit's cancellation was not accepted` (with the error; not counted) and the Error `cancelling the late commit failed; it reverts if it is mined` when no cancellation could be stored; the Info line `commit not sent: the contract answers AlreadyCommitted(); revealing in the reveal phase`; the Error lines `commit not sent: the contract answers <error> for the whole round` (and the same for `claim`) and `<phase> not sent: the gas estimate reverts; asking again at the next block`, repeated at debug level; the Info lines `round already claimed; the reward goes to the winner whoever sent the claim` and `reveal not sent: the contract answers AlreadyRevealed(); the round is revealed`; and the Warning `reveal estimate keeps reverting; sending it once with the fallback gas limit`. `reveal_phase_errors` no longer counts a round that owed no reveal. | `main` | | [#845](https://github.com/crtahlin/wasp/issues/845), [#851](https://github.com/crtahlin/wasp/issues/851) |
 | A storage-lottery commit or claim whose phase ends with none of its transactions mined is logged once, at the phase end, as what it is. Adds the Warning `commit sent but not mined by the end of the commit phase` and the Error `claim sent but not mined by the end of the claim phase`, with `round`, `tx` (the newest sent), `nonce`, `tip`, `fee_cap`, `base_fee` (of the phase's last block), `included_tip_p10` (the median 10th-percentile tip the latest 20 blocks included, without the 10 % margin a send adds), `sent_at_phase_block`, `last_sent_at_phase_block`, `replacements` and `status` (`pending`, `not_found`, `cancelled` or `unknown`), and `send_error` or `read_error` only when the newest send or the status read failed; a value that could not be read is `unknown`. Adds the Errors `commit not sent in the commit phase` and `claim not sent in the claim phase` (`round`, `attempts`, the last attempt's error). For these outcomes the Agent no longer logs `phase failed` (`... not mined in its phase`, or `... context canceled`); `commit_phase_errors` and `claim_phase_errors` count them as before. A commit, reveal or claim step that its phase ends, by its context being cancelled or by the phase's last block, logs the Debug line `<phase> step ended with the phase` in place of the Error `<phase> failed, retrying at the next block`. The error of a contract transaction (lottery, staking, postage) whose context has ended no longer has the failed `eth_call` appended, which named an RPC endpoint (`Post "<endpoint>": context canceled`) although the endpoint was not the cause. | `main` | | [#847](https://github.com/crtahlin/wasp/issues/847) ([spec](experiments/not-mined-log/spec.md)) |
@@ -406,12 +407,21 @@ on a node that has stake stranded in one of them. `stake-recovery-on-startup` is
   for these, and stops on any 10-minute postage stall, which wasp no longer
   does ([#583](https://github.com/crtahlin/wasp/issues/583)).
 - **Stop timeouts for the reveal wait.** The systemd unit sets
-  `TimeoutStopSec=300` (systemd's default is 90 s) and the compose file
-  `stop_grace_period: 5m` (Docker's default is 10 s), so a stop that waits for
-  a pending storage-lottery reveal is not killed first. This changes every
-  packaged install's stop timeout. On Kubernetes set
-  `terminationGracePeriodSeconds: 300`; the default of 30 s is not packaged here
-  ([#725](https://github.com/crtahlin/wasp/issues/725)). As a Windows service
+  `TimeoutStopSec=600` (systemd's default is 90 s) and the compose file
+  `stop_grace_period: 10m` (Docker's default is 10 s), so a stop that waits for
+  a pending storage-lottery reveal, up to 415 s at 5-second blocks, is not
+  killed first: a kill before the store closes costs a full recovery at the
+  next start. This changes every packaged install's stop timeout. On
+  Kubernetes set `terminationGracePeriodSeconds: 600`, and on 12-second block
+  networks 1200 s everywhere; the default of 30 s is not packaged here
+  ([#725](https://github.com/crtahlin/wasp/issues/725),
+  [#1053](https://github.com/crtahlin/wasp/issues/1053); in `main`; v0.1.5
+  packages no stop timeout, and the v0.1.6 release candidates have 300 s and
+  5m). The stop during an upgrade still runs under the old unit's timeout:
+  300 s from a v0.1.6 release candidate; 90 s from v0.1.5, which has no
+  reveal wait at all, so there a stop between a commit and its reveal loses
+  the reveal whatever the timeout. See
+  [stopping a node](operators/stopping-a-node.md). As a Windows service
   the node reports "stop pending" once, with no wait hint or progress, and
   runs the stop to its end: a stop from the service manager is expected to
   wait for the reveal, but at system shutdown Windows allows services only
@@ -426,6 +436,11 @@ on a node that has stake stranded in one of them. `stake-recovery-on-startup` is
   nothing on Docker Hub, Quay, Gemfury, Homebrew or Scoop, no GPG signing, no
   `stable` image tag, and no ARM container images
   ([#51](https://github.com/crtahlin/wasp/pull/51)).
+- **The compose file runs wasp.** `packaging/docker/docker-compose.yml` runs
+  `ghcr.io/crtahlin/wasp` pinned to a release tag, set after each release;
+  Bee v2.8.5's runs `ethersphere/bee:stable`. Before this, wasp's compose file
+  also ran Bee's image, so its stop timeout protected no wasp node (`main`,
+  [#1053](https://github.com/crtahlin/wasp/issues/1053)).
 
 ## Repository and CI
 
