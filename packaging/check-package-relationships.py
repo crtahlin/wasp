@@ -16,6 +16,7 @@
 # Fails with a clear message if any deb or rpm package drops bee or
 # bee-experimental from Conflicts or Replaces.
 
+import re
 import sys
 
 try:
@@ -29,6 +30,42 @@ REQUIRED = {"bee", "bee-experimental"}
 # reasoning, so hold both to the rule.
 FORMATS = ("deb", "rpm")
 FIELDS = ("conflicts", "replaces")
+
+# #1053: a stop that outlasts the service manager's timeout ends in a kill,
+# and a kill before the store closes costs a full recovery at the next start.
+# The reveal wait alone can last 415 s at 5 s blocks. Prose is not checked.
+UNIT = "packaging/bee.service"
+COMPOSE = "packaging/docker/docker-compose.yml"
+MIN_STOP = 600
+UNITS = {"": 1, "s": 1, "sec": 1, "m": 60, "min": 60, "h": 3600}
+IMAGE = r"ghcr\.io/crtahlin/wasp:v?\d+\.\d+\.\d+"
+
+
+def seconds(value):
+    parts = re.findall(r"(\d+)\s*([a-z]*)", str(value).strip())
+    if not parts or any(u not in UNITS for _, u in parts):
+        return None
+    return sum(int(n) * UNITS[u] for n, u in parts)
+
+
+def stop_timeout_problems():
+    with open(UNIT) as f:
+        found = re.findall(r"^TimeoutStopSec=(.+)$", f.read(), re.M)
+    stop = seconds(found[-1]) if found else None
+    out = []
+    if stop is None or stop < MIN_STOP:
+        out.append(f"{UNIT} TimeoutStopSec is {found}, want at least {MIN_STOP} s")
+    with open(COMPOSE) as f:
+        services = (yaml.safe_load(f) or {}).get("services") or {}
+    for name, svc in services.items():
+        grace = svc.get("stop_grace_period")
+        if seconds(grace or "") != stop:
+            out.append(f"{COMPOSE} {name} stop_grace_period is {grace}, want {stop} s as in {UNIT}")
+        if not re.fullmatch(IMAGE, svc.get("image") or ""):
+            out.append(f"{COMPOSE} {name} image is {svc.get('image')}, want ghcr.io/crtahlin/wasp with a version tag")
+    if not services:
+        out.append(f"{COMPOSE} has no services")
+    return out
 
 
 def main() -> int:
@@ -77,9 +114,17 @@ def main() -> int:
         print("FAIL: no deb or rpm package found to check")
         return 1
 
+    stop_problems = stop_timeout_problems()
+    if stop_problems:
+        print("FAIL: stop timeout drift, see issue #1053")
+        for p in stop_problems:
+            print("  - " + p)
+        return 1
+
     print(
         "ok: every nfpm deb/rpm package declares bee and bee-experimental "
-        "in Conflicts and Replaces"
+        "in Conflicts and Replaces, and the unit and the compose file allow "
+        f"a stop of at least {MIN_STOP} s"
     )
     return 0
 
