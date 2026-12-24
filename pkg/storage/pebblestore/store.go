@@ -210,39 +210,19 @@ func (s *Store) Put(item storage.Item) error {
 // to disk before it returns.
 //
 // pebble.Sync alone does not give that here, because the store's WAL syncs
-// are no-ops (walWriteFS). So after the write PutSync syncs the WAL file
-// itself. If Pebble started a new WAL file while PutSync wrote, the record
-// may be in the previous one, which can be closed already; then PutSync
-// flushes the memtables instead, which writes them to synced table files.
-// That is rare, once per memtable.
+// are no-ops (walWriteFS). So PutSync tells the wrapper that a real sync is
+// wanted for as long as its write is in progress; the sync Pebble's WAL
+// writer makes for that write then reaches the disk.
 func (s *Store) PutSync(item storage.Item) error {
 	value, err := item.Marshal()
 	if err != nil {
 		return fmt.Errorf("failed serializing: %w", err)
 	}
-	if s.wal == nil {
-		return s.db.Set(key(item), value, pebble.Sync)
+	if s.wal != nil {
+		s.wal.syncWanted.Add(1)
+		defer s.wal.syncWanted.Add(-1)
 	}
-	_, before := s.wal.current()
-	if err := s.db.Set(key(item), value, pebble.Sync); err != nil {
-		return err
-	}
-	if f, gen := s.wal.current(); gen == before && f != nil {
-		err := f.Sync()
-		if err == nil {
-			return nil
-		}
-		// A sync that fails because Pebble closed the file after starting
-		// a new one is handled by the flush below; any other failure is
-		// returned.
-		if _, now := s.wal.current(); now == before {
-			return fmt.Errorf("sync wal: %w", err)
-		}
-	}
-	if err := s.db.Flush(); err != nil {
-		return fmt.Errorf("flush after a wal change: %w", err)
-	}
-	return nil
+	return s.db.Set(key(item), value, pebble.Sync)
 }
 
 func (s *Store) Delete(item storage.Item) error {

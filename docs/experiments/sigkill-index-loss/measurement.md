@@ -414,6 +414,40 @@ after the restart, and the stock node in the same run losing 21 to 24
 entries. The implemented build behaved as the scratch WAL-write build did
 in D1 to D3 above (0 lost against 24, 25 and 24).
 
+These runs used the first implementation (commit `1f6a3bc6f`). Review then
+changed two things, both outside the commit path that a kill tests (see
+"Changes after review" below): how `PutSync` gets its real sync, and a sync
+when a WAL file is closed. The local-chain runs were not repeated for them.
+
+### Changes after review
+
+Review of the first implementation found two defects, both reproduced by a
+test before the fix:
+
+- **`PutSync` panicked under concurrent writes.** It kept the WAL file
+  Pebble created last and synced it from its own goroutine. Pebble's
+  default options wrap the file system in a disk-health checker that allows
+  one operation at a time per file, so a `PutSync` running beside Pebble's
+  WAL writer ended in `panic: concurrent write operations detected on
+  file`, and a `PutSync` during a WAL change could sync a file Pebble had
+  closed. `TestConcurrentPutSyncAndPut` (8 goroutines, `PutSync` and `Put`
+  mixed, 64 KiB memtable) panicked in 3 of 3 runs on the first
+  implementation. Now `PutSync` raises a counter in the wrapper for as long
+  as its write runs, and while it is above zero the WAL file's syncs reach
+  the disk, so Pebble's own WAL writer makes the real sync.
+- **A power loss could lose writes from WAL files Pebble had closed, and
+  can leave a store that does not open.** Pebble syncs the previous WAL
+  file when it closes it on starting a new one (`rotateWAL`), and that sync
+  went to the wrapper, which dropped it. Pebble needs it: only the newest WAL
+  may end in a torn record, or `Open` reports the older one as corrupt.
+  `TestPowerLossKeepsClosedWALFiles` (strict in-memory file system, plain
+  writes past several WAL changes, then a reset to the synced state) lost
+  writes from closed WAL files in 3 of 3 runs on the first implementation
+  (for example item 91 of the 98 written before the newest WAL file). The
+  refusal to open was not reproduced; it was found by reading the code. A
+  WAL file is now synced when it is closed: one `fsync` per WAL file, once
+  per memtable, as Pebble does without the wrapper.
+
 ### Tests and mutation checks
 
 Measured on the development machine with the test binaries:
@@ -425,24 +459,44 @@ Measured on the development machine with the test binaries:
 - `TestReserveSurvivesSIGKILL` (`pkg/storer`, a child process with a disk
   storer puts 200 reserve chunks and is killed with SIGKILL) lost 18 chunks
   in 15 of 15 runs on `main` (reserve size 182) and passed 15 of 15 on the
-  branch.
-- `TestPutSyncSurvivesResetToSyncedState` and `TestPutSyncSurvivesANewWAL`
-  (Pebble's strict in-memory file system, which drops everything not
-  synced) pass on `main` as well, as expected: on `main` `PutSync` is a
-  plain synced write. They guard `PutSync` against the WAL wrapper.
+  branch (first implementation; it passes with the reviewed one too).
+- `TestPutSyncSurvivesResetToSyncedState` and
+  `TestPutSyncSurvivesNewWALFiles` (Pebble's strict in-memory file system,
+  which drops everything not synced) pass on `main` as well, as expected:
+  on `main` `PutSync` is a plain synced write. They guard `PutSync` against
+  the WAL wrapper.
+- `TestConcurrentPutSyncAndPut` and `TestPowerLossKeepsClosedWALFiles`:
+  see "Changes after review".
+- `TestNoWALSyncPerWrite` counts the syncs that reach each WAL file during
+  2000 plain writes (puts, batch commits, deletes) with a 64 KiB memtable,
+  so that Pebble also reuses recycled log files: an open WAL file must have
+  had none, a closed one at most the one at close. A `PutSync` must then
+  sync the open file.
+- `TestWALWriteFSMethods` calls the wrapper's methods directly, including
+  `Sync`, `SyncTo` and `OpenReadWrite`, which Pebble v1.1.5 does not use on
+  a WAL file.
+- `TestNewLeavesOptionsUnchanged`: `New` must not change the caller's
+  options.
 
 Each mutation was applied by a script, which checked that the file changed
-before running the tests and restored it after:
+before running the tests and restored it after. Results for the reviewed
+implementation:
 
 | Mutation | Result |
 |---|---|
-| `Batch.Commit` with `pebble.NoSync` | caught: the batch commit subtest and the SIGKILL test (17 and 18 lost in two checks) |
+| `Batch.Commit` with `pebble.NoSync` | caught: the batch commit subtest and the SIGKILL test (18 lost) |
 | `Store.Put` with `pebble.NoSync` | caught: the put subtest |
 | `Store.Delete` with `pebble.NoSync` | caught: the delete subtest |
-| sync no-ops on every file, not only `.log` | caught: both `PutSync` tests (the store does not open after the reset: its `CURRENT` file was never synced) |
-| `PutSync` without its own WAL sync | caught: `TestPutSyncSurvivesResetToSyncedState` |
-| `PutSync` without the flush after a new WAL file | caught: `TestPutSyncSurvivesANewWAL` |
-| no WAL wrapper at all | the kill tests still pass, as the spec predicts; the cost check below shows the `fsync` again. `TestPutSyncSurvivesANewWAL` fails, only because without the wrapper the test cannot see a new WAL file start |
+| WAL `SyncData` always real | caught: `TestWALWriteFSMethods` |
+| WAL `Sync` always real | caught: `TestWALWriteFSMethods` |
+| WAL `SyncTo` always real | caught: `TestWALWriteFSMethods` |
+| sync no-ops on every file, not only `.log` | caught: `TestPutSyncSurvivesResetToSyncedState` and `TestPowerLossKeepsClosedWALFiles` (the store does not open after the reset: malformed MANIFEST) |
+| `PutSync` does not ask for a real sync | caught: both `PutSync` tests and `TestNoWALSyncPerWrite` |
+| WAL file closed without a sync | caught: `TestPowerLossKeepsClosedWALFiles` and `TestWALWriteFSMethods` |
+| recycled WAL file (`ReuseForWrite`) not wrapped | caught: `TestNoWALSyncPerWrite` |
+| `OpenReadWrite` not wrapped | caught: `TestWALWriteFSMethods` |
+| `New` changes the caller's options | caught: `TestNewLeavesOptionsUnchanged` |
+| no WAL wrapper at all | caught: `TestNoWALSyncPerWrite` (11 or 12 syncs per WAL file); the kill tests still pass, as the spec predicts, and the cost check below shows the `fsync` again |
 
 The SIGKILL test does not catch the `Put` and `Delete` mutations, because a
 reserve put goes through `Batch.Commit` only.
@@ -466,6 +520,10 @@ second). The batches differ in shape between the two benchmarks, and the
 machine was not known to be idle, so the two sets are not directly
 comparable; whether the gap is real was not checked. The bench run below is
 the measurement that decides the cost.
+
+These numbers are for the first implementation. The reviewed one adds one
+`fsync` per WAL file, when Pebble closes it (once per memtable); that was
+not measured separately.
 
 ## Bench cost run
 

@@ -4,13 +4,8 @@
 
 package pebblestore
 
-// WALGeneration returns how many WAL files the store has started, so a test
-// can tell which write made Pebble start a new one. It is 0 for a store
-// without the WAL wrapper.
-func WALGeneration(s *Store) uint64 {
-	if s.wal == nil {
-		return 0
-	}
-	_, gen := s.wal.current()
-	return gen
-}
+import "github.com/cockroachdb/pebble/vfs"
+
+// NewWALWriteFS wraps fs as the store does, so that a test can call the
+// wrapper's methods directly, including those Pebble v1.1.5 does not use.
+func NewWALWriteFS(fs vfs.FS) vfs.FS { return &walWriteFS{FS: fs} }

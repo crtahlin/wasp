@@ -6,7 +6,7 @@ package pebblestore
 
 import (
 	"strings"
-	"sync"
+	"sync/atomic"
 
 	"github.com/cockroachdb/pebble/vfs"
 )
@@ -22,32 +22,30 @@ import (
 // loss, and it costs no fsync. Pebble's syncs of its table files, its
 // MANIFEST and its directories still reach the disk.
 //
-// The wrapper also remembers the WAL file Pebble created last, so that
-// Store.PutSync can sync it for real.
+// Two exceptions keep the guarantees Pebble relies on:
+//
+//   - While syncWanted is above zero, WAL syncs reach the disk. PutSync
+//     raises it around its write, so the sync Pebble's WAL writer makes for
+//     that write is a real one. The sync is still made by Pebble's own
+//     writer goroutine, the only one that touches the file.
+//   - Closing a WAL file syncs it first. Pebble closes the previous WAL when
+//     it starts a new one and relies on that close having synced it: after
+//     a power loss only the newest WAL may end in a torn record, or the
+//     store refuses to open. That is one fsync per WAL file, not per write.
 type walWriteFS struct {
 	vfs.FS
 
-	mu sync.Mutex
-	// cur is the WAL file created last, unwrapped, so that its Sync is the
-	// real one. gen counts the WAL files created, so that PutSync can tell
-	// whether a new one was started while it wrote.
-	cur vfs.File
-	gen uint64
+	// syncWanted counts the PutSync calls in progress.
+	syncWanted atomic.Int64
 }
 
 func isWAL(name string) bool { return strings.HasSuffix(name, ".log") }
 
-func (fs *walWriteFS) wrap(name string, f vfs.File, created bool) vfs.File {
+func (fs *walWriteFS) wrap(name string, f vfs.File) vfs.File {
 	if !isWAL(name) {
 		return f
 	}
-	if created {
-		fs.mu.Lock()
-		fs.cur = f
-		fs.gen++
-		fs.mu.Unlock()
-	}
-	return walFile{File: f}
+	return &walFile{File: f, fs: fs}
 }
 
 func (fs *walWriteFS) Create(name string) (vfs.File, error) {
@@ -55,7 +53,7 @@ func (fs *walWriteFS) Create(name string) (vfs.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	return fs.wrap(name, f, true), nil
+	return fs.wrap(name, f), nil
 }
 
 // ReuseForWrite is how Pebble starts a new WAL in a recycled log file.
@@ -64,30 +62,54 @@ func (fs *walWriteFS) ReuseForWrite(oldname, newname string) (vfs.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	return fs.wrap(newname, f, true), nil
+	return fs.wrap(newname, f), nil
 }
 
+// OpenReadWrite is not used for WAL files by Pebble v1.1.5, which creates
+// them with Create or ReuseForWrite. It is wrapped all the same, so that a
+// later Pebble that opens a WAL this way does not bring back a sync per
+// commit.
 func (fs *walWriteFS) OpenReadWrite(name string, opts ...vfs.OpenOption) (vfs.File, error) {
 	f, err := fs.FS.OpenReadWrite(name, opts...)
 	if err != nil {
 		return nil, err
 	}
-	return fs.wrap(name, f, false), nil
+	return fs.wrap(name, f), nil
 }
 
-// current returns the WAL file created last and the count of WAL files
-// created so far.
-func (fs *walWriteFS) current() (vfs.File, uint64) {
-	fs.mu.Lock()
-	defer fs.mu.Unlock()
-	return fs.cur, fs.gen
-}
-
-// walFile is a WAL file whose syncs do nothing.
+// walFile is a WAL file whose syncs do nothing unless a PutSync is in
+// progress, and which is synced when it is closed.
 type walFile struct {
 	vfs.File
+	fs *walWriteFS
 }
 
-func (walFile) Sync() error                { return nil }
-func (walFile) SyncData() error            { return nil }
-func (walFile) SyncTo(int64) (bool, error) { return false, nil }
+func (f *walFile) Sync() error {
+	if f.fs.syncWanted.Load() > 0 {
+		return f.File.Sync()
+	}
+	return nil
+}
+
+func (f *walFile) SyncData() error {
+	if f.fs.syncWanted.Load() > 0 {
+		return f.File.SyncData()
+	}
+	return nil
+}
+
+func (f *walFile) SyncTo(length int64) (bool, error) {
+	if f.fs.syncWanted.Load() > 0 {
+		return f.File.SyncTo(length)
+	}
+	return false, nil
+}
+
+func (f *walFile) Close() error {
+	serr := f.File.Sync()
+	cerr := f.File.Close()
+	if serr != nil {
+		return serr
+	}
+	return cerr
+}

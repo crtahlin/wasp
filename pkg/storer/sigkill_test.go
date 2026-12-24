@@ -30,7 +30,13 @@ const (
 	// test runs as the child when it is set.
 	sigkillChildEnv = "WASP_TEST_SIGKILL_CHILD_DIR"
 	sigkillChunks   = 200
-	sigkillReady    = "ready"
+	// The child's lines of the protocol start with sigkillTag; the parent
+	// ignores every other line it prints.
+	sigkillTag   = "wasp-sigkill-test "
+	sigkillReady = sigkillTag + "ready"
+	sigkillChunk = sigkillTag + "chunk "
+	// sigkillWatchdog ends a child that the parent failed to kill.
+	sigkillWatchdog = 3 * time.Minute
 )
 
 // sigkillOpts are the storer options of both the child and the parent. The
@@ -44,12 +50,13 @@ func sigkillOpts() *storer.Options {
 
 // sigkillChild opens a disk storer, puts sigkillChunks chunks of one batch
 // into the reserve, prints their addresses and a ready line, and waits to be
-// killed.
+// killed, or ends itself after sigkillWatchdog.
 func sigkillChild(dir string) {
+	time.AfterFunc(sigkillWatchdog, func() { os.Exit(3) })
 	ctx := context.Background()
 	st, err := storer.New(ctx, dir, sigkillOpts())
 	if err != nil {
-		fmt.Fprintln(os.Stdout, "child: open:", err)
+		fmt.Fprintln(os.Stdout, sigkillTag+"error: open:", err)
 		os.Exit(2)
 	}
 	readyC := make(chan struct{})
@@ -61,10 +68,10 @@ func sigkillChild(dir string) {
 	for range sigkillChunks {
 		ch := chunk.GenerateTestRandomChunk().WithStamp(postagetesting.MustNewBatchStamp(batch.ID))
 		if err := putter.Put(ctx, ch); err != nil {
-			fmt.Fprintln(os.Stdout, "child: put:", err)
+			fmt.Fprintln(os.Stdout, sigkillTag+"error: put:", err)
 			os.Exit(2)
 		}
-		fmt.Fprintln(os.Stdout, ch.Address().String())
+		fmt.Fprintln(os.Stdout, sigkillChunk+ch.Address().String())
 	}
 	fmt.Fprintln(os.Stdout, sigkillReady)
 	select {}
@@ -107,7 +114,16 @@ func TestReserveSurvivesSIGKILL(t *testing.T) {
 				resC <- res
 				return
 			}
-			b, err := hex.DecodeString(line)
+			if !strings.HasPrefix(line, sigkillTag) {
+				continue
+			}
+			addr, ok := strings.CutPrefix(line, sigkillChunk)
+			if !ok {
+				res.err = fmt.Errorf("child said %q", line)
+				resC <- res
+				return
+			}
+			b, err := hex.DecodeString(addr)
 			if err != nil || len(b) != swarm.HashSize {
 				res.err = fmt.Errorf("child said %q", line)
 				resC <- res
