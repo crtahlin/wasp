@@ -15,6 +15,9 @@ _test
 
 # Architecture specific extensions/prefixes
 *.[568vq]
+# ...but not a docs directory named after a release, such as
+# docs/experiments/upstream-sync-v2.8.5, which the pattern above matches.
+!docs/**/*v[0-9]*.[0-9]*.[568vq]/
 [568vq].out
 
 *.cgo1.go
