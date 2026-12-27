@@ -116,7 +116,8 @@ func TestReserveSampleRegistersItsKind(t *testing.T) {
 			})
 			l, o := st.SamplingCountsForTest()
 			release()
-			<-done
+			err = <-done
+			_ = err // only the end of the wait matters
 			if (l == 1) != tc.lottery || (o == 1) == tc.lottery {
 				t.Fatalf("registered lottery=%d other=%d, want the %s kind", l, o, tc.name)
 			}

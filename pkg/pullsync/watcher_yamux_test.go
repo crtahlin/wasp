@@ -32,6 +32,7 @@ func (muxedStream) ResponseHeaders() p2p.Headers { return nil }
 func (muxedStream) Version() (*semver.Version, error) {
 	return semver.NewVersion(psVersion)
 }
+
 func (s muxedStream) FullClose() error {
 	_ = s.CloseWrite()
 	return s.Close()

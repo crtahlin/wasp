@@ -94,7 +94,7 @@ func (s *Service) loggerGetHandler(w http.ResponseWriter, r *http.Request) {
 		logger.Debug("invalid path params", "error", err)
 		logger.Error(nil, "invalid path params")
 		jsonhttp.BadRequest(w, jsonhttp.StatusResponse{
-			Message: "invalid path params",
+			Message: "invalid path params", //nolint:goconst // the literal reads better than a shared constant
 			Code:    http.StatusBadRequest,
 			Reasons: []jsonhttp.Reason{{
 				Field: "exp",
@@ -119,6 +119,10 @@ func (s *Service) loggerSetVerbosityHandler(w http.ResponseWriter, r *http.Reque
 		response("invalid path params", logger, w)
 		return
 	}
+
+	// Logged before the change takes effect, so that a change which silences
+	// logging still leaves a record.
+	logger.Info("setting logger verbosity", "expression", paths.Exp, "verbosity", paths.Verbosity)
 
 	if err := logSetVerbosityByExp(paths.Exp, log.MustParseVerbosityLevel(paths.Verbosity)); err != nil {
 		logger.Debug("invalid path params", "error", err)

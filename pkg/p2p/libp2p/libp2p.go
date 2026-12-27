@@ -86,6 +86,13 @@ const (
 
 	IncomingStreamCountLimit = 5_000
 	OutgoingStreamCountLimit = 10_000
+	// IncomingStreamCountPerPeerLimit bounds the inbound streams of a single
+	// peer, so that it cannot take the whole IncomingStreamCountLimit. An
+	// honest peer stays well below it: pullsync uses at most two streams per
+	// bin, pushsync at most the pusher and direct upload concurrency, plus
+	// retrieval bursts. It matches the per-peer limit the libp2p resource
+	// manager defaults scale to on a 16 GiB host.
+	IncomingStreamCountPerPeerLimit = 512
 )
 
 type Service struct {
@@ -379,6 +386,12 @@ func New(ctx context.Context, signer beecrypto.Signer, networkID uint64, overlay
 		libp2p.ResourceManager(inbound),
 	}
 
+	if !o.AllowPrivateCIDRs {
+		// filterSupportedAddresses drops private IP addresses, but a DNS
+		// name is only resolved when dialing.
+		opts = append(opts, libp2p.ConnectionGater(privateAddrDialGater{}))
+	}
+
 	if o.NATAddr == "" && o.NATWSSAddr == "" {
 		opts = append(opts,
 			libp2p.NATManager(func(n network.Network) basichost.NATManager {
@@ -471,7 +484,7 @@ func New(ctx context.Context, signer beecrypto.Signer, networkID uint64, overlay
 	}
 	// Support same non default security and transport options as
 	// original host.
-	dialer, err := o.hostFactory(append(transports, security)...)
+	dialer, err := newDialerHost(o.hostFactory, append(transports, security)...)
 	if err != nil {
 		return nil, err
 	}
@@ -510,7 +523,7 @@ func New(ctx context.Context, signer beecrypto.Signer, networkID uint64, overlay
 	// the addresses used are not dialable and hence should be cleaned up. We should create
 	// this host with the same transports and security options to be able to dial to other
 	// peers.
-	pingDialer, err := o.hostFactory(append(transports, security, libp2p.NoListenAddrs)...)
+	pingDialer, err := newDialerHost(o.hostFactory, append(transports, security, libp2p.NoListenAddrs)...)
 	if err != nil {
 		return nil, err
 	}
@@ -610,13 +623,19 @@ func New(ctx context.Context, signer beecrypto.Signer, networkID uint64, overlay
 }
 
 // baseLimitConfig returns the resource-manager limits the node sets
-// before any optional limit: the node-wide stream counts only.
+// before any optional limit: the node-wide stream counts and Bee's
+// per-peer inbound stream bound. wasp's optional stream limits
+// (p2p-inbound-streams-per-peer) replace the per-peer bound when they
+// are on; turning that setting off leaves Bee's bound in place.
 func baseLimitConfig() rcmgr.PartialLimitConfig {
 	return rcmgr.PartialLimitConfig{
 		System: rcmgr.ResourceLimits{
 			Streams:         IncomingStreamCountLimit + OutgoingStreamCountLimit,
 			StreamsOutbound: OutgoingStreamCountLimit,
 			StreamsInbound:  IncomingStreamCountLimit,
+		},
+		PeerDefault: rcmgr.ResourceLimits{
+			StreamsInbound: IncomingStreamCountPerPeerLimit,
 		},
 	}
 }
@@ -851,7 +870,7 @@ func (s *Service) handleIncoming(stream network.Stream) {
 			// other node refuses light peers at the limit instead.
 			if s.bootnodeMode && s.lightNodes.Count() > s.lightNodeLimit {
 				// kick another node to fit this one in
-				p, err := s.lightNodes.RandomPeer(peer.Address)
+				p, err := s.lightNodeToEvict(peer.Address)
 				if err != nil {
 					s.logger.Debug("stream handler: can't find a peer slot for light node", "error", err)
 					_ = s.Disconnect(peer.Address, "unable to find peer slot for light node")
@@ -1064,15 +1083,13 @@ func (s *Service) AddProtocol(p p2p.ProtocolSpec) (err error) {
 			s.metrics.HandledStreamCount.Inc()
 			s.metrics.ProtocolHandlerCallCount.WithLabelValues(p.Name, p.Version, ss.Name).Inc()
 			if err := ss.Handler(ctx, p2p.Peer{Address: overlay, FullNode: full}, stream); err != nil {
-				var de *p2p.DisconnectError
-				if errors.As(err, &de) {
+				if de, ok := errors.AsType[*p2p.DisconnectError](err); ok {
 					loggerV1.Debug("libp2p handler: disconnecting due to disconnect error", "protocol", p.Name, "address", overlay)
 					_ = stream.Reset()
 					_ = s.Disconnect(overlay, de.Error())
 				}
 
-				var bpe *p2p.BlockPeerError
-				if errors.As(err, &bpe) {
+				if bpe, ok := errors.AsType[*p2p.BlockPeerError](err); ok {
 					_ = stream.Reset()
 					if err := s.Blocklist(overlay, bpe.Duration(), bpe.Error()); err != nil {
 						logger.Debug("blocklist: could not blocklist peer", "peer_id", peerID, "error", err)
@@ -1559,8 +1576,7 @@ func (s *Service) newStreamForPeerID(ctx context.Context, peerID libp2ppeer.ID, 
 			s.logger.Debug("stream experienced unexpected early close")
 			_ = st.Close()
 		}
-		var errNotSupported multistream.ErrNotSupported[protocol.ID]
-		if errors.As(err, &errNotSupported) {
+		if _, ok := errors.AsType[multistream.ErrNotSupported[protocol.ID]](err); ok {
 			return nil, p2p.NewIncompatibleStreamError(err)
 		}
 		if errors.Is(err, multistream.ErrIncorrectVersion) {
@@ -1950,4 +1966,18 @@ func waitPeerAddrs(ctx context.Context, s peerstore.Peerstore, peerID libp2ppeer
 	case <-ctx.Done():
 		return s.Addrs(peerID)
 	}
+}
+
+// newDialerHost builds a helper host (autonat dial-back, ping). Its resource
+// manager uses the go-libp2p default limits and reports no metrics. The
+// go-libp2p stats reporter writes to package-level Prometheus collectors, so
+// a second reporter overwrites the libp2p_rcmgr_* values of the main host.
+func newDialerHost(factory func(...libp2p.Option) (host.Host, error), opts ...libp2p.Option) (host.Host, error) {
+	limits := rcmgr.DefaultLimits
+	libp2p.SetDefaultServiceLimits(&limits)
+	rm, err := rcmgr.NewResourceManager(rcmgr.NewFixedLimiter(limits.AutoScale()), rcmgr.WithMetricsDisabled())
+	if err != nil {
+		return nil, fmt.Errorf("dialer resource manager: %w", err)
+	}
+	return factory(append(opts, libp2p.ResourceManager(rm))...)
 }

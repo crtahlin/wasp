@@ -1,6 +1,6 @@
 ## Bee configuration - https://docs.ethswarm.org/docs/working-with-bee/configuration
 
-## allow to advertise private CIDRs to the public network
+## allow to advertise private CIDRs to the public network and to dial peers at private addresses, including DNS names that resolve to them
 # allow-private-cidrs: false
 ## HTTP API listen address
 # api-addr: 127.0.0.1:1633
@@ -14,6 +14,8 @@
 # storage-incentives-phase-check-blocks: 5
 ## block number cache sync interval in blocks
 # block-sync-interval: 10
+## eth_feeHistory block count for fee hints; values above 1000 are capped
+# fee-history-block-count: 100
 ## blockchain rpc configuration
 ##
 ## endpoint accepts one value or a list. With more than one the node fails over
@@ -161,8 +163,10 @@
 ## sizes the scan grows while this interval does not, and the node spends an
 ## increasing share of its time scanning.
 # reserve-wakeup-duration: 0
-## cause the node to always accept incoming connections
+## cause the node to always accept incoming connections (deprecated: use node-mode: bootnode)
 # bootnode-mode: false
+## enable the bps broker (requires full node)
+# bps-broker: false
 ## bzz token contract address
 # bzz-token-address: ""
 ## cache capacity in chunks, multiply by 4096 to get approximate capacity in bytes
@@ -192,10 +196,12 @@ data-dir: "/opt/homebrew/var/lib/swarm-bee"
 # db-open-files-limit: "200"
 ## size of the database write buffer in bytes
 # db-write-buffer-size: "33554432"
-## cause the node to start in full mode
+## cause the node to start in full mode (deprecated: use node-mode: full)
 # full-node: false
 ## help for printconfig
 # help: false
+## add caller file:line to log lines (development only)
+# log-caller: false
 ## triggers connect to main net bootnodes.
 # mainnet: true
 ## minimum gas tip cap in wei for transactions, 0 means use suggested gas tip cap
@@ -212,6 +218,18 @@ data-dir: "/opt/homebrew/var/lib/swarm-bee"
 # p2p-addr: :1634
 ## enable P2P WebSocket transport
 # p2p-ws-enable: false
+## node mode: full, light, ultra-light or bootnode.
+##   full        - participates in storage and incentives; requires blockchain-rpc;
+##                 implies swap-enable, chequebook-enable and storage-incentives-enable
+##   light       - uploads and downloads only; requires blockchain-rpc; beyond the
+##                 free allowance also needs swap-enable and a funded chequebook
+##   ultra-light - free-tier downloads only; no blockchain connection needed
+##   bootnode    - always accepts incoming connections to help peers join;
+##                 requires blockchain-rpc; implies no swap, chequebook or
+##                 storage incentives (chequebook follows swap when it is set)
+## When unset (the default), the mode is inferred from the deprecated full-node
+## and bootnode-mode options and blockchain-rpc presence.
+# node-mode: ""
 ## password for decrypting keys
 # password: ""
 ## path to a file that contains password for decrypting keys
@@ -228,6 +246,8 @@ password-file: "/opt/homebrew/var/lib/swarm-bee/password"
 # postage-stamp-start-block: "0"
 ## largest number of blocks per eth_getLogs request when syncing postage contract events; the page halves after a failed request and grows back to this size
 # postage-sync-block-range: 5000
+## path to a postage batch snapshot (NDJSON, optionally gzip-compressed); overrides the embedded snapshot
+# postage-snapshot-file: ""
 ## enable pprof mutex profile
 # pprof-mutex: false
 ## enable pprof block profile
@@ -240,22 +260,22 @@ password-file: "/opt/homebrew/var/lib/swarm-bee/password"
 ## 4 MB. See docs/config-reference.yaml (default false)
 # pushsync-repeat-fast-path: false
 ## when forwarding a pushed chunk whose closer peers were skipped for
-## overdraft, wait for the refresh (600 ms) and search again, at most 3
-## times and only when no push is in flight, before storing it here. Bee
-## v2.8.4 also waits with pushes in flight, without the cap. See
-## docs/config-reference.yaml (default false)
+## overdraft, use the bounded wait: wait for the refresh (600 ms) and search
+## again at most 3 times and only when no push is in flight, then store it
+## here. Off, as in Bee v2.8.5, the node waits without a cap, also with
+## pushes in flight. See docs/config-reference.yaml (default false)
 # pushsync-wait-on-overdraft: false
 ## when forwarding a pushed chunk and no healthy peer is closer than this
-## node, try a closer reachable peer that is not healthy before storing it
-## here, as Bee v2.8.4 does for reachable peers. On, a delivery can wait up
-## to 30 s on a peer that does not answer. See docs/config-reference.yaml
-## (default false)
+## node, keep the narrower search, which never widens to an unreachable
+## peer. Off, as in Bee v2.8.5, the node widens to any closer peer. On, a
+## delivery can wait up to 30 s on a peer that does not answer. See
+## docs/config-reference.yaml (default false)
 # pushsync-widen-on-want-self: false
 ## redistribution contract address
 # redistribution-address: ""
 ## reserve capacity doubling
 # reserve-capacity-doubling: 0
-## ENS compatible API endpoint for a TLD and with contract address, can be repeated, format [tld:][contract-addr@]url
+## ENS compatible API endpoint for a TLD and with Universal Resolver address, can be repeated, format [tld:][contract-addr@]url. Default contract is the ENS Universal Resolver, not the registry
 # resolver-options: []
 ## forces the node to resync postage contract data
 # resync: false
@@ -305,6 +325,10 @@ password-file: "/opt/homebrew/var/lib/swarm-bee/password"
 # gas-limit-fallback: 900000
 ## skips the gas estimate step for contract transactions
 # transaction-debug-mode: false
+## minimum Fee-Priority header on API requests (low, market, aggressive); does not apply to redistribution
+# transaction-fee-priority-min: low
+## maximum Fee-Priority header on API requests (low, market, aggressive); does not apply to redistribution
+# transaction-fee-priority-max: aggressive
 ## a one-time start action, not a tuning value (default false): delete the
 ## transaction nonce floor at start, log the deleted value, and seed the
 ## floor again from the active endpoint's chain nonce.
@@ -389,7 +413,8 @@ password-file: "/opt/homebrew/var/lib/swarm-bee/password"
 
 ## apply the inbound stream limits per peer and per protocol group set by the
 ## p2p-inbound-stream* settings; off by default until they are measured on real
-## nodes. With it on, a peer or protocol group that reaches its limit has new
+## nodes, and off a peer is still limited to 512 inbound streams, as in Bee.
+## With it on, a peer or protocol group that reaches its limit has new
 ## inbound streams refused (stream reset 0x1002), which keeps one peer or
 ## protocol from taking the node-wide stream cap; a refused neighbour cannot
 ## sync from or retrieve through this node while it is at the limit, and an
@@ -397,8 +422,8 @@ password-file: "/opt/homebrew/var/lib/swarm-bee/password"
 # p2p-inbound-stream-limits: false
 
 ## inbound streams one peer may hold at once across all protocols, when
-## p2p-inbound-stream-limits is on; 0 uses the default of 256, -1 turns this
-## limit off, other negative values are refused. Raising it lets one peer take
+## p2p-inbound-stream-limits is on; 0 uses the default of 256, -1 leaves the
+## fixed limit of 512 per peer, other negative values are refused. Raising it lets one peer take
 ## more of this node's stream cap; lowering it can refuse a legitimate
 ## neighbour, which then cannot sync from or retrieve through this node, and an
 ## upstream neighbour may retry in a tight loop that costs both nodes CPU

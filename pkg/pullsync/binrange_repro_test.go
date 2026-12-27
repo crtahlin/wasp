@@ -36,7 +36,8 @@ func TestBinOutOfRangeRefused(t *testing.T) {
 			}
 		case <-time.After(time.Minute):
 			cancel()
-			<-res
+			err := <-res
+			_ = err // only the end of the wait matters
 			t.Fatal("request for bin 40: still waiting after 1m0s, want it refused at once")
 		}
 	})

@@ -47,7 +47,63 @@ var (
 	// ErrNoRawTransaction denotes a stored transaction without its signed
 	// bytes (stored by an older version), which cannot be rebroadcast.
 	ErrNoRawTransaction = errors.New("stored transaction has no signed bytes")
+	// ErrReceiptTimeout means the transaction was broadcast, but no receipt
+	// arrived before the wait timed out. The transaction may still be mined.
+	ErrReceiptTimeout = errors.New("transaction was not mined before the wait timed out; it may still be pending")
+	// ErrApprovalTimeout means the token approval before an operation was not
+	// mined in time. The approval hash is omitted: resending it does not
+	// complete the operation and only spends gas.
+	ErrApprovalTimeout = errors.New("approval was not mined before the wait timed out")
 )
+
+// ReceiptTimeoutError is returned by SendAndWait when the receipt wait times out.
+// Hash is the transaction the client can resend. It is zero when resending would not complete the operation.
+type ReceiptTimeoutError struct {
+	Hash common.Hash
+	err  error
+}
+
+// NewReceiptTimeout reports that hash was broadcast but not mined in time.
+func NewReceiptTimeout(hash common.Hash) *ReceiptTimeoutError {
+	return &ReceiptTimeoutError{Hash: hash, err: ErrReceiptTimeout}
+}
+
+// NewApprovalTimeout reports that the token approval was not mined in time.
+// The approval hash is omitted.
+func NewApprovalTimeout() *ReceiptTimeoutError {
+	return &ReceiptTimeoutError{err: ErrApprovalTimeout}
+}
+
+func (e *ReceiptTimeoutError) Error() string {
+	if e.Hash == (common.Hash{}) {
+		return e.cause().Error()
+	}
+	return fmt.Sprintf("%s: %s", e.cause(), e.Hash.Hex())
+}
+
+func (e *ReceiptTimeoutError) Unwrap() error {
+	return e.cause()
+}
+
+// Message is the client-facing text, without the transaction hash.
+func (e *ReceiptTimeoutError) Message() string {
+	return e.cause().Error()
+}
+
+// TxHash is the hex hash to show the client, or empty when there is nothing to resend.
+func (e *ReceiptTimeoutError) TxHash() string {
+	if e.Hash == (common.Hash{}) {
+		return ""
+	}
+	return e.Hash.String()
+}
+
+func (e *ReceiptTimeoutError) cause() error {
+	if e.err != nil {
+		return e.err
+	}
+	return ErrReceiptTimeout
+}
 
 // ReplacementBumpPercent is how much a same-nonce replacement raises the
 // stored fee cap and tip at least; nodes accept a replacement only with
@@ -96,7 +152,7 @@ func (s TxState) String() string {
 	case TxCancelled:
 		return "cancelled"
 	}
-	return "unknown"
+	return "unknown" //nolint:goconst // the literal reads better than a shared constant
 }
 
 // notBroadcastError marks err as raised before the send; its text is the
@@ -130,6 +186,7 @@ type TxRequest struct {
 	GasLimit             uint64          // gas limit or 0 if it should be estimated
 	MinEstimatedGasLimit uint64          // minimum gas limit to use if the gas limit was estimated; it will not apply when this value is 0 or when GasLimit is not 0
 	GasFeeCap            *big.Int        // adds a cap to maximum fee user is willing to pay
+	FeePriority          int             // fee priority; when set, it takes precedence over GasPrice
 	Value                *big.Int        // amount of wei to send
 	Description          string          // optional description
 	// FallbackOnEstimateError, when estimation fails, uses the configured
@@ -171,6 +228,7 @@ type StoredTransaction struct {
 	GasTipBoost int             // adds a tip for the miner for prioritizing transaction
 	GasTipCap   *big.Int        // adds a cap to the tip
 	GasFeeCap   *big.Int        // adds a cap to maximum fee user is willing to pay
+	FeePriority int             // fee priority that priced the transaction
 	Value       *big.Int        // amount of wei to send
 	Nonce       uint64          // used nonce
 	Created     int64           // creation timestamp
@@ -262,6 +320,12 @@ type Service interface {
 	// check whether the backend is synced; a caller acting on TxNotFound
 	// checks that with IsSynced.
 	TransactionStatus(ctx context.Context, txHash common.Hash) (TxState, error)
+	// SendAndWait sends the request and waits until the transaction is mined.
+	// It returns ErrTransactionReverted when the transaction failed.
+	// timeout limits the wait for the receipt. Zero waits until the transaction
+	// is mined or ctx is cancelled. A deadline returns *ReceiptTimeoutError with
+	// the broadcast hash. Broadcasting the transaction is not limited by timeout.
+	SendAndWait(ctx context.Context, request *TxRequest, tipCapBoostPercent int, timeout time.Duration) (receipt *types.Receipt, err error)
 	// Call simulate a transaction based on the request.
 	Call(ctx context.Context, request *TxRequest) (result []byte, err error)
 	// CallAt simulates the request at an explicit block, an eth_call with
@@ -299,6 +363,9 @@ type Service interface {
 	// again to every endpoint, unchanged, when its nonce is not used yet;
 	// otherwise it reports what used the nonce. See ResendResult.
 	ResendTransaction(ctx context.Context, txHash common.Hash) (*ResendResult, error)
+	// TransactionReceipt returns the receipt of the transaction, or of a
+	// replacement of it for the same operation that was mined instead.
+	TransactionReceipt(ctx context.Context, txHash common.Hash) (*types.Receipt, error)
 	// PendingState reports the state of a stored transaction for the API:
 	// the empty state for one that is neither pending nor cancelled to
 	// protect a reveal.
@@ -503,8 +570,15 @@ func (t *transactionService) SendWithHook(ctx context.Context, request *TxReques
 		return common.Hash{}, notBroadcast(err)
 	}
 
+	// A fee priority prices the transaction without the tip boost, as in
+	// Bee v2.8.4 (#5695).
+	boost := boostPercent
+	if request.FeePriority != 0 {
+		boost = 0
+	}
 	return t.storeAndBroadcast(ctx, signedTx, storeMeta{
-		boost:          boostPercent,
+		boost:          boost,
+		feePriority:    request.FeePriority,
 		description:    request.Description,
 		selfReplacing:  request.SelfReplacing,
 		tipFromHistory: request.TipFromHistory,
@@ -518,6 +592,7 @@ func (t *transactionService) SendWithHook(ctx context.Context, request *TxReques
 // besides its own fields.
 type storeMeta struct {
 	boost          int
+	feePriority    int
 	description    string
 	replaces       common.Hash
 	selfReplacing  bool
@@ -552,6 +627,7 @@ func (t *transactionService) storeRecord(signedTx *types.Transaction, meta store
 		GasPrice:       signedTx.GasPrice(),
 		GasLimit:       signedTx.Gas(),
 		GasTipBoost:    meta.boost,
+		FeePriority:    meta.feePriority,
 		GasTipCap:      signedTx.GasTipCap(),
 		GasFeeCap:      signedTx.GasFeeCap(),
 		Value:          signedTx.Value(),
@@ -610,6 +686,99 @@ func (t *transactionService) storeAndBroadcast(ctx context.Context, signedTx *ty
 	}
 
 	return txHash, nil
+}
+
+// SendAndWait sends the request and waits for the transaction to be mined.
+// A transaction that ran out of an estimated gas limit is sent once more with
+// twice that limit, capped at MaxGasLimit; there is no retry when the cap
+// would not raise the limit. A gas limit set by the caller is never changed.
+// timeout limits each wait for a receipt. Zero waits until the receipt arrives
+// or ctx is cancelled. A deadline returns *ReceiptTimeoutError with the
+// broadcast hash. Each attempt, including the out-of-gas retry, gets the
+// full timeout. Broadcasting is not limited by timeout.
+func (t *transactionService) SendAndWait(ctx context.Context, request *TxRequest, boostPercent int, timeout time.Duration) (*types.Receipt, error) {
+	receipt, txHash, err := t.sendAndWait(ctx, request, boostPercent, timeout)
+	if err != nil {
+		return nil, err
+	}
+	if receipt.Status == types.ReceiptStatusSuccessful {
+		return receipt, nil
+	}
+
+	if request.GasLimit != 0 {
+		return nil, ErrTransactionReverted
+	}
+	gasLimit, err := t.outOfGasLimit(txHash, receipt)
+	if err != nil {
+		return nil, err
+	}
+
+	retryGasLimit := min(2*gasLimit, MaxGasLimit)
+	if retryGasLimit <= gasLimit {
+		return nil, ErrTransactionReverted
+	}
+
+	retry := *request
+	retry.GasLimit = retryGasLimit
+	retry.Description = request.Description + " (retry after out of gas)"
+
+	t.logger.Warning("transaction ran out of gas, sending it again with a higher gas limit",
+		"tx_hash", txHash,
+		"gas_limit", gasLimit,
+		"retry_gas_limit", retry.GasLimit,
+		"description", request.Description,
+	)
+
+	receipt, _, err = t.sendAndWait(ctx, &retry, boostPercent, timeout)
+	if err != nil {
+		return nil, fmt.Errorf("retry after out of gas: %w", err)
+	}
+	if receipt.Status != types.ReceiptStatusSuccessful {
+		return nil, fmt.Errorf("retry after out of gas: %w", ErrTransactionReverted)
+	}
+
+	return receipt, nil
+}
+
+// sendAndWait sends the request and returns the receipt whatever its status.
+// A positive timeout limits only the wait for the receipt.
+func (t *transactionService) sendAndWait(ctx context.Context, request *TxRequest, boostPercent int, timeout time.Duration) (*types.Receipt, common.Hash, error) {
+	txHash, sendErr := t.Send(ctx, request, boostPercent)
+	if sendErr != nil && !SendOutcomeUnknown(txHash, sendErr) {
+		return nil, common.Hash{}, sendErr
+	}
+
+	waitCtx := ctx
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		waitCtx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	// After a send error once the transaction was stored, the receipt
+	// decides, as everywhere in wasp (#802): WaitForSentReceipt waits for
+	// it, at most AmbiguousPendingTimeout.
+	receipt, err := t.WaitForSentReceipt(waitCtx, txHash, sendErr)
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil, txHash, NewReceiptTimeout(txHash)
+		}
+		return nil, common.Hash{}, err
+	}
+
+	return receipt, txHash, nil
+}
+
+// outOfGasLimit returns the gas limit of a failed transaction that used all
+// of it (a revert refunds unused gas), or ErrTransactionReverted otherwise.
+func (t *transactionService) outOfGasLimit(txHash common.Hash, receipt *types.Receipt) (uint64, error) {
+	stored, err := t.StoredTransaction(txHash)
+	if err != nil {
+		return 0, fmt.Errorf("%w: stored transaction: %w", ErrTransactionReverted, err)
+	}
+	if stored.GasLimit == 0 || receipt.GasUsed < stored.GasLimit {
+		return 0, ErrTransactionReverted
+	}
+	return stored.GasLimit, nil
 }
 
 func (t *transactionService) waitForPendingTx(txHash common.Hash) {
@@ -757,7 +926,11 @@ func (t *transactionService) prepareTransaction(ctx context.Context, request *Tx
 	*/
 
 	var gasFeeCap, gasTipCap *big.Int
-	if request.GasPrice == nil && request.TipFromHistory {
+	if request.FeePriority != 0 {
+		// Bee v2.8.4's fee priority (#5695): priced from eth_feeHistory.
+		// No wasp caller sets it together with TipFromHistory.
+		gasFeeCap, gasTipCap, err = t.backend.SuggestFeeHistory(ctx, request.FeePriority)
+	} else if request.GasPrice == nil && request.TipFromHistory {
 		gasFeeCap, gasTipCap, err = t.suggestedFeeAndHistoryTip(ctx, boostPercent)
 	} else {
 		gasFeeCap, gasTipCap, err = t.backend.SuggestedFeeAndTip(ctx, request.GasPrice, boostPercent)
@@ -778,6 +951,7 @@ func (t *transactionService) prepareTransaction(ctx context.Context, request *Tx
 		"gas_limit", gasLimit,
 		"gas_fee_cap", gasFeeCap,
 		"gas_tip_cap", gasTipCap,
+		"fee_priority", FeePriorityName(request.FeePriority),
 		"nonce", nonce,
 		"description", request.Description,
 	)
@@ -878,6 +1052,9 @@ func (t *transactionService) WaitForReceipt(ctx context.Context, txHash common.H
 	}
 }
 
+// WatchSentTransaction starts watching the given transaction.
+// This wraps the monitor's watch function by loading the correct nonce from the store.
+// This is only valid for a transaction sent by this service.
 func (t *transactionService) WatchSentTransaction(txHash common.Hash) (<-chan types.Receipt, <-chan error, error) {
 	t.lock.Lock()
 	defer t.lock.Unlock()
@@ -1121,6 +1298,26 @@ func (t *transactionService) CancelTransaction(ctx context.Context, originalTxHa
 	t.waitForPendingTx(txHash)
 
 	return txHash, err
+}
+
+// TransactionReceipt implements Service. Bee v2.8.4 looks the receipt up
+// along its resend chain; wasp's replacements link back to their original
+// instead, so a receipt mined at the nonce counts when receiptOutcome
+// accepts it as the same operation.
+func (t *transactionService) TransactionReceipt(ctx context.Context, txHash common.Hash) (*types.Receipt, error) {
+	receipt, err := t.backend.TransactionReceipt(ctx, txHash)
+	if err == nil && receipt != nil {
+		return receipt, nil
+	}
+	if err != nil && !errors.Is(err, ethereum.NotFound) {
+		return nil, err
+	}
+	if r := t.receiptAtNonce(ctx, txHash); r != nil {
+		if out, oerr := t.receiptOutcome(txHash, r); oerr == nil {
+			return out, nil
+		}
+	}
+	return nil, ethereum.NotFound
 }
 
 func (t *transactionService) Close() error {

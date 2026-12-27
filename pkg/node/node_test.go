@@ -5,9 +5,16 @@
 package node_test
 
 import (
+	"context"
+	"errors"
+	"slices"
+	"strings"
 	"testing"
 
+	"github.com/ethersphere/bee/v2/pkg/accesscontrol"
 	"github.com/ethersphere/bee/v2/pkg/api"
+	"github.com/ethersphere/bee/v2/pkg/crypto"
+	"github.com/ethersphere/bee/v2/pkg/log"
 	"github.com/ethersphere/bee/v2/pkg/node"
 )
 
@@ -131,13 +138,14 @@ func TestValidatePublicAddress(t *testing.T) {
 	}
 }
 
+// Network IDs as the node sees them (mainnetNetworkID in node.go).
+const (
+	mainnet = uint64(1)
+	testnet = uint64(10)
+)
+
 func TestUseEmbeddedSnapshot(t *testing.T) {
 	t.Parallel()
-
-	const (
-		mainnet = uint64(1)
-		testnet = uint64(10)
-	)
 
 	testCases := []struct {
 		name             string
@@ -228,24 +236,26 @@ func TestShutdownRegistersProviders(t *testing.T) {
 	}
 }
 
-// TestShallowReceiptToleranceFor covers the issue #62 arithmetic: the tolerance
-// is clamped at zero in signed arithmetic, so a doubling greater than the network
-// maximum can never wrap it to a large uint8 and disable the shallow-receipt check.
-func TestShallowReceiptToleranceFor(t *testing.T) {
+// TestIsChainEnabled: without node-mode the chain backend runs on a full
+// node and on a node with endpoints, as before Bee v2.8.4; node-mode
+// ultra-light runs without it whatever endpoints are configured.
+func TestIsChainEnabled(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct {
-		maxAllowed, doubling int
-		want                 uint8
+		name      string
+		o         node.Options
+		endpoints []string
+		want      bool
 	}{
-		{1, 0, 1}, // stock non-doubling node
-		{1, 1, 0}, // stock node at the cap
-		{10, 3, 7},
-		{10, 10, 0},
-		{1, 4, 0}, // previously wrapped to 253; must clamp to 0
+		{name: "full node", o: node.Options{FullNodeMode: true}, want: true},
+		{name: "light node with endpoints", endpoints: []string{"http://rpc"}, want: true},
+		{name: "light node without endpoints", want: false},
+		{name: "node-mode ultra-light ignores endpoints", o: node.Options{NodeMode: node.UltraLightMode}, endpoints: []string{"http://rpc"}, want: false},
+		{name: "node-mode light", o: node.Options{NodeMode: node.LightMode}, endpoints: []string{"http://rpc"}, want: true},
 	} {
-		if got := node.ShallowReceiptToleranceFor(tc.maxAllowed, tc.doubling); got != tc.want {
-			t.Errorf("ShallowReceiptToleranceFor(%d, %d) = %d, want %d", tc.maxAllowed, tc.doubling, got, tc.want)
+		if got := node.IsChainEnabled(&tc.o, tc.endpoints, log.Noop); got != tc.want {
+			t.Errorf("%s: got %t, want %t", tc.name, got, tc.want)
 		}
 	}
 }
@@ -313,6 +323,163 @@ func TestSyncedWithinThreshold(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := node.SyncedWithinThreshold(tc.rate, tc.threshold, tc.doubl); got != tc.want {
 				t.Fatalf("SyncedWithinThreshold(%v, %d, %d) = %v, want %v", tc.rate, tc.threshold, tc.doubl, got, tc.want)
+			}
+		})
+	}
+}
+
+// orderedCloser records its name in order when closed and returns err.
+type orderedCloser struct {
+	name  string
+	order *[]string
+	err   error
+}
+
+func (c *orderedCloser) Close() error {
+	*c.order = append(*c.order, c.name)
+	return c.err
+}
+
+// Shutdown must close the API service, not only its http.Server: hijacked
+// websocket connections outlive the server, and only the service tells their
+// handlers to send a close frame and return.
+func TestShutdownClosesAPIService(t *testing.T) {
+	t.Parallel()
+
+	var order []string
+	server := &orderedCloser{name: "server", order: &order}
+	service := &orderedCloser{name: "service", order: &order, err: errors.New("open websockets")}
+
+	err := node.NewTestBeeWithAPI(server, service).Shutdown(context.Background())
+
+	// The server stops accepting connections before the service closes the
+	// websockets that are already open.
+	if want := []string{"server", "service"}; !slices.Equal(order, want) {
+		t.Fatalf("closed %v, want %v", order, want)
+	}
+	if err == nil || !strings.Contains(err.Error(), "api service: open websockets") {
+		t.Fatalf("expected the api service close error in the shutdown error, got %v", err)
+	}
+}
+
+// A node whose startup fails before the API service is configured must still
+// shut down cleanly: the service's quit channel only exists once Configure has
+// run, so it must not be closed before then.
+func TestNewBeeStartupFailureBeforeAPIConfigure(t *testing.T) {
+	t.Parallel()
+
+	key, err := crypto.GenerateSecp256k1Key()
+	if err != nil {
+		t.Fatal(err)
+	}
+	libp2pKey, err := crypto.GenerateSecp256k1Key()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pssKey, err := crypto.GenerateSecp256k1Key()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = node.NewBee(
+		context.Background(),
+		"127.0.0.1:0",
+		&key.PublicKey,
+		crypto.NewDefaultSigner(key),
+		1,
+		log.Noop,
+		libp2pKey,
+		pssKey,
+		accesscontrol.NewDefaultSession(key),
+		&node.Options{
+			DataDir:                 t.TempDir(),
+			StatestoreCacheCapacity: 1000,
+			APIAddr:                 "127.0.0.1:0",
+			PaymentThreshold:        "1", // rejected after the API service is created
+			// wasp checks the confirmation depth before the threshold
+			PostageConfirmationDepth: 1,
+		},
+	)
+	if err == nil || !strings.Contains(err.Error(), "payment threshold below minimum") {
+		t.Fatalf("expected the payment threshold error, got %v", err)
+	}
+}
+
+func TestSnapshotSkipReason(t *testing.T) {
+	t.Parallel()
+
+	const (
+		reasonUltraLight = "ultra-light node does not sync postage data"
+		reasonStore      = "batch store already exists; use --resync to rebuild it from the snapshot"
+	)
+
+	testCases := []struct {
+		name             string
+		batchStoreExists bool
+		resync           bool
+		mode             api.BeeNodeMode
+		want             string // "" when the snapshot applies
+	}{
+		{name: "fresh store", mode: api.FullMode},
+		{name: "resync on an existing store", batchStoreExists: true, resync: true, mode: api.FullMode},
+		{name: "existing store without resync", batchStoreExists: true, mode: api.FullMode, want: reasonStore},
+		{name: "light node applies", mode: api.LightMode},
+		{name: "ultra-light", mode: api.UltraLightMode, want: reasonUltraLight},
+		{name: "ultra-light takes precedence over an existing store", batchStoreExists: true, mode: api.UltraLightMode, want: reasonUltraLight},
+		{name: "ultra-light with resync", batchStoreExists: true, resync: true, mode: api.UltraLightMode, want: reasonUltraLight},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := node.SnapshotSkipReason(tc.batchStoreExists, tc.resync, tc.mode); got != tc.want {
+				t.Fatalf("SnapshotSkipReason = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestChooseSnapshotSource(t *testing.T) {
+	t.Parallel()
+
+	const file = "/data/snapshot.ndjson.gz"
+
+	testCases := []struct {
+		name             string
+		file             string
+		skip             bool
+		batchStoreExists bool
+		resync           bool
+		networkID        uint64
+		mode             api.BeeNodeMode
+		wantSource       string // "" for none
+		wantSkipReason   string
+	}{
+		{name: "file on a fresh store", file: file, networkID: mainnet, mode: api.FullMode, wantSource: "file"},
+		{name: "file works on any network", file: file, networkID: testnet, mode: api.LightMode, wantSource: "file"},
+		{name: "file with resync on an existing store", file: file, batchStoreExists: true, resync: true, networkID: testnet, mode: api.FullMode, wantSource: "file"},
+		{name: "file on an existing store is not used", file: file, batchStoreExists: true, networkID: mainnet, mode: api.FullMode, wantSkipReason: "batch store already exists; use --resync to rebuild it from the snapshot"},
+		{name: "file on an ultra-light node is not used", file: file, networkID: mainnet, mode: api.UltraLightMode, wantSkipReason: "ultra-light node does not sync postage data"},
+		{name: "embedded on a fresh mainnet store", networkID: mainnet, mode: api.FullMode, wantSource: "embedded"},
+		{name: "embedded is skipped when asked", skip: true, networkID: mainnet, mode: api.FullMode},
+		{name: "no embedded snapshot off mainnet", networkID: testnet, mode: api.FullMode},
+		{name: "no embedded snapshot on an existing store", batchStoreExists: true, networkID: mainnet, mode: api.FullMode},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			src, skipReason := node.ChooseSnapshotSource(tc.file, tc.skip, tc.batchStoreExists, tc.resync, tc.networkID, tc.mode)
+
+			gotSource := ""
+			if src != nil {
+				gotSource = src.Name()
+			}
+			if gotSource != tc.wantSource {
+				t.Fatalf("source = %q, want %q", gotSource, tc.wantSource)
+			}
+			if skipReason != tc.wantSkipReason {
+				t.Fatalf("skip reason = %q, want %q", skipReason, tc.wantSkipReason)
 			}
 		})
 	}

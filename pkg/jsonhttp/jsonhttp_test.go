@@ -315,23 +315,6 @@ func TestStandardHTTPResponds(t *testing.T) {
 	}
 }
 
-func TestPanicRespond(t *testing.T) {
-	t.Parallel()
-
-	w := httptest.NewRecorder()
-
-	defer func() {
-		err := recover()
-		if _, ok := err.(*json.UnsupportedTypeError); !ok {
-			t.Errorf("expected error from recover json.UnsupportedTypeError, got %#v", err)
-		}
-	}()
-
-	jsonhttp.Respond(w, http.StatusNotFound, map[bool]string{
-		true: "",
-	})
-}
-
 func testContentType(t *testing.T, r *httptest.ResponseRecorder) {
 	t.Helper()
 

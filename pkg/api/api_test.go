@@ -29,6 +29,7 @@ import (
 	mockac "github.com/ethersphere/bee/v2/pkg/accesscontrol/mock"
 	accountingmock "github.com/ethersphere/bee/v2/pkg/accounting/mock"
 	"github.com/ethersphere/bee/v2/pkg/api"
+	"github.com/ethersphere/bee/v2/pkg/bps"
 	"github.com/ethersphere/bee/v2/pkg/crypto"
 	"github.com/ethersphere/bee/v2/pkg/feeds"
 	"github.com/ethersphere/bee/v2/pkg/file/pipeline"
@@ -90,14 +91,21 @@ func init() {
 }
 
 type testServerOptions struct {
-	Storer             api.Storer
-	Tracer             *tracing.Tracer
-	StateStorer        storage.StateStorer
-	Resolver           resolver.Interface
-	Pss                pss.Interface
-	Gsoc               gsoc.Listener
-	WsPath             string
-	WsPingPeriod       time.Duration
+	Storer                      api.Storer
+	Tracer                      *tracing.Tracer
+	StateStorer                 storage.StateStorer
+	Resolver                    resolver.Interface
+	Pss                         pss.Interface
+	Gsoc                        gsoc.Listener
+	Bps                         bps.Interface
+	WsPath                      string
+	WsPingPeriod                time.Duration
+	ChunkDeliveryWriteDeadline  time.Duration
+	ChunkDownloadRequestTimeout time.Duration
+	ChunkStreamReadTimeout      time.Duration
+	// Service, when set, receives the api.Service and makes the caller
+	// responsible for closing it, so a test can assert on Close directly.
+	Service            **api.Service
 	Logger             log.Logger
 	PreventRedirect    bool
 	Feeds              feeds.Factory
@@ -228,6 +236,7 @@ func newTestServer(t *testing.T, o testServerOptions) (*http.Client, *websocket.
 		Resolver:           o.Resolver,
 		Pss:                o.Pss,
 		Gsoc:               o.Gsoc,
+		Bps:                o.Bps,
 		FeedFactory:        o.Feeds,
 		Post:               o.Post,
 		AccessControl:      o.AccessControl,
@@ -253,7 +262,11 @@ func newTestServer(t *testing.T, o testServerOptions) (*http.Client, *websocket.
 	if o.HintConnectWait != 0 {
 		s.SetHintConnectWait(o.HintConnectWait)
 	}
-	testutil.CleanupCloser(t, s)
+	if o.Service != nil {
+		*o.Service = s
+	} else {
+		testutil.CleanupCloser(t, s)
+	}
 
 	s.SetP2P(o.P2P)
 
@@ -281,6 +294,7 @@ func newTestServer(t *testing.T, o testServerOptions) (*http.Client, *websocket.
 		CORSAllowedOrigins: o.CORSAllowedOrigins,
 		WsPingPeriod:       o.WsPingPeriod,
 	}, extraOpts, 1, erc20APIService)
+	s.SetChunkStreamTimeouts(o.ChunkDeliveryWriteDeadline, o.ChunkDownloadRequestTimeout, o.ChunkStreamReadTimeout)
 
 	s.Mount()
 	if !o.FullAPIDisabled {

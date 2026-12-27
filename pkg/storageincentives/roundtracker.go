@@ -1007,13 +1007,13 @@ func newRoundMetrics() roundMetrics {
 	return roundMetrics{
 		RoundStructureMismatch: prometheus.NewCounter(prometheus.CounterOpts{
 			Namespace: m.Namespace,
-			Subsystem: "storageincentives",
+			Subsystem: metricsSubsystem,
 			Name:      "round_structure_mismatch_total",
 			Help:      "Round checks whose contract answer disagreed with the node's round length; no claim in that round, and no commit if it was not sent yet (wasp #903).",
 		}),
 		RoundCheckFailures: prometheus.NewCounter(prometheus.CounterOpts{
 			Namespace: m.Namespace,
-			Subsystem: "storageincentives",
+			Subsystem: metricsSubsystem,
 			Name:      "round_check_failures_total",
 			Help:      "Round checks that could not be read; the node plays on its round length as before (wasp #903).",
 		}),

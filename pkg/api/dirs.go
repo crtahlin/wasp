@@ -19,19 +19,22 @@ import (
 	"strconv"
 	"strings"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
+
 	"github.com/ethersphere/bee/v2/pkg/accesscontrol"
 	"github.com/ethersphere/bee/v2/pkg/file/loadsave"
 	"github.com/ethersphere/bee/v2/pkg/file/redundancy"
 	"github.com/ethersphere/bee/v2/pkg/jsonhttp"
 	"github.com/ethersphere/bee/v2/pkg/log"
 	"github.com/ethersphere/bee/v2/pkg/manifest"
+	"github.com/ethersphere/bee/v2/pkg/manifest/mantaray"
 	"github.com/ethersphere/bee/v2/pkg/postage"
+	"github.com/ethersphere/bee/v2/pkg/pusher"
 	"github.com/ethersphere/bee/v2/pkg/storage"
 	"github.com/ethersphere/bee/v2/pkg/storer"
 	"github.com/ethersphere/bee/v2/pkg/swarm"
 	"github.com/ethersphere/bee/v2/pkg/tracing"
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/trace"
 )
 
 var (
@@ -119,6 +122,8 @@ func (s *Service) dirUploadHandler(
 			jsonhttp.BadRequest(w, errInvalidIndexDocument)
 		case errors.Is(err, tar.ErrHeader):
 			jsonhttp.BadRequest(w, "invalid filename in tar archive")
+		case errors.Is(err, mantaray.ErrPathTooLong):
+			jsonhttp.BadRequest(w, "file path too long")
 		case errors.As(err, &protoErr):
 			// wasp #424: a malformed part header, such as a line with no
 			// colon. textproto.ProtocolError is a string type whose text
@@ -187,7 +192,12 @@ func (s *Service) dirUploadHandler(
 	if err != nil {
 		logger.Debug("store dir failed", "error", err)
 		logger.Error(nil, "store dir failed")
-		jsonhttp.InternalServerError(w, errDirectoryStore)
+		switch {
+		case errors.Is(err, pusher.ErrCouldNotSync):
+			jsonhttp.InternalServerError(w, errCouldNotSync)
+		default:
+			jsonhttp.InternalServerError(w, errDirectoryStore)
+		}
 		tracing.RecordError(span, err, attribute.String("swarm.operation.action", "putter.Done"))
 		return
 	}
@@ -200,6 +210,7 @@ func (s *Service) dirUploadHandler(
 	if act {
 		w.Header().Set(SwarmActHistoryAddressHeader, historyReference.String())
 		w.Header().Add(AccessControlExposeHeaders, SwarmActHistoryAddressHeader)
+		exposeEncryptionForced(w)
 	}
 	jsonhttp.Created(w, bzzUploadResponse{
 		Reference: encryptedReference,
@@ -243,6 +254,11 @@ func storeDir(
 			break
 		} else if err != nil {
 			return swarm.ZeroAddress, fmt.Errorf("read dir stream: %w", err)
+		}
+
+		// reject before the file is stored and stamped
+		if len(fileInfo.Path) > mantaray.MaxPathLength {
+			return swarm.ZeroAddress, mantaray.ErrPathTooLong
 		}
 
 		fileReference, err := p(ctx, fileInfo.Reader)

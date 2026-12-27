@@ -38,7 +38,8 @@ func startFrom(t *testing.T, f listener.BlockHeightContractFilterer, logger log.
 	synced := l.Listen(context.Background(), stored+1, quietUpdater{})
 	go func() {
 		select {
-		case <-synced:
+		case err := <-synced:
+			_ = err // only the end of the wait matters
 		case <-done:
 		}
 	}()

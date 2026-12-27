@@ -167,7 +167,8 @@ func TestPersistentSendDialsAnUnconnectedEndpointOnce(t *testing.T) {
 	waitFor(t, 5*time.Second, func() bool { return failover.Wraparounds(b) >= 3 })
 	cancel()
 	select {
-	case <-done:
+	case err := <-done:
+		_ = err
 	case <-time.After(5 * time.Second):
 		t.Fatal("persistent send still running after its context ended")
 	}

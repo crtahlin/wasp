@@ -394,6 +394,17 @@ func (b *Backend) SuggestedFeeAndTip(ctx context.Context, gasPrice *big.Int, boo
 	return r.fee, r.tip, err
 }
 
+// SuggestFeeHistory prices a transaction from eth_feeHistory on the active
+// endpoint, for Bee v2.8.4's fee priority (#5695).
+func (b *Backend) SuggestFeeHistory(ctx context.Context, tier int) (*big.Int, *big.Int, error) {
+	type res struct{ fee, tip *big.Int }
+	r, err := call(ctx, b, func(ctx context.Context, be transaction.Backend) (res, error) {
+		f, t, err := be.SuggestFeeHistory(ctx, tier)
+		return res{f, t}, err
+	})
+	return r.fee, r.tip, err
+}
+
 // Close closes every connected endpoint, not only the active one. Endpoints
 // that were never reachable have nothing to close.
 //

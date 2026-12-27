@@ -19,6 +19,7 @@ import (
 	"github.com/ethersphere/bee/v2/pkg/p2p/libp2p"
 	"github.com/ethersphere/bee/v2/pkg/postage/listener"
 	"github.com/ethersphere/bee/v2/pkg/swarm"
+	"github.com/ethersphere/bee/v2/pkg/transaction/wrapped"
 	p2pforge "github.com/ipshipyard/p2p-forge/client"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
@@ -67,6 +68,7 @@ const (
 	optionNameTracingSamplingRatio         = "tracing-sampling-ratio"
 	optionNameTracingServiceName           = "tracing-service-name"
 	optionNameVerbosity                    = "verbosity"
+	optionNameLogCaller                    = "log-caller"
 	optionNamePaymentThreshold             = "payment-threshold"
 	optionNamePaymentTolerance             = "payment-tolerance-percent"
 	optionNameRefreshAllowanceAccrual      = "refresh-allowance-accrual"
@@ -76,11 +78,13 @@ const (
 	optionNameBzzTokenAddress              = "bzz-token-address"
 	optionNameSwapFactoryAddress           = "swap-factory-address"
 	optionNameSwapInitialDeposit           = "swap-initial-deposit"
+	optionNameNodeMode                     = "node-mode"
 	optionNameSwapEnable                   = "swap-enable"
 	optionNameChequebookEnable             = "chequebook-enable"
 	optionNameChequebookVerification       = "chequebook-verification"
 	optionNameChequebookMinBalance         = "chequebook-min-balance"
-	optionNameFullNode                     = "full-node"
+	optionNameFullNode                     = "full-node" // Deprecated: use node-mode instead.
+	optionNameBpsBroker                    = "bps-broker"
 	optionNameLightNodeLimit               = "light-node-limit"
 	optionNameUltraLightNodeLimit          = "ultra-light-node-limit"
 	optionNameP2PMaxConnectionsPerIP       = "p2p-max-connections-per-ip"
@@ -144,8 +148,12 @@ const (
 	optionMaxReserveCapacityDoubling       = "max-reserve-capacity-doubling"
 	optionRedistributionSyncRateThreshold  = "redistribution-sync-rate-threshold"
 	optionSkipPostageSnapshot              = "skip-postage-snapshot"
+	optionPostageSnapshotFile              = "postage-snapshot-file"
 	optionNameMinimumGasTipCap             = "minimum-gas-tip-cap"
 	optionNameGasLimitFallback             = "gas-limit-fallback"
+	optionNameFeeHistoryBlockCount         = "fee-history-block-count"
+	optionNameTransactionFeePriorityMin    = "transaction-fee-priority-min"
+	optionNameTransactionFeePriorityMax    = "transaction-fee-priority-max"
 	optionNameP2PWSSEnable                 = "p2p-wss-enable"
 	optionP2PWSSAddr                       = "p2p-wss-addr"
 	optionNATWSSAddr                       = "nat-wss-addr"
@@ -350,8 +358,7 @@ func (c *command) initConfig() (err error) {
 
 	// If a config file is found, read it in.
 	if err := config.ReadInConfig(); err != nil {
-		var e viper.ConfigFileNotFoundError
-		if !errors.As(err, &e) {
+		if _, ok := errors.AsType[viper.ConfigFileNotFoundError](err); !ok {
 			return err
 		}
 	}
@@ -451,6 +458,7 @@ func (c *command) setAllFlags(cmd *cobra.Command) {
 		_ = cmd.Flags().MarkDeprecated(name, "no longer used after the OpenTelemetry migration; use the tracing-* options")
 	}
 	cmd.Flags().String(optionNameVerbosity, "info", "log verbosity level 0=silent, 1=error, 2=warn, 3=info, 4=debug, 5=trace")
+	cmd.Flags().Bool(optionNameLogCaller, false, "add caller file:line to log lines (development only)")
 	cmd.Flags().String(optionWelcomeMessage, "", "send a welcome message string during handshakes")
 	cmd.Flags().Int(optionNamePullSyncMaxChunksPerSecond, 0, "rate this node serves to each peer pulling from it, in chunks per second; 0 uses the default of 250. Raising it lets peers pull from you faster at the cost of your own upload bandwidth; lowering it makes you a slower source for the network.")
 	cmd.Flags().Duration(optionNamePullSyncRecalcInterval, 0, "how often the puller re-decides which peers to sync from; 0 uses the default of 5m")
@@ -468,8 +476,9 @@ func (c *command) setAllFlags(cmd *cobra.Command) {
 	cmd.Flags().Int64(optionNamePaymentTolerance, 25, "excess debt above payment threshold in percentages where you disconnect from your peer")
 	cmd.Flags().String(optionNameRefreshAllowanceAccrual, "step", "how the refresh allowance raises a peer's overdraft limit inside the first second after a refreshment: step (default, grants nothing until a full second) or continuous (accrues per millisecond, capped below what the peer tolerates)")
 	cmd.Flags().Int64(optionNamePaymentEarly, 50, "percentage below the peers payment threshold when we initiate settlement")
-	cmd.Flags().StringSlice(optionNameResolverEndpoints, []string{}, "ENS compatible API endpoint for a TLD and with contract address, can be repeated, format [tld:][contract-addr@]url")
-	cmd.Flags().Bool(optionNameBootnodeMode, false, "cause the node to always accept incoming connections")
+	cmd.Flags().StringSlice(optionNameResolverEndpoints, []string{}, "ENS compatible API endpoint for a TLD and with Universal Resolver address, can be repeated, format [tld:][contract-addr@]url. Default contract is the ENS Universal Resolver, not the registry")
+	cmd.Flags().Bool(optionNameBootnodeMode, false, "cause the node to always accept incoming connections (deprecated: use --node-mode=bootnode)")
+	_ = cmd.Flags().MarkDeprecated(optionNameBootnodeMode, "use --node-mode=bootnode instead")
 	cmd.Flags().StringSlice(optionNameBlockchainRpcEndpoint, nil, "rpc blockchain endpoint; repeat or list several for failover, in priority order")
 	cmd.Flags().Duration(optionNameBlockchainRpcDialTimeout, 30*time.Second, "blockchain rpc TCP dial timeout")
 	cmd.Flags().Duration(optionNameBlockchainRpcTLSTimeout, 10*time.Second, "blockchain rpc TLS handshake timeout")
@@ -478,19 +487,22 @@ func (c *command) setAllFlags(cmd *cobra.Command) {
 	cmd.Flags().String(optionNameSwapFactoryAddress, "", "swap factory addresses")
 	cmd.Flags().String(optionNameBzzTokenAddress, "", "bzz token contract address")
 	cmd.Flags().String(optionNameSwapInitialDeposit, "0", "initial deposit if deploying a new chequebook")
+	cmd.Flags().String(optionNameNodeMode, "", "node operational mode: full, light, ultra-light, or bootnode (unset: full-node decides full mode, and the node runs light when the chain backend has endpoints and ultra-light when it has none, as before this option existed)")
 	cmd.Flags().Bool(optionNameSwapEnable, false, "enable swap")
 	cmd.Flags().Bool(optionNameChequebookEnable, true, "enable chequebook")
 	cmd.Flags().Bool(optionNameChequebookVerification, false, "reject full-node hive/handshake records that carry no chequebook address")
 	cmd.Flags().String(optionNameChequebookMinBalance, "110000000000000000", "minimum chequebook token balance required for verification, in token small units (default 11 BZZ)")
-	cmd.Flags().Bool(optionNameFullNode, false, "cause the node to start in full mode")
+	cmd.Flags().Bool(optionNameFullNode, false, "cause the node to start in full mode (deprecated: use --node-mode=full)")
+	_ = cmd.Flags().MarkDeprecated(optionNameFullNode, "use --node-mode=full instead")
+	cmd.Flags().Bool(optionNameBpsBroker, false, "enable the bps broker (requires full node)")
 	cmd.Flags().Int(optionNameLightNodeLimit, 100, "light node limit")
 	cmd.Flags().Int(optionNameP2PMaxConnectionsPerIP, 200, "open connections accepted from one IPv4 address or one IPv6 /56 subnet; 0 uses the default of 200. Raising it lets one address hold more of this node's connections, handshakes and light slots; lowering it can refuse users who share one address behind a carrier NAT, who must then use other nodes")
 	cmd.Flags().Float64(optionNameP2PConnectionRatePerIP, 10, "new connections per second accepted from one IPv4 address or one IPv6 /56 subnet; 0 uses the default of 10. Raising it lets one address open connections faster and spend more of this node's handshakes; lowering it slows the reconnects of peers that share one address behind a carrier NAT, who then wait or try other nodes")
 	cmd.Flags().Int(optionNameP2PConnectionBurstPerIP, 40, "new connections accepted at once from one IPv4 address or one IPv6 /56 subnet above the per-second rate; 0 uses the default of 40. Raising it lets one address open more connections at once; lowering it can refuse the reconnects of a restarting peer, or of users behind a shared carrier NAT, who then wait or try other nodes")
 	cmd.Flags().Float64(optionNameP2PInboundConnectionRate, 30, "new inbound connections per second the node accepts in total, checked after the per-IP limits and before the security handshake, in each of two buckets: full peers that completed a handshake with this node, and every other address; 0 uses the default of 30, -1 turns the limit off, other negative values are refused; off on a bootnode unless set. Raising it lets more connection setups through under a flood, which costs this node CPU and takes it from its reserve samples; lowering it makes new light clients wait or go to other nodes, can make new full peers drop this node from their address books after 4 refused dials, and can make other nodes, and this node itself, judge it unreachable")
 	cmd.Flags().Int(optionNameP2PInboundConnectionBurst, 200, "new inbound connections the node accepts at once above p2p-inbound-connection-rate, per bucket; 0 uses the default of 200, -1 turns the limit off, other negative values are refused. Raising it lets a larger flood through before the rate applies; lowering it can refuse the peers that reconnect at once after a restart, who then wait or go to other nodes")
-	cmd.Flags().Bool(optionNameP2PInboundStreamLimits, false, "apply the inbound stream limits per peer and per protocol group set by the p2p-inbound-stream* settings; off by default until they are measured on real nodes. With it on, a peer or protocol group that reaches its limit has new inbound streams refused (stream reset 0x1002), which keeps one peer or protocol from taking the node-wide stream cap; a refused neighbour cannot sync from or retrieve through this node while it is at the limit, and an upstream neighbour may retry at once in a loop that costs both nodes CPU")
-	cmd.Flags().Int(optionNameP2PInboundStreamsPerPeer, 0, "inbound streams one peer may hold at once across all protocols, when p2p-inbound-stream-limits is on; 0 uses the default of 256, -1 turns this limit off, other negative values are refused. Raising it lets one peer take more of this node's stream cap; lowering it can refuse a legitimate neighbour, which then cannot sync from or retrieve through this node, and an upstream neighbour may retry in a tight loop that costs both nodes CPU")
+	cmd.Flags().Bool(optionNameP2PInboundStreamLimits, false, "apply the inbound stream limits per peer and per protocol group set by the p2p-inbound-stream* settings; off by default until they are measured on real nodes, and off a peer is still limited to 512 inbound streams, as in Bee. With it on, a peer or protocol group that reaches its limit has new inbound streams refused (stream reset 0x1002), which keeps one peer or protocol from taking the node-wide stream cap; a refused neighbour cannot sync from or retrieve through this node while it is at the limit, and an upstream neighbour may retry at once in a loop that costs both nodes CPU")
+	cmd.Flags().Int(optionNameP2PInboundStreamsPerPeer, 0, "inbound streams one peer may hold at once across all protocols, when p2p-inbound-stream-limits is on; 0 uses the default of 256, -1 leaves the fixed limit of 512 per peer, other negative values are refused. Raising it lets one peer take more of this node's stream cap; lowering it can refuse a legitimate neighbour, which then cannot sync from or retrieve through this node, and an upstream neighbour may retry in a tight loop that costs both nodes CPU")
 	cmd.Flags().Int(optionNameP2PInboundStreamReservePull, 0, "inbound streams kept free for pull-sync, which other protocols and un-negotiated streams cannot use, when p2p-inbound-stream-limits is on; 0 uses the default of 2000, -1 turns this reserve off, other negative values are refused. Raising it leaves less of the node-wide cap for retrieval, push-sync and new connections from other peers; lowering it lets those take more of the room neighbours need to sync from this node")
 	cmd.Flags().Int(optionNameP2PInboundStreamReserveOther, 0, "inbound streams kept free for every protocol other than pull-sync, when p2p-inbound-stream-limits is on; 0 uses the default of 1000, -1 turns this reserve off, other negative values are refused. Raising it leaves less room for neighbours to sync from this node; lowering it lets pull-sync take room that retrieval, push-sync and new connections need")
 	cmd.Flags().Int(optionNameP2PInboundStreamsTransient, 0, "inbound streams the node holds at once before their protocol is negotiated, when p2p-inbound-stream-limits is on; 0 uses the default of 1024, -1 turns this limit off (refused while a reserve is on), other negative values are refused. Raising it leaves less room in the cap for negotiated streams; lowering it can refuse streams of peers that open many at once, such as a neighbour reconnecting after a restart")
@@ -510,6 +522,7 @@ func (c *command) setAllFlags(cmd *cobra.Command) {
 	cmd.Flags().Uint64(optionNameBlockSyncInterval, 10, "block number cache sync interval in blocks")
 	cmd.Flags().Uint64(optionNamePostageConfirmationDepth, listener.DefaultConfirmationDepth, "blocks behind the chain head that postage events must be before they are applied, from 1 to 64; raising it delays seeing stamp events and pauses postage syncing once by the difference, lowering it risks applying events from blocks that are rolled back")
 	cmd.Flags().Duration(optionNamePostageStallShutdown, 0, "stop the node once its batch store has been stale this long, counted from when it became stale (10 minutes after the last postage page applied); 0 never stops: a stale node stays up, serves content, holds chunks of batches it has not seen yet and sits out storage lottery rounds until it catches up; a duration stops it with exit status 75, which takes a node off the network and adds restart load to a host that may already be overloaded")
+	cmd.Flags().Uint64(optionNameFeeHistoryBlockCount, wrapped.DefaultFeeHistoryBlockCount, fmt.Sprintf("eth_feeHistory block count for fee hints; values above %d are capped", wrapped.MaxFeeHistoryBlockCount))
 	cmd.Flags().Duration(optionWarmUpTime, time.Minute*5, "maximum node warmup duration; proceeds when stable or after this time")
 	cmd.Flags().Bool(optionNameMainNet, true, "triggers connect to main net bootnodes.")
 	cmd.Flags().Bool(optionNameRetrievalCaching, true, "enable forwarded content caching")
@@ -522,7 +535,7 @@ func (c *command) setAllFlags(cmd *cobra.Command) {
 	cmd.Flags().Bool(optionNamePProfBlock, false, "enable pprof block profile")
 	cmd.Flags().Bool(optionNamePProfMutex, false, "enable pprof mutex profile")
 	cmd.Flags().StringSlice(optionNameStaticNodes, []string{}, "protect nodes from getting kicked out on bootnode")
-	cmd.Flags().Bool(optionNameAllowPrivateCIDRs, false, "allow to advertise private CIDRs to the public network")
+	cmd.Flags().Bool(optionNameAllowPrivateCIDRs, false, "allow to advertise private CIDRs to the public network and to dial peers at private addresses, including DNS names that resolve to them")
 	cmd.Flags().Bool(optionNameStorageIncentivesEnable, true, "enable storage incentives feature")
 	cmd.Flags().Bool(optionNamePushsyncRepeatFastPath, false, "answer a pushed chunk this node already has in its reserve with the same stamp without checking the stamp signature again, without a reserve write and with a cached receipt signature; the batch must still exist and the stamp index must still fit it. Peers get the same receipt bytes. On costs up to about 4 MB for the signature cache; a chunk loaded with 'bee db import' whose stamp was never checked can then be receipted on a repeat. See docs/experiments/repeat-fast-path/spec.md")
 	cmd.Flags().Bool(optionNameJoinEarlyContract, false, "no effect: removed with the join-early lane (#1008); accepted for one release so that a bee.yaml naming it still starts, with a warning")
@@ -532,8 +545,8 @@ func (c *command) setAllFlags(cmd *cobra.Command) {
 	cmd.Flags().Uint64(optionNameJoinEarlyUntilRound, 0, "no effect: removed with the join-early lane (#1008); accepted for one release so that a bee.yaml naming it still starts, with a warning")
 	cmd.Flags().Bool(optionNameUseNewContract, false, "no effect: removed with the join-early lane (#1008); accepted for one release so that a bee.yaml naming it still starts, with a warning")
 	cmd.Flags().Bool(optionNameStopWaitForReveal, true, "on a stop, wait for a pending storage-lottery reveal until it is mined or the round's reveal phase ends (up to about 200 s at 5-second blocks); a second signal ends the wait. Off, a stop right after a commit misses the reveal and the stake is frozen for twice as long as for a wrong reveal")
-	cmd.Flags().Bool(optionNamePushsyncWidenOnWantSelf, false, "when forwarding a pushed chunk and no healthy peer is closer than this node, try a closer reachable peer that is not healthy before storing the chunk here. Bee v2.8.4 widens further, to unreachable peers; wasp does not, because such a peer may send the chunk back. Off keeps the earlier behaviour: the chunk is stored here, below the committed depth its receipt is shallow, and a Bee v2.8.4 uploader rejects it and retries. On, a delivery can wait up to 30 s on a closer peer that does not answer, holding a stream and a credit reservation, and this node earns the price difference instead of the full price; the closer peer receives the chunks that belong to it. See docs/experiments/widen-on-want-self/spec.md")
-	cmd.Flags().Bool(optionNamePushsyncWaitOnOverdraft, false, "when forwarding a pushed chunk whose closer peers were skipped because this node would overdraw its credit with them, wait for the overdraft refresh (600 ms) and search again, at most 3 times per delivery, before storing the chunk here, and only when no push is in flight. Bee v2.8.4 also waits with pushes in flight, and without the cap. Off keeps the earlier behaviour: the chunk is stored here, and below the committed depth its receipt is shallow, which a Bee v2.8.4 uploader rejects and retries. On, a delivery can hold its stream up to 1.8 s longer. See docs/experiments/overdraft-wait/spec.md")
+	cmd.Flags().Bool(optionNamePushsyncWidenOnWantSelf, false, "when forwarding a pushed chunk and no healthy peer is closer than this node, keep the narrower search: try a closer reachable peer that is not healthy, never an unreachable one, before storing the chunk here. Off, as in Bee v2.8.5, the node widens to a closer reachable peer and then to any closer peer, and a copy sent back is refused by the inflight check. On is useful against Bee v2.8.3 peers, which leave themselves out of their own search when unreachable and may send the chunk back. On, a delivery can wait up to 30 s on a closer peer that does not answer, holding a stream and a credit reservation, and this node earns the price difference instead of the full price. See docs/experiments/widen-on-want-self/spec.md")
+	cmd.Flags().Bool(optionNamePushsyncWaitOnOverdraft, false, "when forwarding a pushed chunk whose closer peers were skipped because this node would overdraw its credit with them, use the bounded wait: wait for the overdraft refresh (600 ms) and search again at most 3 times per delivery, and only when no push is in flight, then store the chunk here. Off, as in Bee v2.8.5, the node waits without a cap and also with pushes in flight. On costs a delivery that Bee would still forward after the third wait, stored or refused earlier; off can hold a stream until its 30 s context ends. See docs/experiments/overdraft-wait/spec.md")
 	cmd.Flags().Uint64(optionNameStateStoreCacheCapacity, 100_000, "lru memory caching capacity in number of statestore entries")
 	cmd.Flags().String(optionNameTargetNeighborhood, "", "neighborhood to target in binary format (ex: 111111001) for mining the initial overlay")
 	cmd.Flags().String(optionNameNeighborhoodSuggester, "https://api.swarmscan.io/v1/network/neighborhoods/suggestion", "suggester for target neighborhood")
@@ -545,8 +558,11 @@ func (c *command) setAllFlags(cmd *cobra.Command) {
 	cmd.Flags().Int(optionMaxReserveCapacityDoubling, 1, "maximum allowed value for reserve-capacity-doubling. Raising it lets a node hold a larger reserve if it has the disk and the sync-rate headroom to fill and sample it in time; set too high the reserve cannot be sampled within a redistribution round and the node is frozen. Lowering it below 1 has no effect. See the reserve-capacity-doubling operator guide.")
 	cmd.Flags().Int(optionRedistributionSyncRateThreshold, 0, "pull-sync rate in chunks per second below which the node counts itself synced enough to enter the redistribution draw. Default 0 keeps the strict behaviour of requiring a fully settled sync rate. A positive value is scaled by 2^reserve-capacity-doubling; raising it lets a doubled node participate while still syncing, at the risk of committing an incomplete sample and being frozen. See the reserve-capacity-doubling operator guide.")
 	cmd.Flags().Bool(optionSkipPostageSnapshot, false, "skip postage snapshot")
+	cmd.Flags().String(optionPostageSnapshotFile, "", "path to a postage batch snapshot (NDJSON, optionally gzip-compressed); overrides the embedded snapshot")
 	cmd.Flags().Uint64(optionNameMinimumGasTipCap, 0, "minimum gas tip cap in wei for transactions, 0 means use suggested gas tip cap")
 	cmd.Flags().Uint64(optionNameGasLimitFallback, 900_000, "gas limit fallback when estimation fails for contract transactions")
+	cmd.Flags().String(optionNameTransactionFeePriorityMin, "low", "minimum Fee-Priority header on API requests (low, market, aggressive); does not apply to redistribution")
+	cmd.Flags().String(optionNameTransactionFeePriorityMax, "aggressive", "maximum Fee-Priority header on API requests (low, market, aggressive); does not apply to redistribution")
 	cmd.Flags().Bool(optionNameP2PWSSEnable, false, "Enable Secure WebSocket P2P connections")
 	cmd.Flags().String(optionP2PWSSAddr, ":1635", "p2p wss address")
 	cmd.Flags().String(optionNATWSSAddr, "", "WSS NAT exposed address")
@@ -567,7 +583,11 @@ func (c *command) preRun(cmd *cobra.Command) error {
 
 func (c *command) initLogger(cmd *cobra.Command) error {
 	v := strings.ToLower(c.config.GetString(optionNameVerbosity))
-	logger, err := newLogger(cmd, v)
+	var opts []log.Option
+	if c.config.GetBool(optionNameLogCaller) {
+		opts = append(opts, log.WithCaller(log.CategoryAll))
+	}
+	logger, err := newLogger(cmd, v, opts...)
 	if err != nil {
 		return fmt.Errorf("new logger: %w", err)
 	}
@@ -647,7 +667,7 @@ func (c *command) bindNestedConfig(cmd *cobra.Command, pairs []struct{ flat, dot
 	}
 }
 
-func newLogger(cmd *cobra.Command, verbosity string) (log.Logger, error) {
+func newLogger(cmd *cobra.Command, verbosity string, defaultOpts ...log.Option) (log.Logger, error) {
 	var (
 		sink   = cmd.OutOrStdout()
 		vLevel = log.VerbosityNone
@@ -670,10 +690,10 @@ func newLogger(cmd *cobra.Command, verbosity string) (log.Logger, error) {
 		return nil, fmt.Errorf("unknown verbosity level %q", verbosity)
 	}
 
-	log.ModifyDefaults(
+	log.ModifyDefaults(append([]log.Option{
 		log.WithTimestamp(),
 		log.WithLogMetrics(),
-	)
+	}, defaultOpts...)...)
 
 	opts := []log.Option{
 		log.WithSink(sink),

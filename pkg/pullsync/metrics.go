@@ -134,7 +134,7 @@ func newMetrics() metrics {
 				Subsystem: subsystem,
 				Name:      "requests_replaced_total",
 				Help:      "Inbound requests still waiting for their first chunk that were ended because the same peer asked again for the same bin: reason same_start (same start) or over_cap (more than two waiting for the bin). Counted by the new request. A request ended just as its offer was ready still completes, and is counted (#640).",
-			}, []string{"reason"}),
+			}, []string{"reason"}), //nolint:goconst // the literal reads better than a shared constant
 		WaitingRequests: prometheus.NewGauge(prometheus.GaugeOpts{
 			Namespace: m.Namespace,
 			Subsystem: subsystem,

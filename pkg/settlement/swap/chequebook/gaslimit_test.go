@@ -76,8 +76,9 @@ func TestWithdrawEstimatesGas(t *testing.T) {
 	service, err := chequebook.New(
 		transactionmock.New(
 			transactionmock.WithABICallSequence(
-				transactionmock.ABICall(&chequebookABI, address, big.NewInt(100).FillBytes(make([]byte, 32)), "balance"),
+				// Bee v2.8.5 reads the paid out total before the balance.
 				transactionmock.ABICall(&chequebookABI, address, big.NewInt(0).FillBytes(make([]byte, 32)), "totalPaidOut"),
+				transactionmock.ABICall(&chequebookABI, address, big.NewInt(100).FillBytes(make([]byte, 32)), "balance"),
 			),
 			recordSend(&got),
 		),
@@ -86,6 +87,7 @@ func TestWithdrawEstimatesGas(t *testing.T) {
 		store,
 		&chequeSignerMock{},
 		erc20mock.New(),
+		0,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -111,7 +113,7 @@ func TestCashoutGasLimit(t *testing.T) {
 	}
 	store := statestore.NewStateStore()
 	chequeStore := chequestoremock.NewChequeStore(
-		chequestoremock.WithLastChequeFunc(func(common.Address) (*chequebook.SignedCheque, error) { return cheque, nil }),
+		chequestoremock.WithLastReceivedChequeFunc(func(common.Address) (*chequebook.SignedCheque, error) { return cheque, nil }),
 	)
 
 	for _, tc := range []struct {
@@ -126,7 +128,7 @@ func TestCashoutGasLimit(t *testing.T) {
 			t.Parallel()
 
 			var got *transaction.TxRequest
-			cashout := chequebook.NewCashoutService(store, backendmock.New(), transactionmock.New(recordSend(&got)), chequeStore)
+			cashout := chequebook.NewCashoutService(store, transactionmock.New(recordSend(&got)), chequeStore)
 			if _, err := cashout.CashCheque(tc.ctx, chequebookAddress, common.HexToAddress("0xbbbb")); err != nil {
 				t.Fatal(err)
 			}
@@ -208,7 +210,7 @@ func TestInitClearsRevertedDeployment(t *testing.T) {
 		return big.NewInt(0), nil
 	}))
 	initOnce := func() error {
-		_, err := chequebook.Init(ctx, factory, store, log.Noop, big.NewInt(0), transactionmock.New(), backend, 0, common.HexToAddress("0xfff"), &chequeSignerMock{}, erc20)
+		_, err := chequebook.Init(ctx, factory, store, log.Noop, big.NewInt(0), transactionmock.New(), backend, 0, common.HexToAddress("0xfff"), &chequeSignerMock{}, erc20, 0)
 		return err
 	}
 
@@ -248,7 +250,7 @@ func TestInitKeepsDeploymentOnOtherErrors(t *testing.T) {
 	rpcErr := errors.New("rpc: connection refused")
 	factory := &fakeFactory{waitErr: rpcErr}
 
-	_, err := chequebook.Init(context.Background(), factory, store, log.Noop, big.NewInt(0), transactionmock.New(), backendmock.New(), 0, common.HexToAddress("0xfff"), &chequeSignerMock{}, erc20mock.New())
+	_, err := chequebook.Init(context.Background(), factory, store, log.Noop, big.NewInt(0), transactionmock.New(), backendmock.New(), 0, common.HexToAddress("0xfff"), &chequeSignerMock{}, erc20mock.New(), 0)
 	if !errors.Is(err, rpcErr) {
 		t.Fatalf("got %v, want %v", err, rpcErr)
 	}

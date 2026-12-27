@@ -74,7 +74,7 @@ type metrics struct {
 }
 
 func newMetrics() metrics {
-	subsystem := "storageincentives"
+	subsystem := metricsSubsystem
 
 	return metrics{
 		CurrentPhase: prometheus.NewGauge(prometheus.GaugeOpts{
@@ -316,25 +316,25 @@ func newRevealerMetrics() revealerMetrics {
 	return revealerMetrics{
 		RevealOwedBehindBlockedNonce: prometheus.NewGauge(prometheus.GaugeOpts{
 			Namespace: m.Namespace,
-			Subsystem: "storageincentives",
+			Subsystem: metricsSubsystem,
 			Name:      "reveal_owed_behind_blocked_nonce",
 			Help:      "1 while a reveal is owed and a blocked pending transaction with a lower nonce holds it back; a missed reveal freezes the stake (wasp #819).",
 		}),
 		RevealNotOwed: prometheus.NewCounter(prometheus.CounterOpts{
 			Namespace: m.Namespace,
-			Subsystem: "storageincentives",
+			Subsystem: metricsSubsystem,
 			Name:      "reveal_not_owed",
 			Help:      "Rounds with a commit key whose commit cannot be on chain, so no reveal was sent: not mined in the commit phase, or its newest receipt reverted (wasp #845).",
 		}),
 		LateLotteryCancellations: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Namespace: m.Namespace,
-			Subsystem: "storageincentives",
+			Subsystem: metricsSubsystem,
 			Name:      "late_lottery_cancellations",
 			Help:      "Lottery transactions still pending after their phase, cancelled with a zero-value transfer to the node's own address, by phase (wasp #845).",
 		}, []string{"phase"}),
 		RevealLastChanceSends: prometheus.NewCounter(prometheus.CounterOpts{
 			Namespace: m.Namespace,
-			Subsystem: "storageincentives",
+			Subsystem: metricsSubsystem,
 			Name:      "reveal_last_chance_sends",
 			Help:      "Reveals sent once with the fallback gas limit close to the claim phase because their gas estimate kept reverting (wasp #851).",
 		}),
@@ -345,3 +345,7 @@ func newRevealerMetrics() revealerMetrics {
 func (r *Revealer) Metrics() []prometheus.Collector {
 	return append(m.PrometheusCollectorsFromFields(r.metrics), r.order.Metrics()...)
 }
+
+// metricsSubsystem is the Prometheus subsystem of the storage incentives
+// metrics.
+const metricsSubsystem = "storageincentives"

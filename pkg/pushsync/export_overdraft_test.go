@@ -19,7 +19,7 @@ func (ps *PushSync) WantSelfOverdraftWait() float64 {
 // ForwardToClosest runs the forwarder's push, as the handler does for a
 // chunk outside its committed depth (#986).
 func (ps *PushSync) ForwardToClosest(ctx context.Context, ch swarm.Chunk) error {
-	_, err := ps.pushToClosest(ctx, ch, false)
+	_, err := ps.pushToClosest(ctx, ch, false, "")
 	return err
 }
 

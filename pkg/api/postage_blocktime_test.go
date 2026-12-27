@@ -125,7 +125,7 @@ func TestBatchTTLAcrossMissedSlot(t *testing.T) {
 			at := start.Add(time.Duration(slot) * 5 * time.Second)
 			return &types.Header{Number: big.NewInt(number), Time: uint64(at.Unix())}, nil
 		}
-		backend := wrapped.NewBackend(backendmock.New(backendmock.WithHeaderbyNumberFunc(header)), 0, 5*time.Second, 10)
+		backend := wrapped.NewBackend(backendmock.New(backendmock.WithHeaderbyNumberFunc(header)), 0, 5*time.Second, 10, wrapped.DefaultFeeHistoryBlockCount)
 		f := transaction.ObservedBlockTime(backend, 5*time.Second)
 		observed.Store(&f)
 

@@ -119,6 +119,7 @@ func InitChain(
 	fallbackGasLimit uint64,
 	rpcCfg BlockchainRPCConfig,
 	blockSyncInterval uint64,
+	feeHistoryBlockCount uint64,
 	txOpts ...transaction.Option,
 ) (transaction.Backend, common.Address, int64, transaction.Monitor, transaction.Service, error, error) {
 	chainID := accepted.Profile
@@ -168,7 +169,7 @@ func InitChain(
 			connected int
 		)
 		for _, url := range rpcCfg.Endpoints {
-			dial := dialEndpoint(url, transport, dialWant.Load, minimumGasTipCap, pollingInterval, blockSyncInterval)
+			dial := dialEndpoint(url, transport, dialWant.Load, minimumGasTipCap, pollingInterval, blockSyncInterval, feeHistoryBlockCount)
 
 			backend, err := dial(ctx)
 			if err != nil {
@@ -359,6 +360,7 @@ func dialEndpoint(
 	minimumGasTipCap uint64,
 	pollingInterval time.Duration,
 	blockSyncInterval uint64,
+	feeHistoryBlockCount uint64,
 ) func(context.Context) (transaction.Backend, error) {
 	return func(ctx context.Context) (transaction.Backend, error) {
 		rpcClient, err := rpc.DialOptions(ctx, url, rpc.WithHTTPClient(&http.Client{Transport: transport}))
@@ -372,7 +374,7 @@ func dialEndpoint(
 			return nil, fmt.Errorf("%s: client version: %w", url, err)
 		}
 
-		backend := wrapped.NewBackend(ethclient.NewClient(rpcClient), minimumGasTipCap, pollingInterval, blockSyncInterval)
+		backend := wrapped.NewBackend(ethclient.NewClient(rpcClient), minimumGasTipCap, pollingInterval, blockSyncInterval, feeHistoryBlockCount)
 
 		if want := wantChainID(); want != -1 {
 			got, err := backend.ChainID(ctx)
@@ -429,6 +431,7 @@ func InitChequebookService(
 	chequebookFactory chequebook.Factory,
 	initialDeposit string,
 	erc20Service erc20.Service,
+	blockTime time.Duration,
 ) (chequebook.Service, error) {
 	chequeSigner := chequebook.NewChequeSigner(signer, chainID)
 
@@ -449,6 +452,7 @@ func InitChequebookService(
 		overlayEthAddress,
 		chequeSigner,
 		erc20Service,
+		blockTime,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("chequebook init: %w", err)
@@ -459,7 +463,6 @@ func InitChequebookService(
 
 func initChequeStoreCashout(
 	stateStore storage.StateStorer,
-	swapBackend transaction.Backend,
 	chequebookFactory chequebook.Factory,
 	chainID int64,
 	overlayEthAddress common.Address,
@@ -476,7 +479,6 @@ func initChequeStoreCashout(
 
 	cashout := chequebook.NewCashoutService(
 		stateStore,
-		swapBackend,
 		transactionService,
 		chequeStore,
 	)
@@ -628,10 +630,10 @@ func (m *noOpChequebookService) Issue(context.Context, common.Address, *big.Int,
 	return nil, postagecontract.ErrChainDisabled
 }
 
-func (m *noOpChequebookService) LastCheque(common.Address) (*chequebook.SignedCheque, error) {
+func (m *noOpChequebookService) LastIssuedCheque(common.Address) (*chequebook.SignedCheque, error) {
 	return nil, postagecontract.ErrChainDisabled
 }
 
-func (m *noOpChequebookService) LastCheques() (map[common.Address]*chequebook.SignedCheque, error) {
+func (m *noOpChequebookService) LastIssuedCheques() (map[common.Address]*chequebook.SignedCheque, error) {
 	return nil, postagecontract.ErrChainDisabled
 }

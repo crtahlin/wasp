@@ -50,7 +50,7 @@ func BenchmarkTrackerUpdate(b *testing.B) {
 		sch  *soc.SOC
 	}{{"cac", wrapped.Address(), nil}, {"soc", socCh.Address(), sch}} {
 		newPS := func() *PushSync {
-			ps := &PushSync{metrics: newMetrics()}
+			ps := &PushSync{metrics: newMetrics(func() (int, int) { return 0, 0 })}
 			now := time.Unix(1_000_000, 0)
 			ps.repeats = newRepeatTracker(ps.metrics, func() time.Time { return now })
 			return ps
@@ -107,7 +107,7 @@ func BenchmarkTrackerUpdateFullMap(b *testing.B) {
 	// so every operation repeats an existing entry.
 	type pair struct{ peer, addr swarm.Address }
 	newFull := func() (*PushSync, []pair) {
-		ps := &PushSync{metrics: newMetrics()}
+		ps := &PushSync{metrics: newMetrics(func() (int, int) { return 0, 0 })}
 		ps.repeats = newRepeatTracker(ps.metrics, func() time.Time { return now })
 		bound := ps.repeats.ShardBound() * repeatwatch.DefaultShards
 		var taken []pair

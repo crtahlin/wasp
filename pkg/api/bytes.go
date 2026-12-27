@@ -10,15 +10,17 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/gorilla/mux"
+	"go.opentelemetry.io/otel/attribute"
+
 	"github.com/ethersphere/bee/v2/pkg/accesscontrol"
 	"github.com/ethersphere/bee/v2/pkg/file/redundancy"
 	"github.com/ethersphere/bee/v2/pkg/jsonhttp"
 	"github.com/ethersphere/bee/v2/pkg/postage"
+	"github.com/ethersphere/bee/v2/pkg/pusher"
 	"github.com/ethersphere/bee/v2/pkg/storage"
 	"github.com/ethersphere/bee/v2/pkg/swarm"
 	"github.com/ethersphere/bee/v2/pkg/tracing"
-	"github.com/gorilla/mux"
-	"go.opentelemetry.io/otel/attribute"
 )
 
 type bytesPostResponse struct {
@@ -44,6 +46,7 @@ func (s *Service) bytesUploadHandler(w http.ResponseWriter, r *http.Request) {
 		response("invalid header params", logger, w)
 		return
 	}
+	forceActEncryption(w, headers.Act, &headers.Encrypt)
 
 	rLevel := redundancy.DefaultUploadLevel
 	if headers.RLevel != nil {
@@ -145,7 +148,12 @@ func (s *Service) bytesUploadHandler(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		logger.Debug("done split failed", "error", err)
 		logger.Error(nil, "done split failed")
-		jsonhttp.InternalServerError(ow, "done split failed")
+		switch {
+		case errors.Is(err, pusher.ErrCouldNotSync):
+			jsonhttp.InternalServerError(ow, errCouldNotSync)
+		default:
+			jsonhttp.InternalServerError(ow, "done split failed")
+		}
 		tracing.RecordError(span, err, attribute.String("swarm.operation.action", "putter.Done"))
 		return
 	}
@@ -160,6 +168,7 @@ func (s *Service) bytesUploadHandler(w http.ResponseWriter, r *http.Request) {
 	if headers.Act {
 		w.Header().Set(SwarmActHistoryAddressHeader, historyReference.String())
 		w.Header().Add(AccessControlExposeHeaders, SwarmActHistoryAddressHeader)
+		exposeEncryptionForced(w)
 	}
 	jsonhttp.Created(w, bytesPostResponse{
 		Reference: encryptedReference,
@@ -182,9 +191,13 @@ func (s *Service) bytesGetHandler(w http.ResponseWriter, r *http.Request) {
 	if v := getAddressFromContext(r.Context()); !v.IsZero() {
 		address = v
 	}
+	if isEmptyReference(address) {
+		jsonhttp.BadRequest(w, errEmptyAddress)
+		return
+	}
 
 	additionalHeaders := http.Header{
-		ContentTypeHeader: {"application/octet-stream"},
+		ContentTypeHeader: {contentTypeOctetStream},
 	}
 
 	s.downloadHandler(logger, w, r, address, additionalHeaders, true, false, nil)
@@ -205,9 +218,13 @@ func (s *Service) bytesHeadHandler(w http.ResponseWriter, r *http.Request) {
 	if v := getAddressFromContext(r.Context()); !v.IsZero() {
 		address = v
 	}
+	if isEmptyReference(address) {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
 
 	additionalHeaders := http.Header{
-		ContentTypeHeader: {"application/octet-stream"},
+		ContentTypeHeader: {contentTypeOctetStream},
 	}
 
 	// share the GET path: the joiner strips the redundancy level encoded in the

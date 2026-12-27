@@ -25,10 +25,34 @@ const (
 	errCantGetTransaction    = "cannot get transaction"
 	errUnknownTransaction    = "unknown transaction"
 	errCantResendTransaction = "can't resend transaction"
+	errCantCancelTransaction = "can't cancel transaction"
 	errNonceUsedByOther      = "the transaction's nonce was used by another transaction"
 	errNonceUsedByUnknown    = "the transaction's nonce was used by a transaction this node did not store"
 	errDroppedAtReset        = "transaction was removed by transaction-reset-nonce-floor and is not sent again"
 )
+
+// txReceiptTimeoutResponse is returned when a transaction was broadcast but
+// not mined before the receipt wait timed out.
+type txReceiptTimeoutResponse struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+	TxHash  string `json:"txHash,omitempty"`
+}
+
+// writeReceiptTimeout writes the pending-transaction response when err is a
+// receipt wait timeout. It reports whether it handled err.
+func writeReceiptTimeout(w http.ResponseWriter, err error) bool {
+	var timeoutErr *transaction.ReceiptTimeoutError
+	if !errors.As(err, &timeoutErr) {
+		return false
+	}
+	jsonhttp.GatewayTimeout(w, txReceiptTimeoutResponse{
+		Code:    http.StatusGatewayTimeout,
+		Message: timeoutErr.Message(),
+		TxHash:  timeoutErr.TxHash(),
+	})
+	return true
+}
 
 type transactionInfo struct {
 	TransactionHash common.Hash     `json:"transactionHash"`
@@ -39,6 +63,7 @@ type transactionInfo struct {
 	GasTipBoost     int             `json:"gasTipBoost"`
 	GasTipCap       *bigint.BigInt  `json:"gasTipCap"`
 	GasFeeCap       *bigint.BigInt  `json:"gasFeeCap"`
+	FeePriority     string          `json:"feePriority,omitempty"`
 	Data            string          `json:"data"`
 	Created         time.Time       `json:"created"`
 	Description     string          `json:"description"`
@@ -61,6 +86,7 @@ func (s *Service) newTransactionInfo(txHash common.Hash, storedTransaction *tran
 		GasFeeCap:       bigint.Wrap(storedTransaction.GasFeeCap),
 		GasTipCap:       bigint.Wrap(storedTransaction.GasTipCap),
 		GasTipBoost:     storedTransaction.GasTipBoost,
+		FeePriority:     transaction.FeePriorityName(storedTransaction.FeePriority),
 		Data:            hexutil.Encode(storedTransaction.Data),
 		Created:         time.Unix(storedTransaction.Created, 0),
 		Description:     storedTransaction.Description,
@@ -199,7 +225,7 @@ func (s *Service) transactionResendHandler(w http.ResponseWriter, r *http.Reques
 	if !validTransactionHash(mux.Vars(r)["hash"]) {
 		jsonhttp.BadRequest(w, jsonhttp.StatusResponse{
 			Code:    http.StatusBadRequest,
-			Message: "invalid path params",
+			Message: "invalid path params", //nolint:goconst // the literal reads better than a shared constant
 			Reasons: []jsonhttp.Reason{{Field: "hash", Error: "not a 32-byte hex transaction hash"}},
 		})
 		return
@@ -282,6 +308,11 @@ func (s *Service) transactionCancelHandler(w http.ResponseWriter, r *http.Reques
 		response("invalid header params", logger, w)
 		return
 	}
+	if gasPriceOutOfRange(headers.GasPrice) {
+		logger.Debug("gas price out of range", "gas_price", headers.GasPrice)
+		jsonhttp.BadRequest(w, "gas price out of range")
+		return
+	}
 	ctx := sctx.SetGasPrice(r.Context(), headers.GasPrice)
 
 	txHash, err := s.transaction.CancelTransaction(ctx, paths.Hash)
@@ -297,7 +328,7 @@ func (s *Service) transactionCancelHandler(w http.ResponseWriter, r *http.Reques
 		case errors.Is(err, transaction.ErrUnknownTransaction):
 			jsonhttp.NotFound(w, errUnknownTransaction)
 		default:
-			jsonhttp.InternalServerError(w, errCantResendTransaction)
+			jsonhttp.InternalServerError(w, errCantCancelTransaction)
 		}
 		return
 	}

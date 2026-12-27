@@ -16,6 +16,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"syscall"
 
 	"github.com/ethersphere/bee/v2"
@@ -63,6 +64,14 @@ func (c *command) initStartCmd() (err error) {
 			logger.Warning("this is wasp, an unofficial experimental build of Bee; it is not affiliated with or supported by the Swarm Foundation, and carries changes not reviewed by the Bee maintainers")
 			logger.Info("wasp version", "version", bee.Version, "upstream_base", bee.UpstreamBase)
 
+			// Resolve the node mode before the node is built, so that an invalid
+			// configuration exits with a non-zero status, and before the keystore
+			// is unlocked.
+			nodeMode, err := c.resolveNodeMode(logger)
+			if err != nil {
+				return err
+			}
+
 			// ctx is global context of bee node; which is canceled after interrupt signal is received.
 			ctx, cancel := context.WithCancel(context.Background())
 			sysInterruptChannel := make(chan os.Signal, 1)
@@ -80,7 +89,7 @@ func (c *command) initStartCmd() (err error) {
 			// Building bee node can take up some time (because node.NewBee(...) is compute have function )
 			// Because of this we need to do it in background so that program could be terminated when interrupt signal is received
 			// while bee node is being constructed.
-			respC := buildBeeNodeAsync(ctx, c, cmd, logger)
+			respC := buildBeeNodeAsync(ctx, c, cmd, logger, nodeMode)
 
 			// A failed build used to be logged here and nothing more, so RunE
 			// returned nil and the process exited 0. systemd then reported
@@ -178,11 +187,11 @@ type buildBeeNodeResp struct {
 	err error
 }
 
-func buildBeeNodeAsync(ctx context.Context, c *command, cmd *cobra.Command, logger log.Logger) <-chan buildBeeNodeResp {
+func buildBeeNodeAsync(ctx context.Context, c *command, cmd *cobra.Command, logger log.Logger, nodeMode node.NodeMode) <-chan buildBeeNodeResp {
 	respC := make(chan buildBeeNodeResp, 1)
 
 	go func() {
-		bee, err := buildBeeNode(ctx, c, cmd, logger)
+		bee, err := buildBeeNode(ctx, c, cmd, logger, nodeMode)
 		respC <- buildBeeNodeResp{bee, err}
 	}()
 
@@ -198,7 +207,11 @@ func simdSelectedBy(explicit bool) string {
 	return "cpu-detection"
 }
 
-func buildBeeNode(ctx context.Context, c *command, cmd *cobra.Command, logger log.Logger) (*node.Bee, error) {
+func buildBeeNode(ctx context.Context, c *command, cmd *cobra.Command, logger log.Logger, nodeMode node.NodeMode) (*node.Bee, error) {
+	if err := checkPostageSnapshotOptions(c.config.GetBool(optionSkipPostageSnapshot), c.config.GetString(optionPostageSnapshotFile)); err != nil {
+		return nil, err
+	}
+
 	var err error
 
 	// If the resolver is specified, resolve all connection strings
@@ -218,7 +231,12 @@ func buildBeeNode(ctx context.Context, c *command, cmd *cobra.Command, logger lo
 	}
 
 	bootNode := c.config.GetBool(optionNameBootnodeMode)
+	// With node-mode unset, full-node decides as before Bee v2.8.4; with
+	// node-mode set, the mode does (resolveNodeMode).
 	fullNode := c.config.GetBool(optionNameFullNode)
+	if nodeMode != "" {
+		fullNode = nodeMode == node.FullMode
+	}
 
 	if bootNode && !fullNode {
 		return nil, errors.New("boot node must be started as a full node")
@@ -367,6 +385,12 @@ func buildBeeNode(ctx context.Context, c *command, cmd *cobra.Command, logger lo
 		AutoTLSDomain:                   c.config.GetString(optionAutoTLSDomain),
 		AutoTLSRegistrationEndpoint:     c.config.GetString(optionAutoTLSRegistrationEndpoint),
 		FullNodeMode:                    fullNode,
+		NodeMode:                        nodeMode,
+		BpsBroker:                       c.config.GetBool(optionNameBpsBroker),
+		PostageSnapshotFile:             c.config.GetString(optionPostageSnapshotFile),
+		FeeHistoryBlockCount:            c.config.GetUint64(optionNameFeeHistoryBlockCount),
+		TransactionFeePriorityMin:       c.config.GetString(optionNameTransactionFeePriorityMin),
+		TransactionFeePriorityMax:       c.config.GetString(optionNameTransactionFeePriorityMax),
 		LightNodeLimit:                  c.config.GetInt(optionNameLightNodeLimit),
 		UltraLightNodeLimit:             c.config.GetInt(optionNameUltraLightNodeLimit),
 		P2PMaxConnectionsPerIP:          c.config.GetInt(optionNameP2PMaxConnectionsPerIP),
@@ -437,6 +461,187 @@ func buildBeeNode(ctx context.Context, c *command, cmd *cobra.Command, logger lo
 	return b, err
 }
 
+// nodeModeBootnode is the node-mode value for bootnodes. It is a config-level
+// mode: the node runs as a full node with bootnode-mode set, exactly as a full
+// node configured with the deprecated bootnode-mode option.
+const nodeModeBootnode = "bootnode"
+
+// resolveNodeMode determines the node mode from node-mode (Bee v2.8.4,
+// #5596). wasp combines it with its own options in two regimes.
+//
+// node-mode unset: the node behaves exactly as wasp did before the option
+// existed. The mode is left empty: full-node decides whether the node is a
+// full node, and NewBee decides between light and ultra-light from whether
+// the chain backend has endpoints, which may come from a chain profile
+// (#902). Unlike Bee, wasp neither infers a mode here nor warns that the
+// inference will be removed: the endpoints are not known before the chain
+// profile is loaded, so an inference here could pick the wrong mode, and
+// every configuration that started before must keep starting.
+//
+// node-mode set: Bee's explicit regime. The mode owns the config. Options
+// the mode implies are enabled unless the operator explicitly disabled them
+// (bootnodes are exempt), options the mode cannot support are rejected when
+// explicitly enabled, and a blockchain RPC endpoint is required for light,
+// full and bootnodes, from blockchain-rpc-endpoint or a chain profile. An
+// unset chequebook-enable follows swap-enable. node-mode: bootnode runs as a
+// full node with bootnode-mode set. Implied values are written back to
+// config so the rest of node startup picks them up.
+func (c *command) resolveNodeMode(logger log.Logger) (node.NodeMode, error) {
+	raw := c.config.GetString(optionNameNodeMode)
+	if raw == "" {
+		return "", nil
+	}
+	mode, err := c.resolveExplicitNodeMode(logger, raw)
+	if err != nil {
+		return "", err
+	}
+	if err := c.validateNodeModeOptions(mode); err != nil {
+		return "", err
+	}
+	return mode, nil
+}
+
+// resolveExplicitNodeMode applies the regime in which node-mode is set. The
+// value is matched case-insensitively, ignoring surrounding whitespace.
+func (c *command) resolveExplicitNodeMode(logger log.Logger, raw string) (node.NodeMode, error) {
+	value := strings.ToLower(strings.TrimSpace(raw))
+	bootnodeValue := value == nodeModeBootnode
+	if bootnodeValue {
+		if c.config.IsSet(optionNameBootnodeMode) && !c.config.GetBool(optionNameBootnodeMode) {
+			logger.Warning("bootnode-mode=false is ignored with node-mode: bootnode")
+		}
+		c.config.Set(optionNameBootnodeMode, true)
+		value = string(node.FullMode)
+	}
+	mode := node.NodeMode(value)
+	if !mode.IsValid() {
+		return "", fmt.Errorf("invalid node-mode %q: must be one of full, light, ultra-light, bootnode", raw)
+	}
+	if c.config.GetBool(optionNameFullNode) {
+		logger.Warning("--full-node is set alongside --node-mode; --full-node is ignored")
+	}
+	if !bootnodeValue && mode == node.FullMode && c.config.GetBool(optionNameBootnodeMode) {
+		logger.Warning("bootnode-mode is deprecated; use node-mode: bootnode instead of node-mode: full with bootnode-mode")
+	}
+
+	// An endpoint can come from blockchain-rpc-endpoint or from a chain
+	// profile file, which is loaded later; a chain-profile setting counts
+	// as an endpoint here and the chain backend checks it at start.
+	rpcEndpointSet := len(rpcEndpoints(c.config)) > 0 || c.config.GetString(optionNameChainProfile) != ""
+
+	switch mode {
+	case node.FullMode:
+		bootnode := c.config.GetBool(optionNameBootnodeMode)
+		if !rpcEndpointSet {
+			kind := "full node"
+			if bootnode {
+				kind = "bootnode"
+			}
+			return "", fmt.Errorf("%s requires blockchain-rpc-endpoint to be set", kind)
+		}
+		// A full node implies swap, chequebook and storage incentives. Bootnodes
+		// are exempt: NewBee never runs the reserve or the incentives agent for
+		// them, so they have no use for the implied options. Swap still starts on
+		// a bootnode when explicitly enabled, and chequebook follows it.
+		if !bootnode {
+			c.enableImpliedOption(logger, mode, optionNameSwapEnable)
+			if c.config.GetBool(optionNameSwapEnable) {
+				c.enableImpliedOption(logger, mode, optionNameChequebookEnable)
+			}
+			c.enableImpliedOption(logger, mode, optionNameStorageIncentivesEnable)
+			break
+		}
+		if !c.config.IsSet(optionNameStorageIncentivesEnable) {
+			c.config.Set(optionNameStorageIncentivesEnable, false)
+		} else if c.config.GetBool(optionNameStorageIncentivesEnable) {
+			logger.Warning("storage-incentives-enable has no effect on a bootnode", "node_mode", nodeModeBootnode)
+		}
+	case node.LightMode:
+		if !rpcEndpointSet {
+			return "", errors.New("light node requires blockchain-rpc-endpoint to be set")
+		}
+		// Storage incentives are full-node only; override the pflag default of true when unset.
+		if !c.config.IsSet(optionNameStorageIncentivesEnable) {
+			c.config.Set(optionNameStorageIncentivesEnable, false)
+		} else if c.config.GetBool(optionNameStorageIncentivesEnable) {
+			return "", errors.New("light node cannot have storage-incentives-enable set to true")
+		}
+		// Light mode does not imply swap, as before node-mode. Without it the
+		// node pays peers only through the free pseudosettle allowance, which
+		// limits uploads and downloads.
+		if !c.config.GetBool(optionNameSwapEnable) {
+			logger.Info("swap is disabled, so uploads and downloads are limited to the free pseudosettle allowance; to exceed it set swap-enable=true and fund the chequebook", "node_mode", mode)
+		}
+	case node.UltraLightMode:
+		if rpcEndpointSet {
+			logger.Warning("blockchain-rpc-endpoint is ignored in ultra-light mode", "node_mode", mode)
+		}
+		if c.config.GetBool(optionNameSwapEnable) {
+			return "", errors.New("ultra-light node cannot have swap-enable set to true")
+		}
+		// Storage incentives are not supported on ultra-light; override the pflag default of true when unset.
+		if !c.config.IsSet(optionNameStorageIncentivesEnable) {
+			c.config.Set(optionNameStorageIncentivesEnable, false)
+		} else if c.config.GetBool(optionNameStorageIncentivesEnable) {
+			return "", errors.New("ultra-light node cannot have storage-incentives-enable set to true")
+		}
+		if c.config.IsSet(optionNameChequebookEnable) && c.config.GetBool(optionNameChequebookEnable) {
+			return "", errors.New("ultra-light node cannot have chequebook-enable set to true")
+		}
+	}
+
+	// Chequebook requires swap. When chequebook is not explicitly configured,
+	// follow swap rather than the pflag default of true.
+	if !c.config.IsSet(optionNameChequebookEnable) {
+		c.config.Set(optionNameChequebookEnable, c.config.GetBool(optionNameSwapEnable))
+	}
+
+	// chequebook init is gated on swap-enable in NewBee. With node-mode set the
+	// implied values above never produce this combination, so it is always an
+	// explicit contradiction rather than a silent no-op.
+	if c.config.GetBool(optionNameChequebookEnable) && !c.config.GetBool(optionNameSwapEnable) {
+		return "", errors.New("chequebook-enable requires swap-enable to be true")
+	}
+
+	return mode, nil
+}
+
+// enableImpliedOption turns on an option implied by the node mode unless the
+// operator set it explicitly. An explicit false is honored and reported at Info:
+// it is a deliberate choice (the legacy migration may suggest it), not a
+// problem for the operator to act on.
+func (c *command) enableImpliedOption(logger log.Logger, mode node.NodeMode, key string) {
+	if !c.config.IsSet(key) {
+		logger.Debug("enabling option implied by node-mode", "node_mode", mode, "option", key)
+		c.config.Set(key, true)
+		return
+	}
+	if !c.config.GetBool(key) {
+		logger.Info("option implied by node-mode is explicitly disabled", "node_mode", mode, "option", key)
+	}
+}
+
+// validateNodeModeOptions rejects options the resolved mode cannot run with, in
+// both regimes. Releases before node-mode rejected the same configurations,
+// the bootnode one in the start command and the others in NewBee, which keeps
+// its checks for other callers. Checking here rejects the configuration before
+// the node is built, with a non-zero exit status.
+func (c *command) validateNodeModeOptions(mode node.NodeMode) error {
+	chainEnabled := mode == node.FullMode || mode == node.LightMode
+	switch {
+	case c.config.GetBool(optionNameBootnodeMode) && mode != node.FullMode:
+		return errors.New("boot node must be started as a full node; use node-mode: bootnode")
+	case mode != node.FullMode && c.config.GetInt(optionReserveCapacityDoubling) != 0:
+		return errors.New("reserve capacity doubling is only allowed for full nodes")
+	case c.config.GetBool(optionNameSwapEnable) && !chainEnabled:
+		return errors.New("swap is enabled but the chain backend is not; provide --blockchain-rpc-endpoint or disable swap")
+	case c.config.GetBool(optionNameChequebookVerification) && (mode != node.FullMode || !chainEnabled):
+		return fmt.Errorf("chequebook-verification requires full-node mode and an enabled chain backend (full_node=%t, chain_enabled=%t)",
+			mode == node.FullMode, chainEnabled)
+	}
+	return nil
+}
+
 type program struct {
 	start func()
 	stop  func()
@@ -459,6 +664,13 @@ type signerConfig struct {
 	libp2pPrivateKey *ecdsa.PrivateKey
 	pssPrivateKey    *ecdsa.PrivateKey
 	session          accesscontrol.Session
+}
+
+func checkPostageSnapshotOptions(skip bool, file string) error {
+	if skip && file != "" {
+		return errors.New("postage-snapshot-file and skip-postage-snapshot cannot be used together")
+	}
+	return nil
 }
 
 func (c *command) configureSigner(cmd *cobra.Command, logger log.Logger) (config *signerConfig, err error) {

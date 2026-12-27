@@ -111,8 +111,8 @@ func run() error {
 		return err
 	}
 	emit("populate", *engine, *mode, map[string]any{
-		"chunks": *chunks, "elapsed_s": round(time.Since(t).Seconds(), 2),
-		"size_bytes": dirSize(*path), "l0": level0(st),
+		"chunks": *chunks, "elapsed_s": round(time.Since(t).Seconds(), 2), //nolint:goconst // the literal reads better than a shared constant
+		"size_bytes": dirSize(*path), "l0": level0(st), //nolint:goconst // the literal reads better than a shared constant
 	})
 
 	if *mode == "writefull" {

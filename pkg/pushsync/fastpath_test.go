@@ -28,6 +28,7 @@ import (
 	"github.com/ethersphere/bee/v2/pkg/soc"
 	stabilmock "github.com/ethersphere/bee/v2/pkg/stabilization/mock"
 	"github.com/ethersphere/bee/v2/pkg/storage"
+	testingc "github.com/ethersphere/bee/v2/pkg/storage/testing"
 	"github.com/ethersphere/bee/v2/pkg/swarm"
 	"github.com/ethersphere/bee/v2/pkg/topology"
 	"github.com/ethersphere/bee/v2/pkg/topology/mock"
@@ -145,7 +146,7 @@ func newFPNode(t *testing.T, o fpOptions) *fpNode {
 		o.driver, true,
 		func(swarm.Chunk) {}, func(*soc.SOC) { n.gsocCalls.Add(1) }, validStamp, log.Noop, n.acct,
 		pricermock.NewMockService(defaultPrices.price, defaultPrices.peerPrice), n.signer, nil,
-		stabilmock.NewSubscriber(true), 0, 0)
+		stabilmock.NewSubscriber(true), 0)
 	if o.on {
 		n.ps.SetRepeatFastPath(n.batches)
 	}
@@ -322,7 +323,9 @@ func TestRepeatFastPathSameBytesAsFullPath(t *testing.T) {
 	b := fpBatch()
 	off.batches.set(b)
 	on.batches.set(b)
-	ch := withStamp(fpChunk(t), fpStamp(b.ID, 0, 1))
+	// within both radii, so every delivery takes the direct-store path:
+	// Bee v2.8.5 refuses a want-self store below the radius
+	ch := withStamp(testingc.GenerateValidRandomChunkAt(t, repeatSelf, 5), fpStamp(b.ID, 0, 1))
 	from := repeatPeer(0)
 
 	all := make([][]byte, 0, 4)
@@ -358,7 +361,9 @@ func TestRepeatFastPathRadiusChange(t *testing.T) {
 	n := newFPNode(t, fpOptions{on: true})
 	b := fpBatch()
 	n.batches.set(b)
-	ch := withStamp(fpChunk(t), fpStamp(b.ID, 0, 1))
+	// within both radii, so both deliveries take the direct-store path:
+	// Bee v2.8.5 refuses a want-self store below the radius
+	ch := withStamp(testingc.GenerateValidRandomChunkAt(t, repeatSelf, 7), fpStamp(b.ID, 0, 1))
 	from := repeatPeer(0)
 
 	n.radius.Store(3)
@@ -527,7 +532,13 @@ func TestRepeatFastPathForwardedRepeat(t *testing.T) {
 		recorder: streamtest.New(streamtest.WithProtocols(next.ps.Protocol()), streamtest.WithBaseAddr(repeatSelf)),
 	})
 	fwd.batches.set(b)
-	ch := withStamp(fpChunk(t), fpStamp(b.ID, 0, 1))
+	// The sender must not be closer to the chunk than the forwarder: Bee
+	// v2.8.5 refuses a forwarded chunk from a closer full peer (ErrFwdOut).
+	raw := fpChunk(t)
+	for closer, _ := repeatPeer(0).Closer(raw.Address(), repeatSelf); closer; closer, _ = repeatPeer(0).Closer(raw.Address(), repeatSelf) {
+		raw = fpChunk(t)
+	}
+	ch := withStamp(raw, fpStamp(b.ID, 0, 1))
 	if swarm.Proximity(repeatSelf.Bytes(), ch.Address().Bytes()) >= swarm.MaxPO {
 		t.Skip("chunk address too close to the forwarder")
 	}

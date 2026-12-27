@@ -354,7 +354,7 @@ func TestIssuerKeyNotACheque(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	cheques, err := chequestore.LastCheques()
+	cheques, err := chequestore.LastReceivedCheques()
 	if err != nil {
 		t.Fatal(err)
 	}

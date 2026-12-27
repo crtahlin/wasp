@@ -39,7 +39,8 @@
 # Networking and peering
 # ========================================================================
 
-## allow to advertise private CIDRs to the public network
+## allow to advertise private CIDRs to the public network and to dial peers at
+## private addresses, including DNS names that resolve to them
 # allow-private-cidrs: false
 
 ## autotls certificate authority endpoint
@@ -54,11 +55,28 @@
 ## initial nodes to connect to
 # bootnode: []
 
-## cause the node to always accept incoming connections
+## cause the node to always accept incoming connections (deprecated: use
+## node-mode: bootnode; still works)
 # bootnode-mode: false
 
-## cause the node to start in full mode
+## enable the bps broker (requires full node)
+# bps-broker: false
+
+## cause the node to start in full mode (deprecated: use node-mode: full;
+## still works)
 # full-node: false
+
+## node operational mode: full, light, ultra-light, or bootnode. Unset,
+## full-node decides full mode, and the node runs light when the chain backend
+## has endpoints and ultra-light when it has none, as before this option
+## existed; wasp does not infer a mode or refuse a configuration here, unlike
+## Bee v2.8.5. Set, the mode owns the configuration as in Bee: options it
+## implies are switched on unless explicitly set to false (bootnodes are
+## exempt), options it cannot run with are refused, and full, light and
+## bootnode need an RPC endpoint from blockchain-rpc-endpoint or a chain
+## profile. ultra-light runs without the chain backend whatever endpoints are
+## set.
+# node-mode: ""
 
 ## triggers connect to main net bootnodes.
 # mainnet: true
@@ -116,7 +134,8 @@
 
 ## apply the inbound stream limits per peer and per protocol group set by the
 ## p2p-inbound-stream* settings; off by default until they are measured on real
-## nodes. With it on, a peer or protocol group that reaches its limit has new
+## nodes, and off a peer is still limited to 512 inbound streams, as in Bee.
+## With it on, a peer or protocol group that reaches its limit has new
 ## inbound streams refused (stream reset 0x1002), which keeps one peer or
 ## protocol from taking the node-wide stream cap; a refused neighbour cannot
 ## sync from or retrieve through this node while it is at the limit, and an
@@ -124,8 +143,8 @@
 # p2p-inbound-stream-limits: false
 
 ## inbound streams one peer may hold at once across all protocols, when
-## p2p-inbound-stream-limits is on; 0 uses the default of 256, -1 turns this
-## limit off, other negative values are refused. Raising it lets one peer take
+## p2p-inbound-stream-limits is on; 0 uses the default of 256, -1 leaves the
+## fixed limit of 512 per peer, other negative values are refused. Raising it lets one peer take
 ## more of this node's stream cap; lowering it can refuse a legitimate
 ## neighbour, which then cannot sync from or retrieve through this node, and an
 ## upstream neighbour may retry in a tight loop that costs both nodes CPU
@@ -177,8 +196,9 @@
 ## Enable Secure WebSocket P2P connections
 # p2p-wss-enable: false
 
-## ENS compatible API endpoint for a TLD and with contract address, can be
-## repeated, format [tld:][contract-addr@]url
+## ENS compatible API endpoint for a TLD and with Universal Resolver address,
+## can be repeated, format [tld:][contract-addr@]url. Default contract is the
+## ENS Universal Resolver, not the registry
 # resolver-options: []
 
 ## send a welcome message string during handshakes
@@ -465,6 +485,13 @@
 ## nothing beyond one ordinary transaction per removed nonce in their pools.
 # transaction-reset-nonce-floor: false
 
+## minimum and maximum Fee-Priority header on API requests (low, market,
+## aggressive); a request outside the range is refused. They do not apply to
+## the storage lottery, which wasp prices from fee history in its own way;
+## Bee's redistribution-game-fee-priority is not accepted
+# transaction-fee-priority-min: "low"
+# transaction-fee-priority-max: "aggressive"
+
 ## withdrawal target addresses
 # withdrawal-addresses-whitelist: []
 
@@ -639,6 +666,9 @@
 ## service name identifier for tracing
 # tracing-service-name: "bee"
 
+## add caller file:line to log lines (development only)
+# log-caller: false
+
 ## log verbosity level 0=silent, 1=error, 2=warn, 3=info, 4=debug, 5=trace
 # verbosity: "info"
 
@@ -651,6 +681,11 @@
 
 ## config file
 # config: "is $HOME/.bee.yaml"
+
+## eth_feeHistory block count for fee hints; values above 1000 are capped.
+## Used by the Fee-Priority header of API transactions; the storage lottery
+## keeps its own fee history pricing
+# fee-history-block-count: 100
 
 ## gas limit fallback when estimation fails for contract transactions
 # gas-limit-fallback: 900000
@@ -750,32 +785,31 @@
 
 ## when forwarding a pushed chunk whose closer peers were skipped because
 ## this node would overdraw its credit with them, wait for the overdraft
-## refresh (600 ms) and search again, at most 3 times per delivery and only
-## when no push is in flight, before storing the chunk here (default false).
-## Bee v2.8.4 always waits, also with pushes in flight and without the cap;
-## wasp takes it early behind this setting (issue #986).
+## refresh (600 ms) and search again at most 3 times per delivery and only
+## when no push is in flight, then store the chunk here (default false). This
+## is wasp's bounded wait (issue #986).
 ##
-## Off keeps the earlier behaviour: the chunk is stored here, and below the
-## committed depth its receipt is shallow, which a Bee v2.8.4 uploader rejects
-## and retries. Turning it on costs this node up to 1.8 s more per such
-## delivery, holding its stream, a goroutine and the handler's context, and
-## the previous hop waits as long for its receipt. The closer peer receives
+## Off, as in Bee v2.8.5, the node waits for the refresh without a cap and
+## also while pushes are in flight, when its search ends in want self or not
+## found; only the 30 s context ends the waits, so a forwarder can hold the
+## stream that long. Turning it on costs a delivery that Bee would still
+## forward after the third wait, stored or refused earlier; each wait holds
+## its stream, a goroutine and the handler's context, and the previous hop
+## waits as long for its receipt. The closer peer receives
 ## the chunk that belongs to it. Origins and light nodes are not affected.
 ## See docs/experiments/overdraft-wait/spec.md
 # pushsync-wait-on-overdraft: false
 
 ## when forwarding a pushed chunk and no healthy peer is closer than this
-## node, try a closer reachable peer that is not healthy before storing the
-## chunk here (default false). Bee v2.8.4 always widens, and further, to
-## unreachable peers; wasp takes the fix early behind this setting and stops
-## at reachable peers, because a peer that is not publicly reachable may leave
-## itself out of its own search and send the chunk back (issue #979).
+## node, keep the narrower search: try a closer reachable peer that is not
+## healthy, never an unreachable one, before storing the chunk here (default
+## false, issue #979).
 ##
-## Off keeps the earlier behaviour: such a chunk is stored here although a
-## closer peer exists. Below the committed depth (the storage radius plus
-## reserve-capacity-doubling) its receipt is shallow, and a Bee v2.8.4
-## uploader rejects it and retries through another peer.
-## Turning it on costs this node waiting pushes: a delivery can wait up to
+## Off, as in Bee v2.8.5, the node widens to a closer reachable peer and then
+## to any closer peer; a copy an unreachable peer sends back is refused by the
+## inflight check. On is useful against Bee v2.8.3 peers, which leave
+## themselves out of their own search when unreachable and may send the chunk
+## back. Turning it on costs this node waiting pushes: a delivery can wait up to
 ## 30 s on a closer peer that does not answer, holding a stream, a goroutine
 ## and a credit reservation, and then fails back to the previous hop. For a
 ## forwarded chunk this node earns the price difference instead of the full
@@ -813,6 +847,11 @@
 ## chunks the reserve sampler buffers and sorts into disk order before
 ## reading; 0 reads in bin order, which is the previous behaviour
 # sampler-sort-window: 0
+
+## path to a postage batch snapshot (NDJSON, optionally gzip-compressed);
+## overrides the embedded snapshot. Used only on a fresh batch store or with
+## resync; a file that cannot be read or replayed stops the start
+# postage-snapshot-file: ""
 
 ## skip postage snapshot
 # skip-postage-snapshot: false

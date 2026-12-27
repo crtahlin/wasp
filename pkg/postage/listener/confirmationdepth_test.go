@@ -38,7 +38,8 @@ func TestListenerConfirmationDepth(t *testing.T) {
 			l := listener.New(nil, log.Noop, mf, postageStampContractAddress, postageStampContractABI,
 				func() time.Duration { return 1 }, tc.depth, stallingTimeout, backoffTime)
 			testutil.CleanupCloser(t, l)
-			<-l.Listen(context.Background(), 0, ev)
+			err := <-l.Listen(context.Background(), 0, ev)
+			_ = err // only the end of the wait matters
 
 			select {
 			case e := <-ev.eventC:

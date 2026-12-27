@@ -123,6 +123,21 @@ func NewContext(
 	return rs, err
 }
 
+// lockInOrder acquires the transaction chunk locks of a and b in address
+// order. Has takes the lock, which a write transaction holds until it
+// commits, and locking an address again in the same transaction is a no-op.
+func lockInOrder(ctx context.Context, cs storage.ChunkStore, a, b swarm.Address) error {
+	if bytes.Compare(a.Bytes(), b.Bytes()) > 0 {
+		a, b = b, a
+	}
+	for _, addr := range []swarm.Address{a, b} {
+		if _, err := cs.Has(ctx, addr); err != nil {
+			return fmt.Errorf("lock chunk %s: %w", addr, err)
+		}
+	}
+	return nil
+}
+
 // Reserve Put has to handle multiple possible scenarios.
 //  1. Since the same chunk may belong to different postage stamp indices, the reserve will support one chunk to many postage
 //     stamp indices relationship.
@@ -309,6 +324,13 @@ func (r *Reserve) put(ctx context.Context, chunk swarm.Chunk, verified swarm.Chu
 			// 2. Delete the old chunk's stamp data.
 			// 3. Delete ALL old chunk related items from the reserve.
 			// 4. Update the stamp index.
+
+			// Both chunks get locked, and a transaction holds chunk locks until
+			// it commits. Take them in address order, as a concurrent Put may
+			// be replacing the new chunk with the old one under another batch.
+			if err := lockInOrder(ctx, s.ChunkStore(), oldStampIndex.ChunkAddress, chunk.Address()); err != nil {
+				return err
+			}
 
 			err = r.removeChunk(ctx, s, oldStampIndex.ChunkAddress, oldStampIndex.BatchID, oldStampIndex.StampHash)
 			if err != nil {

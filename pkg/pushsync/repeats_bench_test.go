@@ -125,7 +125,7 @@ func newHandlerBench(tb testing.TB, single bool) *handlerBench {
 		func() (uint8, error) { return 0, nil }, mock.NewTopologyDriver(mock.WithClosestPeerErr(topology.ErrWantSelf)), true,
 		func(swarm.Chunk) {}, func(*soc.SOC) {}, postage.ValidStamp(bs), log.Noop, accountingmock.NewAccounting(),
 		pricermock.NewMockService(defaultPrices.price, defaultPrices.peerPrice), crypto.NewDefaultSigner(nodeKey), nil,
-		stabilmock.NewSubscriber(true), 0, 0)
+		stabilmock.NewSubscriber(true), 0)
 
 	hb := &handlerBench{ps: ps, batches: bs, chunk: ch, stamp: stampBytes, self: self, peer: swarm.RandAddress(tb)}
 	hb.finish = func() {

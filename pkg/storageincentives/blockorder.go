@@ -432,13 +432,13 @@ func newBlockOrderMetrics() blockOrderMetrics {
 	return blockOrderMetrics{
 		BlockOrderErrors: prometheus.NewCounter(prometheus.CounterOpts{
 			Namespace: m.Namespace,
-			Subsystem: "storageincentives",
+			Subsystem: metricsSubsystem,
 			Name:      "block_order_errors_total",
 			Help:      "Times block numbers were out of order: a real head more than 64 blocks below the highest head seen, or, for a lottery sample, a postage block past the next round's start (an /rchash call in that state is refused and not counted); the node does not play then, an owed reveal is still sent (wasp #912).",
 		}),
 		BlockForwardJumps: prometheus.NewCounter(prometheus.CounterOpts{
 			Namespace: m.Namespace,
-			Subsystem: "storageincentives",
+			Subsystem: metricsSubsystem,
 			Name:      "block_forward_jumps_total",
 			Help:      "Real heads that jumped forward by more than max(2 rounds, 4 times the blocks expected from the time since the last head); play is not changed (wasp #912).",
 		}),

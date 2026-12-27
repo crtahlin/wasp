@@ -250,7 +250,8 @@ func TestWaitGrowsOnlyWhileStale(t *testing.T) {
 	synced := l.Listen(context.Background(), 0, quietUpdater{})
 	go func() {
 		select {
-		case <-synced:
+		case err := <-synced:
+			_ = err // only the end of the wait matters
 		case <-done:
 		}
 	}()

@@ -21,6 +21,7 @@ type backendMock struct {
 	callContract       func(ctx context.Context, call ethereum.CallMsg, blockNumber *big.Int) ([]byte, error)
 	sendTransaction    func(ctx context.Context, tx *types.Transaction) error
 	suggestedFeeAndTip func(ctx context.Context, gasPrice *big.Int, boostPercent int) (*big.Int, *big.Int, error)
+	suggestFeeHistory  func(ctx context.Context, tier int) (*big.Int, *big.Int, error)
 	suggestGasTipCap   func(ctx context.Context) (*big.Int, error)
 	estimateGas        func(ctx context.Context, msg ethereum.CallMsg) (gas uint64, err error)
 	feeHistory         func(ctx context.Context, blockCount uint64, lastBlock *big.Int, rewardPercentiles []float64) (*ethereum.FeeHistory, error)
@@ -51,6 +52,13 @@ func (m *backendMock) PendingNonceAt(ctx context.Context, account common.Address
 func (m *backendMock) SuggestedFeeAndTip(ctx context.Context, gasPrice *big.Int, boostPercent int) (*big.Int, *big.Int, error) {
 	if m.suggestedFeeAndTip != nil {
 		return m.suggestedFeeAndTip(ctx, gasPrice, boostPercent)
+	}
+	return nil, nil, ErrNotImplemented
+}
+
+func (m *backendMock) SuggestFeeHistory(ctx context.Context, tier int) (*big.Int, *big.Int, error) {
+	if m.suggestFeeHistory != nil {
+		return m.suggestFeeHistory(ctx, tier)
 	}
 	return nil, nil, ErrNotImplemented
 }
@@ -240,5 +248,11 @@ func WithNonceAtFunc(f func(ctx context.Context, account common.Address, blockNu
 func WithCodeAtFunc(f func(ctx context.Context, contract common.Address, blockNumber *big.Int) ([]byte, error)) Option {
 	return optionFunc(func(s *backendMock) {
 		s.codeAt = f
+	})
+}
+
+func WithSuggestFeeHistoryFunc(f func(ctx context.Context, tier int) (*big.Int, *big.Int, error)) Option {
+	return optionFunc(func(s *backendMock) {
+		s.suggestFeeHistory = f
 	})
 }

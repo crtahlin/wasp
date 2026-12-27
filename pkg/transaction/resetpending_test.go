@@ -129,6 +129,10 @@ func (b *resetBackend) TransactionReceipt(_ context.Context, h common.Hash) (*ty
 	return nil, ethereum.NotFound
 }
 
+func (b *resetBackend) SuggestFeeHistory(context.Context, int) (*big.Int, *big.Int, error) {
+	return nil, nil, errors.New("not used")
+}
+
 func (b *resetBackend) SuggestedFeeAndTip(_ context.Context, gasPrice *big.Int, _ int) (*big.Int, *big.Int, error) {
 	if gasPrice != nil {
 		return new(big.Int).Set(gasPrice), new(big.Int).Set(gasPrice), nil

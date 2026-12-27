@@ -33,6 +33,7 @@ func (r *retrItem) Clone() storage.Item {
 	c.Address = r.Address.Clone()
 	return &c
 }
+
 func (r *retrItem) Marshal() ([]byte, error) {
 	b := make([]byte, 8+7+4)
 	binary.LittleEndian.PutUint64(b[:8], r.Timestamp)
@@ -40,6 +41,7 @@ func (r *retrItem) Marshal() ([]byte, error) {
 	binary.LittleEndian.PutUint32(b[15:], r.RefCnt)
 	return b, nil
 }
+
 func (r *retrItem) Unmarshal(b []byte) error {
 	if len(b) != 19 {
 		return fmt.Errorf("bad size %d", len(b))

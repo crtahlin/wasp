@@ -215,14 +215,14 @@ func TestLightPeerLimit(t *testing.T) {
 }
 
 // TestStreamsMaxIncomingLimit validates that a session between peers can
-// sustain up to the maximal configured concurrent streams, that all further
-// streams will result with ErrReset error, and that when the number of
+// sustain up to the maximal configured concurrent streams per peer, that all
+// further streams will result with ErrReset error, and that when the number of
 // concurrent streams is below the limit, new streams are created without
 // errors.
 func TestStreamsMaxIncomingLimit(t *testing.T) {
 	t.Parallel()
 
-	maxIncomingStreams := 5000
+	maxIncomingStreams := libp2p.IncomingStreamCountPerPeerLimit
 
 	ctx := t.Context()
 
@@ -837,12 +837,10 @@ func TestBlocklistedPeers(t *testing.T) {
 
 	want := []p2p.BlockListedPeer{
 		{
-			Peer: p2p.Peer{
-				Address: overlay1,
-				// we can't mock peerRegistry. So we can't know if the peer is a full node or not.
-				// TODO: consider injecting peerRegistry in libp2pService
-				FullNode: true,
-			},
+			Address: overlay1,
+			// we can't mock peerRegistry. So we can't know if the peer is a full node or not.
+			// TODO: consider injecting peerRegistry in libp2pService
+			FullNode: true,
 			Reason:   testBlocklistMsg,
 			Duration: 0,
 		},

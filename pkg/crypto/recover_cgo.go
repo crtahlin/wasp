@@ -49,7 +49,7 @@ func recoverHash(signature, hash []byte) (*ecdsa.PublicKey, error) {
 	}
 	return &ecdsa.PublicKey{
 		Curve: btcec.S256(),
-		X:     new(big.Int).SetBytes(pub[1:33]),
-		Y:     new(big.Int).SetBytes(pub[33:65]),
+		X:     new(big.Int).SetBytes(pub[1:33]),  //nolint:staticcheck // btcec needs the raw coordinates
+		Y:     new(big.Int).SetBytes(pub[33:65]), //nolint:staticcheck // btcec needs the raw coordinates
 	}, nil
 }

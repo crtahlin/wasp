@@ -56,8 +56,8 @@ func waitFor(t *testing.T, name string, read func() float64, want float64) {
 }
 
 // TestWaitOnOverdraftRefusedOnce: a closer peer whose credit is refused
-// once, then accepted. With the setting on the forwarder waits once and
-// forwards; with it off it stores the chunk itself (#986).
+// once, then accepted. With either setting the forwarder waits once and
+// forwards: off is Bee v2.8.5's wait, on is wasp's bounded one (#986).
 func TestWaitOnOverdraftRefusedOnce(t *testing.T) {
 	t.Parallel()
 
@@ -68,15 +68,9 @@ func TestWaitOnOverdraftRefusedOnce(t *testing.T) {
 			s := newWidenSetup(t, widenForwarder{acct: refuseCredit(1)}, alwaysStorer)
 			s.forwarder.SetWaitOnOverdraft(wait)
 			s.push(t)
-			if wait {
-				s.wantStoredAt(t, true)
-				waitFor(t, "overdraft waits", s.forwarder.WantSelfOverdraftWait, 1)
-				waitFor(t, "overdraft want self", s.forwarder.WantSelfOverdraft, 0)
-			} else {
-				s.wantStoredAt(t, false)
-				waitFor(t, "overdraft waits", s.forwarder.WantSelfOverdraftWait, 0)
-				waitFor(t, "overdraft want self", s.forwarder.WantSelfOverdraft, 1)
-			}
+			s.wantStoredAt(t, true)
+			waitFor(t, "overdraft waits", s.forwarder.WantSelfOverdraftWait, 1)
+			waitFor(t, "overdraft want self", s.forwarder.WantSelfOverdraft, 0)
 		})
 	}
 }
@@ -123,6 +117,28 @@ func TestWaitOnOverdraftBounded(t *testing.T) {
 	}
 	if got := s.forwarder.WantSelfOverdraft(); got != 1 {
 		t.Fatalf("overdraft want self: got %v, want 1", got)
+	}
+}
+
+// TestWaitOnOverdraftOffUncapped: with the setting off, a forwarder whose
+// closer peer is always refused credit keeps waiting, as Bee v2.8.5 does,
+// past MaxOverdraftWaits, until its context ends (#986).
+func TestWaitOnOverdraftOffUncapped(t *testing.T) {
+	t.Parallel()
+
+	s := newWidenSetup(t, widenForwarder{acct: refuseCredit(-1)}, alwaysStorer)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3500*time.Millisecond)
+	defer cancel()
+	err := s.forwarder.ForwardToClosest(ctx, s.chunk)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("got %v, want %v", err, context.DeadlineExceeded)
+	}
+	if got := s.forwarder.WantSelfOverdraftWait(); got <= float64(pushsync.MaxOverdraftWaits) {
+		t.Fatalf("overdraft waits: got %v, want more than %d", got, pushsync.MaxOverdraftWaits)
+	}
+	if got := s.forwarder.WantSelfOverdraft(); got != 0 {
+		t.Fatalf("overdraft want self: got %v, want 0", got)
 	}
 }
 
@@ -216,7 +232,8 @@ func TestWaitOnOverdraftNotWhileInFlight(t *testing.T) {
 	}
 
 	select {
-	case <-done:
+	case err := <-done:
+		_ = err // only the end of the wait matters
 	case <-ctx.Done():
 		t.Fatal("push did not end")
 	}

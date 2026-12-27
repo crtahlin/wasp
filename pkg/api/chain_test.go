@@ -488,6 +488,10 @@ func (b noCallBackend) SuggestedFeeAndTip(context.Context, *big.Int, int) (*big.
 	return nil, nil, b.called("SuggestedFeeAndTip")
 }
 
+func (b noCallBackend) SuggestFeeHistory(context.Context, int) (*big.Int, *big.Int, error) {
+	return nil, nil, b.called("SuggestFeeHistory")
+}
+
 // The handler answers from memory: a chain backend whose every method
 // fails the test is not called (spec, "Rule 8 and behaviour").
 func TestChainGetNoRPC(t *testing.T) {

@@ -91,7 +91,7 @@ func TestInitChainPassesTransactionOptions(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		backend, _, _, monitor, txs, _, err := InitChain(ctx, log.Noop, store, AcceptedChains{Profile: 100},
 			crypto.NewDefaultSigner(key), 5*time.Second, true, 0, 0,
-			BlockchainRPCConfig{Endpoints: []string{fakeRPC(t, 100)}, DialTimeout: time.Second, TLSTimeout: time.Second, IdleTimeout: time.Second, Keepalive: time.Second}, 10,
+			BlockchainRPCConfig{Endpoints: []string{fakeRPC(t, 100)}, DialTimeout: time.Second, TLSTimeout: time.Second, IdleTimeout: time.Second, Keepalive: time.Second}, 10, 0,
 			transaction.WithResetNonceFloor(reset))
 		cancel()
 		if err != nil {

@@ -9,7 +9,6 @@ import (
 	"context"
 	"net/http"
 	"strings"
-	"sync"
 	"testing"
 
 	"github.com/ethersphere/bee/v2/pkg/api"
@@ -427,22 +426,4 @@ func TestLocalIngestWarnsBelowTheLimit(t *testing.T) {
 			}
 		})
 	}
-}
-
-// syncBuffer is a log sink that is safe to read while the logger writes.
-type syncBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *syncBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *syncBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
 }

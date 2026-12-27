@@ -67,7 +67,7 @@ func initChainOn(t *testing.T, accepted AcceptedChains, chains ...int64) (int64,
 	defer cancel()
 	backend, _, chainID, monitor, txs, refusal, err := InitChain(ctx, log.Noop, mock.NewStateStore(), accepted,
 		crypto.NewDefaultSigner(key), 5*time.Second, true, 0, 0,
-		BlockchainRPCConfig{Endpoints: urls, DialTimeout: time.Second, TLSTimeout: time.Second, IdleTimeout: time.Second, Keepalive: time.Second}, 10)
+		BlockchainRPCConfig{Endpoints: urls, DialTimeout: time.Second, TLSTimeout: time.Second, IdleTimeout: time.Second, Keepalive: time.Second}, 10, 0)
 	if err == nil {
 		_ = txs.Close()
 		_ = monitor.Close()
@@ -142,7 +142,7 @@ func TestDialEndpointFollowsTheAcceptedChain(t *testing.T) {
 
 	url := fakeRPC(t, 100)
 	want := int64(-1)
-	dial := dialEndpoint(url, http.DefaultTransport.(*http.Transport), func() int64 { return want }, 0, 5*time.Second, 10)
+	dial := dialEndpoint(url, http.DefaultTransport.(*http.Transport), func() int64 { return want }, 0, 5*time.Second, 10, 0)
 	b, err := dial(context.Background())
 	if err != nil {
 		t.Fatalf("any chain: %v", err)
@@ -185,7 +185,7 @@ func TestInitChainFixesTheDialChain(t *testing.T) {
 			urls := []string{fakeRPC(t, tc.chain), fakeRPC(t, tc.chain)}
 			backend, _, _, monitor, txs, _, err := InitChain(ctx, log.Noop, mock.NewStateStore(), tc.accepted,
 				crypto.NewDefaultSigner(key), 5*time.Second, true, 0, 0,
-				BlockchainRPCConfig{Endpoints: urls, DialTimeout: time.Second, TLSTimeout: time.Second, IdleTimeout: time.Second, Keepalive: time.Second}, 10)
+				BlockchainRPCConfig{Endpoints: urls, DialTimeout: time.Second, TLSTimeout: time.Second, IdleTimeout: time.Second, Keepalive: time.Second}, 10, 0)
 			if err != nil {
 				t.Fatal(err)
 			}

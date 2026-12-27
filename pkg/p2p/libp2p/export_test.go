@@ -131,3 +131,7 @@ func NewPutHandshakeAddressTestService(logger log.Logger, book addressbook.GetPu
 func (s *Service) UsesIdentifyWait() bool {
 	return identifyWaiterOf(s.host) != nil
 }
+
+var PickLightNodeToEvict = pickLightNodeToEvict
+
+var IPSource = ipSource
