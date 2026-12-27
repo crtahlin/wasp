@@ -216,4 +216,359 @@ round it is selected for (the same three rounds as condition 7).
 
 ## Results
 
-Not yet run.
+Run on 2026-12-27. The pass rules above were committed before the first run
+(`45c2a9f77`).
+
+### Summary
+
+| # | Condition | Where | Runs | Result |
+|---|---|---|---|---|
+| 1 | Pushsync with reserve capacity doubling | not run | 0 | not run: no allowed way to change or read the bench-1 mainnet node |
+| 2 | Uploads from stock and light origins | not run | 0 | not run: needs uploads through bench nodes and a stock origin |
+| 3 | Forwarders with both pushsync options unset | not run | 0 | not run: needs a busy mainnet forwarder |
+| 4 | 512 inbound streams, 24-hour soak | not run | 0 | not run: needs the bench-1 mainnet node |
+| 5 | Private-address dial gater | local test chain, Sepolia node | 9 + 1 | pass, with a correction to the expected result (see below) |
+| 6 | 120 s limit and 504 answer | local test chain, public Sepolia data | 6 + 7 + 1 control | pass |
+| 7 | Lottery | Sepolia node, local test chain | 3 + 9 | pass |
+| 8 | Rollback to rc.3 | local test chain, Sepolia node | 6 + 1 | pass; snapshot replay not run |
+| 9 | Configuration compatibility | Sepolia node, local test chain, workstation | 1 + 2 + 6 | pass |
+| 10 | Chunk exchange in both directions | local test chain | 6 | pass |
+| 11 | Play eligibility on the summed sync rate | code, Sepolia node | code + 15 rounds | pass |
+
+No Bee default failed a pass rule in the conditions that ran. The drop in
+the Sepolia node's reserve after the swap was checked and is normal batch
+expiry on chain (see "The Sepolia node's reserve after the swap"). Conditions 1 to
+4 are the ones that test the Bee defaults most directly, and they did not
+run; the gate is therefore not complete.
+
+### Set-up
+
+- **Sepolia node:** the bench-1 testnet node (staked full node, storage
+  radius 2, about 3 million chunks in its reserve, 17 connected peers). It
+  ran the #1062 build `783d2cd51` before the gate. The sync build was
+  deployed on 2026-12-27 at 13:18 CET, in the commit phase of round 81731,
+  a round the node was not selected for; the round before (81730) had its
+  reveal mined at 12:52. The status script and a 5-minute log of it are
+  the only reads of the node. A fee probe from another session runs on the
+  same host; it was left alone.
+- **Public Sepolia data:** every lottery transaction from the node's wallet
+  in blocks 12415500 to 12423116 (rc.3 and then the #1062 build) and from
+  12423116 on (sync build), with fee fields, gas limit, gas used and the
+  base fee of the block before, read from a public RPC endpoint.
+- **Local test chain:** `scripts/localchain/` from `c47dcdf83`, anvil
+  1.5.1, v0.9.4 contracts, 2 s blocks, 152-block rounds, two nodes on one
+  chain: n1 on the sync build, n2 on rc.3. Both binaries built for
+  darwin/arm64 with `REACHABILITY_OVERRIDE_PUBLIC=true`: rc.3 from
+  `a84719d7` (sha256 `6b411a051508442e`), the sync build from `45c2a9f77`,
+  which is `c47dcdf83` plus this file only (sha256 `6c8fbc900cca2cb7`).
+- **Workstation runs (condition 9):** the darwin/arm64 rc.3 release binary
+  (sha256 `7d35d0190ebbcd0d`) and the local sync build above.
+- The workstation's `com.wasp.rchash` agent was paused from 13:05 CET for
+  the whole gate. Nothing else ran on the bench host on behalf of this gate;
+  bench-2 and the bench-1 mainnet node were not touched.
+
+### 5. Private-address dial gater
+
+Local test chain, node n1, each run a restart followed by `POST /connect`
+to n2's loopback address and to the same address with a closed port.
+
+| Arm | Build | `allow-private-cidrs` | Answer in each of 3 runs | Peers after |
+|---|---|---|---|---|
+| A | sync | not set | 500 `network status unknown: no supported addresses` | 0, 0, 0 |
+| B | rc.3 | not set | 500 `network status unknown: no supported addresses` | 0, 0, 0 |
+| C | sync | `true` | 200, connected | 1, 1, 1 |
+
+The pass rule expected arm B to connect. It did not: rc.3 already refuses
+dials to loopback and private IP addresses when `allow-private-cidrs` is not
+set, with the same answer as the sync build. So for addresses given as IP
+addresses the gater changes nothing compared with rc.3; what Bee v2.8.5 adds
+(DNS names that resolve to private addresses, checked in the notes, not
+measured here) did not occur in this set-up. Without the setting neither
+build reached `/readiness` 200 within 300 s, because it had no peer.
+
+On the Sepolia node, which peers over public addresses, the connected peer
+count was 17 before the swap and 17 three hours after it on the sync
+build (neighbourhood size 7 both times). Pass: no bench node that connected
+before loses peers it needs. Not checked: bench-1 and bench-2 peering with
+each other (their configurations cannot be read in this gate).
+
+### 6. 120 s receipt limit and the 504 answer
+
+Local test chain, node n1 (sync build) unless stated. Three series:
+
+**Series 1, blocks every 150 s (the node still configured for 2 s
+blocks).** Three batch purchases and three stake deposits. Every request
+answered 504 `approval was not mined before the wait timed out` after
+120.0 s, without a transaction hash. In each case the token approval was
+mined later and the node sent nothing else: no purchase and no deposit
+transaction, so a client that tries again cannot buy twice. Control on n2
+(rc.3): the purchase request had no answer after 400 s (client timeout);
+its approval and purchase were mined about 150 s and 300 s after the
+request.
+
+**Series 2, blocks every 2 s, the purchase or deposit receipt hidden past
+the limit.** As soon as the purchase or deposit transaction reached the
+pool, n1's endpoint proxy was switched to act 65 blocks (130 s) behind
+(`fault lag n1 65`), and back after the answer.
+
+| Run | Operation | Answer | Time to answer | Transactions sent by the node | Mined | Result on chain |
+|---|---|---|---|---|---|---|
+| 1 | batch purchase | 504 with the purchase hash | 126.0 s | approve, createBatch | both, status 1 | one batch |
+| 2 | batch purchase | 504 with the purchase hash | 122.0 s | approve, createBatch | both, status 1 | one batch |
+| 3 | batch purchase | 504 with the purchase hash | 122.0 s | approve, createBatch | both, status 1 | one batch |
+| 4 | batch purchase | 504 with the purchase hash | 122.0 s | approve, createBatch | both, status 1 | one batch |
+| 5 | stake deposit | 504 with the deposit hash | 122.0 s | approve, deposit | both, status 1 | stake up by exactly the amount |
+| 6 | stake deposit | 504 with the deposit hash | 122.0 s | approve, deposit | both, status 1 | stake up by exactly the amount |
+| 7 | stake deposit | 504 with the deposit hash | 122.0 s | approve, deposit | both, status 1 | stake up by exactly the amount |
+
+One more purchase run is left out of the table as invalid for this arm: both
+of its transactions were mined in one block before the fault could be
+switched, and it answered 201 after 4.1 s with one batch. A baseline
+purchase with no fault answered 201 after 44.1 s. The transactions per run
+were counted from the node's nonces on chain, so a duplicate would show.
+
+Pass for the answer and for duplicates: each 504 came 120 s after the
+transaction it names (122 s to 126 s after the request, within the 10 s the
+rule allows), the transaction was mined, and each request produced one
+batch or one deposit.
+
+**Observation, cause not established:** after series 2, `GET /stamps` and
+`GET /batches` on n1 did not list the four batches bought with a 504, nor
+the 201 baseline batch bought shortly before, nor two batches bought by
+interrupted trial runs, although all seven were on chain. n2, which had no
+fault, had four of the seven in its batch store. After
+`node start n1 --resync` all seven were listed as usable on n1. The fault
+makes the endpoint's head step back by 65 blocks; a hypothesis is that n1's
+postage listener lost these events across that step back. The listener is
+wasp's own code (the sync kept it, `notes.md`), and this was not tried on
+rc.3, so this is not a finding about the sync. Proposed: a separate issue to
+check the postage listener against an endpoint whose head steps back, on
+rc.3 and on the sync build.
+
+**Observation, both builds:** in series 1 (the chain's blocks 75 times
+slower than the node's configured block time) and in a stopped trial with
+hand-mined blocks, n1 reported an approval timeout although the approval
+was mined within seconds of being sent, and rc.3 answered late in the
+same set-up. This set-up does not occur with a correctly configured node,
+and it is not specific to the sync.
+
+**Gas floor and wallet balance on Sepolia:** the node's wallet held
+0.0969 sETH (public chain, 2026-12-27). The highest `maxFeePerGas` of its
+lottery transactions in the 14 rc.3 rounds was 56.4 Mwei (0.056 gwei), so
+10 transactions at 1,000,000 gas cost at most 0.00056 sETH. Pass.
+
+**Not covered:** the out-of-gas resend (unit tests only, as stated in the
+pass rule), and a purchase or deposit through the Sepolia node's API (no
+allowed way to call it).
+
+### 7. Lottery
+
+**Sepolia node**, sync build from 13:18 to 21:00 CET (rounds 81731 to
+81745). Transactions read from the public chain; phase block is the block's
+position in its 152-block round (commit 0 to 37, reveal 38 to 75, claim 76
+to 151).
+
+| Round | Build | Commit (phase block, gas limit) | Reveal (phase block, gas limit, log) | Claim | Status |
+|---|---|---|---|---|---|
+| 81736 | sync | 3, 800,000 | 38, 800,000, `first_reveal_block=true`, offset 38 | not won | all mined, status 1 |
+| 81743 | sync | 3, 800,000 | 38, 800,000, `first_reveal_block=true`, offset 38 | won, phase block 78, gas limit 869,467 | all mined, status 1 |
+| 81745 | sync | 2, 800,000 | 38, 800,000, `first_reveal_block=true`, offset 38 | not won | all mined, status 1 |
+
+Each played round logged `sending the reveal at the last block of the
+commit phase` one block before the reveal was mined. The node played on the
+v0.9.5-rc1 redistribution contract (the reveals went to the same contract
+address as the round 81730 reveal on the #1062 build). No lottery
+transaction reverted.
+
+Pricing, by transaction type, with the ratio (`maxFeePerGas` minus the tip)
+divided by the base fee of the block before:
+
+| Build | Rounds | Commit | Reveal | Claim |
+|---|---|---|---|---|
+| rc.3 | 14 rounds, 81681 to 81724 | ratio 3.88 to 4.09, gas limit 800,000, tip from the endpoint (3 wei to 11 Mwei) | ratio 4.00 to 4.16, gas limit 800,000 to 1,001,712 (estimated), tip from the endpoint | 4 claims, ratio 4.00, gas limit 800,000 to 904,567 |
+| #1062 build | 81730 | ratio 4.00, 800,000, tip 220,000 | ratio 4.00, 800,000, tip 0.1 gwei | none |
+| sync | 81736, 81743, 81745 | ratio 4.00, 800,000, tip 599 to 220,000 | ratio 4.00, 800,000, tip 0.1 gwei | 1 claim, ratio 4.00, gas limit 869,467 (estimated) |
+
+The fee cap rule (about 4 times the base fee plus the tip) and the commit
+gas limit are the same on all three builds. The fixed reveal gas limit and
+the 0.1 gwei reveal tip floor differ from rc.3. Both come from #1062
+(`firstBlockTipFloor` and `revealGasLimit` in `pkg/storageincentives`),
+which is on `main` after rc.3, and the sync build prices exactly as the
+#1062 build. Pass: nothing in the pricing comes from the Bee merge.
+
+Selection: the node can play a round only when the round anchor is within
+its storage radius (2) of its overlay. That proximity, read from the
+contract's `currentRoundAnchor` in each round, was 2 or more in rounds
+81736, 81743 and 81745 only. The node played all three of those rounds and
+no others, so it missed none.
+
+**Local test chain**, both builds on one chain, rounds 3 to 11 (before the
+other conditions disturbed the chain):
+
+| Node | Build | Rounds played | Commit phase blocks | Reveal phase blocks | Claim phase blocks | Reverts |
+|---|---|---|---|---|---|---|
+| n1 | sync | 3, 6, 8, 10 | 1 to 5 | 38 in every round | 79 to 81 | 0 |
+| n2 | rc.3 | 3, 4, 5, 7, 9 (and 11, commit only) | 1 to 5 | 40 to 43 | 77 to 81 | 0 in these rounds |
+
+Every transaction of both nodes in these rounds had gas limit 800,000, tip
+1.5 gwei and `maxFeePerGas` equal to 4 times the base fee plus the tip:
+identical on both builds. The sync build reveals in the first block of the
+reveal phase (phase block 38), which is #1062 and is not in rc.3.
+
+Later, while condition 6 changed the block time to 150 s, n2 (rc.3) sent its
+round 11 reveal in the commit phase and it reverted (`NotRevealPhase`).
+That was caused by the test (the node still assumed 2 s blocks) and is not
+counted. n1 missed rounds 13 to 17 and 20 to 26 while conditions 6, 8 and 5
+restarted it or cut it off from its peer; it played rounds 12, 18 and 19
+with every transaction mined in its phase.
+
+### 8. Rollback to rc.3
+
+Local test chain, node n1, with 9 batches it owned and rounds it had played.
+Each run: stop the sync build, start rc.3 on the same data directory, read,
+then go back to the sync build.
+
+| Run | How the sync build stopped | rc.3 `/readiness` 200 after | Batches before and after | Mode, peers |
+|---|---|---|---|---|
+| 1 | clean | 2 s | same 9, all usable | full, 1 |
+| 2 | clean | 8 s | same 9, all usable | full, 1 |
+| 3 | clean | 0 s | same 9, all usable | full, 1 |
+| 4 | `kill -9` | 6 s | same 9, all usable | full, 1 |
+| 5 | `kill -9` | 6 s | same 9, all usable | full, 1 |
+| 6 | `kill -9` | 8 s | same 9, all usable | full, 1 |
+
+After each `kill -9`, rc.3 logged `localstore sharky .DIRTY file exists:
+starting recovery due to previous dirty exit` and kept the batch store
+(rc.3 has no batch store reset after an unclean shutdown). The node played
+lottery rounds between and after the rollbacks (`lastPlayedRound` rose from
+12 to 18). Pass. The Sepolia node's return to rc.3 at the end of the gate is
+recorded under "Bench host state": rc.3 started on the data directory
+the sync build left after the round 81745 reveal was mined, and reached
+health `ok` with 17 peers, `beeMode` full and its reserve intact.
+
+Not run: the postage snapshot replay. The local chain has no snapshot, and
+the bench-1 mainnet node, which has one, cannot be used in this gate.
+
+### 9. Configuration compatibility
+
+| Run | Configuration (no `node-mode`) | rc.3 | Sync build |
+|---|---|---|---|
+| Sepolia node | its unchanged v0.1.6 file | `beeMode` full | `beeMode` full, version `0.1.6-rc.3-c47dcdf83`, no restart |
+| Local chain n1 and n2 | `full-node: true`, `swap-enable: false` | full | full |
+| Workstation, 3 starts per build | `mainnet: true`, `full-node: false`, `swap-enable: false` | ultra-light, chequebook enabled, swap disabled, 3 of 3 | the same, 3 of 3 |
+
+Pass.
+
+### 10. Chunk exchange in both directions
+
+Local test chain, n1 (sync) and n2 (rc.3), each other's only peer. 1 MB of
+fresh random data per run, uploaded with `/bytes`, downloaded on the other
+node with `Swarm-Cache: false`.
+
+| Run | Direction | Upload | Download | Checksum | Pushsync to the other node | Chunks fetched by retrieval |
+|---|---|---|---|---|---|---|
+| 1 | sync to rc.3 | 201, 14.5 s | 200 | equal | 276 received | 0 |
+| 1 | rc.3 to sync | 201, 10.9 s | 200 | equal | 276 received | 0 |
+| 2 | sync to rc.3 | 201, 10.9 s | 200 | equal | 276 received | 0 |
+| 2 | rc.3 to sync | 201, 10.9 s | 200 | equal | 276 received, 250 stored | 24 |
+| 3 | sync to rc.3 | 201, 4.9 s | 200, 5.4 s | equal | 276 received, 131 stored | 188 |
+| 3 | rc.3 to sync | 201, 10.9 s | 200, 1.2 s | equal | 276 received, 146 stored | 144 |
+
+In runs 1 and 2 both nodes stored every chunk (storage radius 0), so the
+download was served locally after pushsync and pull sync carried the chunks
+across. From run 2 the reserves passed their capacity and the radius rose to
+1, so each node stored only its half and fetched the rest from the other
+node by retrieval, in both directions. Pass: 6 of 6 downloads equal; pushsync
+and pull sync in both directions in every run, retrieval in both directions.
+
+### 11. Play eligibility on the summed sync rate
+
+Code: `pkg/node/node.go` on the sync branch still decides "fully synced"
+with `syncedWithinThreshold(pullerService.SyncRate(), ...)`, and
+`pkg/puller` is unchanged from `783d2cd51`; `SyncRate()` is the puller's
+single summed rate. SWIP-44's per-bin check is not in the tree.
+
+Sepolia node: in rounds 81731 to 81745 on the sync build it reported
+`isFullySynced: true` in every 5-minute reading from 13:43 to 21:00 CET
+(it read false at 13:23, five minutes after the restart), and it played every round it was selected for (81736,
+81743, 81745). Pass.
+
+### The Sepolia node's reserve after the swap
+
+The node's reserve fell from 3,275,123 chunks (13:05, #1062 build) to
+2,819,993 (16:19, sync build), and its batch commitment fell from
+340,525,056 to 336,330,752 in the same interval. This was checked as a
+possible defect of the sync (a batch store reset or missed batches at the
+swap).
+
+Measured from the public chain:
+
+- The difference in commitment is 4,194,304 = 2^22, one depth-22 batch.
+- The testnet postage contract's lowest-balance batch was a depth-22 batch.
+  Its normalised balance fell below the contract's total outpayment at block
+  12423063 (historical `eth_call` at each block from 12423060 to 12423066),
+  about 13:06 CET. That is 12 minutes before the swap, while the #1062 build
+  ran. A claim removed it from the contract by block 12423193.
+- At 18:44 the commitment was 453,771,264: 336,330,752 plus 8 depth-24
+  batches created on chain from block 12424329 (all valid), minus one
+  depth-24 batch that expired on chain at block 12424617, below the node's
+  last synced block 12424640. The sync build's batch store matches the chain
+  exactly, so it did not miss a batch.
+
+Cause: normal expiry of a batch on chain, not the sync. That the evicted
+chunks are that batch's chunks is inferred from the sizes (a depth-22 batch
+holds at most 1,048,576 chunks per neighbourhood at radius 2), not read from
+the node: the allowed status script does not print the eviction log lines or
+the batch list. The reserve was refilling afterwards (2,931,677 at 18:44).
+
+After the return to rc.3 at 21:00 the commitment read 336,330,752, against
+453,771,264 on the sync build at 18:44. The difference, 117,440,512, is
+7 x 2^24: seven more depth-24 batches of one earlier purchase expired on
+chain at blocks 12424674 to 12424838, between the two readings (expiry blocks
+found by historical `eth_call`, as above). So rc.3 also reads the batch store
+the sync build left in agreement with the chain.
+
+### Bench host state
+
+Before the gate (2026-12-27, 13:05 CET): the bench-1 testnet node on the
+#1062 build `783d2cd51` through the drop-in `zz-chainprofile-gate.conf`, up
+since 12:01, no restarts, 17 peers, fully synced; the bench-1 mainnet node
+(`bee-provider`) on wasp 0.1.5, up 31 days, 166 peers, storage radius 8,
+committed depth 10; host load 0.27; disk 78 % used. The fee probe of
+another session was running and was not touched.
+
+During the gate: the testnet node ran the sync build from 13:18:29 to
+21:00:09 CET, started both times in a reveal or commit phase after the last
+played round's reveal was mined, never in a claim phase. Nothing else on
+the host was changed.
+
+After the gate (21:06 CET): the testnet node on rc.3 (`0.1.6-rc.3-a84719d7`,
+binary sha256 `92118f94359bb4a8`) through the same drop-in, which now names
+the rc.3 binary; no restarts since 21:00:09; 17 peers; `beeMode` full;
+reserve 3,031,581 chunks at storage radius 2; pull sync running. The
+bench-1 mainnet node unchanged. The workstation's `com.wasp.rchash` agent
+loaded again.
+
+### Not run, and how to cover it
+
+Conditions 1 to 4 and the Sepolia part of 6 need one of: swapping the build
+of the bench-1 mainnet node and reading its metrics, uploading through a
+bench node, calling the Sepolia node's API, or starting a throwaway node on
+the bench host. None of the existing operator scripts does any of these, and
+a new script that uses the host credentials was refused under rule 16. The
+smallest change that covers them is two operator-reviewed scripts in the
+private bench folder, used the same way as the existing gate scripts:
+
+1. a build swap for the bench-1 mainnet node through a systemd drop-in,
+   with a revert, like the testnet gate script;
+2. a read-only metrics and status reader for that node that prints only the
+   named metrics.
+
+With these, conditions 1, 3 and 4 run together: three one-hour windows on
+rc.3, then the sync build for 24 hours (the soak), with the condition 1
+and 3 windows inside it, then the previous build restored. Condition 2
+needs an uploading origin: on Sepolia, a light node funded from the testnet
+node needs a withdrawal whitelist change, which this gate was not allowed
+to make; the alternative is the local test chain with a stock Bee v2.8.5
+binary as an extra node and a light wasp node, which covers the receipt
+rules but not mainnet's peer mix.
