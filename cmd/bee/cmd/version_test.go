@@ -23,11 +23,10 @@ func TestVersionCmd(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Wasp reports its own name and version line alongside the upstream Bee
-	// release it derives from, so an operator can always tell both what they are
-	// running and which upstream code base it carries. See
-	// docs/agent-playbooks/release-process.md.
-	want := "wasp " + bee.Version + " (upstream bee " + bee.UpstreamBase + ")\n"
+	// The version other nodes see first, then this build's fork release and
+	// upstream base, so an operator on the machine can still tell exactly
+	// what runs (wasp #1058).
+	want := "bee " + bee.Version + "\nwasp build " + bee.ForkVersion + " of bee " + bee.UpstreamBase + "\n"
 	got := outputBuf.String()
 	if got != want {
 		t.Errorf("got output %q, want %q", got, want)

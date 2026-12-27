@@ -1,5 +1,7 @@
 # The libp2p user agent should lead with wasp
 
+> **Reversed by [#1058](https://github.com/crtahlin/wasp/issues/1058)** on the operator's decision of 2026-12-27: wasp nodes now send the stock Bee user agent with the upstream Bee release. See `docs/experiments/bee-version-on-wire/spec.md`.
+
 Issue: [#474](https://github.com/crtahlin/wasp/issues/474).
 Type: chore.
 

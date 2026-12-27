@@ -48,6 +48,7 @@ var (
 	// a v-prefixed upstream base. The build-time variables never carry one in
 	// a test binary, so the trim is otherwise untestable. See issue #474.
 	UserAgentString = userAgentString
+	GoVersion       = goVersion
 )
 
 func WithHostFactory(factory func(...libp2pm.Option) (host.Host, error)) Options {

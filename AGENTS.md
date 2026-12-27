@@ -313,8 +313,10 @@ it cost a cleanup commit. Check before merging, not after.
 - `main` tracks upstream **release tags**, never `master` HEAD. The current base
   is recorded in `.upstream-base` and is the single source of truth for it.
 - The Go module path stays `github.com/ethersphere/bee/v2`. Do not rewrite it.
-- Version numbers are this fork's own line (`v0.1.0` onward) and do not mirror
-  upstream's. `bee version` reports both.
+- Release tags are this fork's own line (`v0.1.0` onward). On the wire and in
+  the API a node reports the upstream Bee release plus the commit
+  (`2.8.5-<commit>`), never the fork's number and never the name wasp (#1058).
+  `bee version` reports both.
 - New fork-authored `.go` files carry
   `Copyright <year> The Wasp Authors.`, do not claim Swarm
   authorship for new work. Files inherited from upstream keep their existing

@@ -15,7 +15,8 @@ func (c *command) initVersionCmd() {
 		Use:   "version",
 		Short: "Print version number",
 		Run: func(cmd *cobra.Command, args []string) {
-			cmd.Printf("wasp %s (upstream bee %s)\n", bee.Version, bee.UpstreamBase)
+			// the version other nodes see, then this build (wasp #1058)
+			cmd.Printf("bee %s\nwasp build %s of bee %s\n", bee.Version, bee.ForkVersion, bee.UpstreamBase)
 		},
 	}
 	v.SetOut(c.root.OutOrStdout())
