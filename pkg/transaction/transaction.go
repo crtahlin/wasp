@@ -161,6 +161,11 @@ type TxRequest struct {
 	// error keeps the fallback. Not stored: a replacement reuses the stored
 	// gas limit and does not estimate (#851).
 	NoSendOnEstimateRevert bool
+	// MinTipCap, when not nil and GasPrice is nil, raises the tip of this
+	// send to at least this value, and the fee cap by the same amount. It
+	// is not stored: a replacement raises the tip from the stored one
+	// (wasp #1060).
+	MinTipCap *big.Int
 }
 
 type StoredTransaction struct {
@@ -764,6 +769,10 @@ func (t *transactionService) prepareTransaction(ctx context.Context, request *Tx
 	}
 	if err != nil {
 		return nil, err
+	}
+	if request.GasPrice == nil && request.MinTipCap != nil && gasTipCap.Cmp(request.MinTipCap) < 0 {
+		gasFeeCap = addToFeeCap(gasFeeCap, gasTipCap, request.MinTipCap)
+		gasTipCap = new(big.Int).Set(request.MinTipCap)
 	}
 	if request.GasPrice == nil && request.MinBaseFeeMultiple > 0 {
 		gasFeeCap = t.raiseFeeCap(ctx, gasFeeCap, gasTipCap, request.MinBaseFeeMultiple)

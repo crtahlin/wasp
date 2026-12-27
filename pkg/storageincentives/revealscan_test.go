@@ -7,10 +7,13 @@ package storageincentives
 import (
 	"context"
 	"errors"
+	"math/big"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethersphere/bee/v2/pkg/transaction"
+	transactionmock "github.com/ethersphere/bee/v2/pkg/transaction/mock"
 )
 
 // listReveals lists one reveal per state, oldest first.
@@ -30,11 +33,21 @@ func listReveals(t *testing.T, f *revealFixture, states ...transaction.TxState) 
 
 // Test 25 of the reveal-owed spec: two listed reveals, the older reverted,
 // the newest cancelled: the reverted one used the nonce, so no new reveal
-// is sent and the round ends with errRevealReverted.
+// is sent and the round ends with errRevealReverted. The older one's
+// receipt shows it mined in the reveal phase: one mined before the phase
+// is skipped (wasp #1060, TestRevealCancelledAfterRevertBeforePhase), and
+// one whose receipt cannot be read is looked at again.
 func TestRevealCancelledOlderReverted(t *testing.T) {
 	t.Parallel()
 
 	f := revealFixtureInRevealPhase(t)
+	revealStart := f.revealer.revealStart(1)
+	f.txs.extra = []transactionmock.Option{
+		transactionmock.WithWaitForReceiptFunc(func(_ context.Context, h common.Hash) (*types.Receipt, error) {
+			return &types.Receipt{Status: 0, TxHash: h, BlockNumber: new(big.Int).SetUint64(revealStart)}, nil
+		}),
+	}
+	f.restart(t)
 	listReveals(t, f, transaction.TxReverted, transaction.TxCancelled)
 	done, err := f.revealer.Reveal(context.Background(), 1)
 	if !done || !errors.Is(err, errRevealReverted) {

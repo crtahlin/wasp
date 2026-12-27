@@ -144,7 +144,12 @@ handler once `handleCommit` returns with the commit mined
 
 - waits, with the agent's block-time estimate, until about 3 blocks before
   `Revealer.revealStart(round)`;
-- polls `BlockNumber` every `firstBlockPollInterval` (250 ms);
+- polls the latest header (`HeaderByNumber(nil)`) every
+  `firstBlockPollInterval` (250 ms). Not `BlockNumber`: the node's backend
+  extrapolates the block number from the last header and the block time,
+  so it can run ahead of the chain. A reveal sent on such an estimate,
+  before the last commit-phase block is sealed, could land in that block
+  and revert (correction made during implementation);
 - when the head equals `revealStart(round) - 1`, calls
   `Revealer.FirstBlockReveal(ctx, round)`;
 - stops when it has called it, when the head passes `revealStart(round) - 1`
@@ -197,18 +202,38 @@ reverted in a block before `revealStart(round)`, the reveal step treats it as
 a used nonce and sends a new reveal, as it does for `TxCancelled`. A revert
 at or after `revealStart` is handled as today.
 
+Two cases follow from that, both found in review:
+
+- A reverted reveal whose receipt cannot be read is not taken as final.
+  The step returns "not done" and reads it again at the next step; the
+  claim phase still ends the steps. This applies to every reverted reveal,
+  not only first-block ones: an unreadable receipt can no longer end a
+  round that might still be revealed.
+- After a revert before the reveal phase, the round's list holds reveals
+  on two nonces. Where the reveal step looks at all listed reveals to
+  decide whether a new one is needed (a reveal whose nonce another
+  transaction used), the one that reverted before the phase is skipped,
+  so the old revert does not end the round.
+
 ### What the node reports
 
 - `storageincentives_reveal_mined_offset`: a histogram of the block offset in
   the round at which our reveal was mined.
-- `storageincentives_first_block_reveal_total`, by result: `sent`,
-  `head_missed` (the poll never saw the trigger block), `not_owed` (no commit
-  mined), `error`.
-- `storageincentives_reveal_first_in_round_total`: our reveal was the first
-  reveal of the round. The revealer reads the `Revealed` logs between
-  `revealStart` and our reveal's block, one `eth_getLogs` per revealed round.
-- An info log line when the reveal is mined, with the offset, whether it was
-  first, the block it was sent at and the tip.
+- `storageincentives_first_block_reveal`, by result: `sent`, `head_missed`
+  (the poll never saw the trigger block), `not_owed` (no mined commit, or a
+  reveal already listed), `error`, `stopped` (the node stopped).
+- An info log line when the reveal is mined, with the block, the offset,
+  and whether it is the first block of the reveal phase.
+
+Whether our reveal was the first reveal of the round is **not** measured by
+the node. That needs a log query the revealer's backend does not have, and
+the fleet monitoring already derives it from the on-chain `Revealed`
+events. (Changed during implementation; the first version of this spec
+listed a node metric for it.)
+
+The offset is read from the reveal's receipt once, when the reveal is
+known to be mined, without waiting. A backend that cannot read a receipt
+by hash records no offset.
 
 ### Packages touched
 
@@ -216,8 +241,8 @@ at or after `revealStart` is handled as today.
   and the revert case (`revealer.go`), metrics.
 - `pkg/storageincentives/redistribution`: none expected; the gas limit and
   tip floor pass through the context the reveal already reads.
-- `pkg/transaction`: a tip floor carried on the request, if no existing
-  field serves.
+- `pkg/transaction`: `TxRequest.MinTipCap`, a tip floor for one send. It is
+  not stored; a replacement raises the tip from the stored transaction.
 - `cmd/bee/cmd`: the on and off setting.
 
 ## Protocol impact
