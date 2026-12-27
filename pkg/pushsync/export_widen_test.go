@@ -6,17 +6,7 @@ package pushsync
 
 import (
 	"github.com/ethersphere/bee/v2/pkg/swarm"
-	"github.com/prometheus/client_golang/prometheus"
-	dto "github.com/prometheus/client_model/go"
 )
-
-func counterValue(c prometheus.Counter) float64 {
-	var m dto.Metric
-	if err := c.Write(&m); err != nil {
-		return -1
-	}
-	return m.GetCounter().GetValue()
-}
 
 // WantSelfStored reads bee_pushsync_want_self_stored_total for depth (#979).
 func (ps *PushSync) WantSelfStored(depth string) float64 {

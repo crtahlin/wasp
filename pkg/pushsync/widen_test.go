@@ -58,11 +58,17 @@ func (unreachableDriver) IsReachable() bool { return false }
 
 // widenForwarder describes the forwarder of a widenSetup.
 type widenForwarder struct {
-	widen            bool
-	unreachable      bool
+	widen bool
+	// wait turns on pushsync-wait-on-overdraft, the bounded wait.
+	wait        bool
+	unreachable bool
+	// capacityDoubling is 1 unless set, or 0 on a node that is not
+	// reachable, which never takes the direct-store path anyway.
 	capacityDoubling uint8
-	// po is the forwarder's proximity to the chunk; below widenRadius
-	// unless set.
+	// po is the forwarder's proximity to the chunk; widenRadius unless
+	// set. With the default doubling of 1 that is within the storage
+	// radius, so Bee v2.8.5 lets the forwarder store as want self, and
+	// below the committed depth, so it forwards first.
 	po   int
 	acct accounting.Interface
 	// skippedErr is what the forwarder's search answers once the storer is
@@ -101,7 +107,7 @@ func newWidenNode(t *testing.T, addr swarm.Address, recorder *streamtest.Recorde
 	}
 	validStamp := func(ch swarm.Chunk) (swarm.Chunk, error) { return ch, nil }
 	radiusFunc := func() (uint8, error) { return widenRadius, nil }
-	ps := pushsync.New(addr, 1, blockHash.Bytes(), streamtest.NewRecorderDisconnecter(recorder), storer, radiusFunc, driver, true, func(swarm.Chunk) {}, func(*soc.SOC) {}, validStamp, log.Noop, acct, pricermock.NewMockService(fixedPrice, fixedPrice), signer, nil, stabilmock.NewSubscriber(true), 0, capacityDoubling)
+	ps := pushsync.New(addr, 1, blockHash.Bytes(), streamtest.NewRecorderDisconnecter(recorder), storer, radiusFunc, driver, true, func(swarm.Chunk) {}, func(*soc.SOC) {}, validStamp, log.Noop, acct, pricermock.NewMockService(fixedPrice, fixedPrice), signer, nil, stabilmock.NewSubscriber(true), capacityDoubling)
 	t.Cleanup(func() { ps.Close() })
 	return ps, storer
 }
@@ -129,7 +135,10 @@ func newWidenSetup(t *testing.T, fw widenForwarder, closest func(storer swarm.Ad
 	}
 	po := fw.po
 	if po == 0 {
-		po = widenRadius - 1
+		po = widenRadius
+		if fw.capacityDoubling == 0 && !fw.unreachable {
+			fw.capacityDoubling = 1
+		}
 	}
 	forwarder := flipBit(chunk.Address(), po)
 	origin := flipBit(chunk.Address(), 0)
@@ -153,6 +162,7 @@ func newWidenSetup(t *testing.T, fw widenForwarder, closest func(storer swarm.Ad
 	forwarderRecorder := streamtest.New(streamtest.WithProtocols(psStorer.Protocol()), streamtest.WithBaseAddr(forwarder))
 	psForwarder, forwardStore := newWidenNode(t, forwarder, forwarderRecorder, newSigner(t), fw.capacityDoubling, fw.acct, driver)
 	psForwarder.SetWidenOnWantSelf(fw.widen)
+	psForwarder.SetWaitOnOverdraft(fw.wait)
 
 	originRecorder := streamtest.New(streamtest.WithProtocols(psForwarder.Protocol()), streamtest.WithBaseAddr(origin))
 	psOrigin, _ := newWidenNode(t, origin, originRecorder, newSigner(t), 0, nil, mock.NewTopologyDriver(mock.WithPeers(forwarder)))
@@ -216,18 +226,18 @@ func unhealthyCloser(storer swarm.Address, _ bool, filter topology.Select, _ ...
 }
 
 // TestWidenOnWantSelfUnhealthyCloserPeer: a forwarder whose only closer
-// peer is reachable but unhealthy stores the chunk itself with the setting
-// off and forwards it to that peer with the setting on (#979).
+// peer is reachable but unhealthy forwards the chunk to that peer with
+// either setting: off is Bee v2.8.5's widening, on is wasp's (#979).
 func TestWidenOnWantSelfUnhealthyCloserPeer(t *testing.T) {
 	t.Parallel()
 
-	t.Run("setting off stores locally", func(t *testing.T) {
+	t.Run("setting off forwards to the closer peer", func(t *testing.T) {
 		t.Parallel()
 
 		s := newWidenSetup(t, widenForwarder{}, unhealthyCloser)
 		s.push(t)
-		s.wantStoredAt(t, false)
-		s.wantCounters(t, 1, 0, 0, 0)
+		s.wantStoredAt(t, true)
+		s.wantCounters(t, 0, 0, 1, 0)
 	})
 
 	t.Run("setting on forwards to the closer peer", func(t *testing.T) {
@@ -285,9 +295,31 @@ func TestWidenOnWantSelfUnreachableCloserPeer(t *testing.T) {
 
 	want := []topology.Select{{Reachable: true, Healthy: true}, {Reachable: true}}
 	got := filters.get()
+	// The handler first asks once without filters, only to decide whether
+	// to take the inflight key of Bee v2.8.5; that search sends nothing.
+	if len(got) > 0 && got[0] == (topology.Select{}) {
+		got = got[1:]
+	}
 	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
 		t.Fatalf("got filters %+v, want exactly %+v", got, want)
 	}
+}
+
+// TestWidenOffUnreachableCloserPeer: with the setting off, the forwarder
+// widens as Bee v2.8.5 does, down to a closer peer that is not reachable.
+// A copy sent back by that peer would be refused by the inflight key.
+func TestWidenOffUnreachableCloserPeer(t *testing.T) {
+	t.Parallel()
+
+	s := newWidenSetup(t, widenForwarder{}, func(storer swarm.Address, _ bool, filter topology.Select, _ ...swarm.Address) (swarm.Address, error) {
+		if filter.Reachable || filter.Healthy {
+			return swarm.ZeroAddress, topology.ErrWantSelf
+		}
+		return storer, nil
+	})
+	s.push(t)
+	s.wantStoredAt(t, true)
+	s.wantCounters(t, 0, 0, 1, 0)
 }
 
 // TestWidenOnWantSelfPeersGone: when the reachable search finds no peer at
@@ -372,7 +404,9 @@ func TestWantSelfStoredDepth(t *testing.T) {
 }
 
 // TestWantSelfOverdraft: a want self reached because the closer peer was
-// skipped for overdraft is counted, with either setting (#979).
+// skipped for overdraft is counted, with either widen setting, once the
+// bounded wait of pushsync-wait-on-overdraft is used up (#979, #986).
+// With that setting off the forwarder waits until its context ends.
 func TestWantSelfOverdraft(t *testing.T) {
 	t.Parallel()
 
@@ -383,7 +417,7 @@ func TestWantSelfOverdraft(t *testing.T) {
 			acct := accountingmock.NewAccounting(accountingmock.WithPrepareCreditFunc(func(swarm.Address, uint64, bool) (accounting.Action, error) {
 				return nil, errOverdraft
 			}))
-			s := newWidenSetup(t, widenForwarder{widen: widen, acct: acct}, func(storer swarm.Address, _ bool, _ topology.Select, _ ...swarm.Address) (swarm.Address, error) {
+			s := newWidenSetup(t, widenForwarder{widen: widen, wait: true, acct: acct}, func(storer swarm.Address, _ bool, _ topology.Select, _ ...swarm.Address) (swarm.Address, error) {
 				return storer, nil
 			})
 			s.push(t)

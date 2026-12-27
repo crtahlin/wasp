@@ -32,7 +32,6 @@ type CashoutService interface {
 
 type cashoutService struct {
 	store              storage.StateStorer
-	backend            transaction.Backend
 	transactionService transaction.Service
 	chequeStore        ChequeStore
 }
@@ -79,13 +78,11 @@ type chequeCashedEvent struct {
 // NewCashoutService creates a new CashoutService
 func NewCashoutService(
 	store storage.StateStorer,
-	backend transaction.Backend,
 	transactionService transaction.Service,
 	chequeStore ChequeStore,
 ) CashoutService {
 	return &cashoutService{
 		store:              store,
-		backend:            backend,
 		transactionService: transactionService,
 		chequeStore:        chequeStore,
 	}
@@ -129,7 +126,7 @@ func (s *cashoutService) paidOut(ctx context.Context, chequebook, beneficiary co
 
 // CashCheque sends a cashout transaction for the last cheque of the chequebook
 func (s *cashoutService) CashCheque(ctx context.Context, chequebook, recipient common.Address) (common.Hash, error) {
-	cheque, err := s.chequeStore.LastCheque(chequebook)
+	cheque, err := s.chequeStore.LastReceivedCheque(chequebook)
 	if err != nil {
 		return common.Hash{}, err
 	}
@@ -145,6 +142,7 @@ func (s *cashoutService) CashCheque(ctx context.Context, chequebook, recipient c
 		To:                   &chequebook,
 		Data:                 callData,
 		GasPrice:             sctx.GetGasPrice(ctx),
+		FeePriority:          sctx.GetFeePriority(ctx),
 		GasLimit:             sctx.GetGasLimit(ctx),
 		MinEstimatedGasLimit: CashoutGasLimitFloor,
 		// When estimation fails, gas-limit-fallback, as in Bee v2.8.3.
@@ -171,7 +169,7 @@ func (s *cashoutService) CashCheque(ctx context.Context, chequebook, recipient c
 
 // CashoutStatus gets the status of the latest cashout transaction for the chequebook
 func (s *cashoutService) CashoutStatus(ctx context.Context, chequebookAddress common.Address) (*CashoutStatus, error) {
-	cheque, err := s.chequeStore.LastCheque(chequebookAddress)
+	cheque, err := s.chequeStore.LastReceivedCheque(chequebookAddress)
 	if err != nil {
 		return nil, err
 	}
@@ -192,16 +190,15 @@ func (s *cashoutService) CashoutStatus(ctx context.Context, chequebookAddress co
 		return nil, fmt.Errorf("nil cumulative payout on cashout action loaded from statestore for chequebook %x: %w", chequebookAddress, ErrNoCheque)
 	}
 
-	_, pending, err := s.backend.TransactionByHash(ctx, action.TxHash)
+	// The receipt decides: until one exists the cashout is pending, as a
+	// transaction the backend does not know was treated before. Bee v2.8.5
+	// follows its own resend chain here (KnownTransaction); wasp keeps
+	// resends byte-identical, so the stored hash is the one to look up.
+	receipt, err := s.transactionService.TransactionReceipt(ctx, action.TxHash)
 	if err != nil {
-		// treat not found as pending
 		if !errors.Is(err, ethereum.NotFound) {
 			return nil, err
 		}
-		pending = true
-	}
-
-	if pending {
 		return &CashoutStatus{
 			Last: &LastCashout{
 				TxHash:   action.TxHash,
@@ -214,11 +211,6 @@ func (s *cashoutService) CashoutStatus(ctx context.Context, chequebookAddress co
 		}, nil
 	}
 
-	receipt, err := s.backend.TransactionReceipt(ctx, action.TxHash)
-	if err != nil {
-		return nil, err
-	}
-
 	if receipt.Status == types.ReceiptStatusFailed {
 		// if a tx failed (should be almost impossible in practice) we no longer have the necessary information to compute uncashed locally
 		// assume there are no pending transactions and that the on-chain paidOut is the last cashout action
@@ -229,7 +221,7 @@ func (s *cashoutService) CashoutStatus(ctx context.Context, chequebookAddress co
 
 		return &CashoutStatus{
 			Last: &LastCashout{
-				TxHash:   action.TxHash,
+				TxHash:   receipt.TxHash,
 				Cheque:   action.Cheque,
 				Result:   nil,
 				Reverted: true,
@@ -245,7 +237,7 @@ func (s *cashoutService) CashoutStatus(ctx context.Context, chequebookAddress co
 
 	return &CashoutStatus{
 		Last: &LastCashout{
-			TxHash:   action.TxHash,
+			TxHash:   receipt.TxHash,
 			Cheque:   action.Cheque,
 			Result:   result,
 			Reverted: false,

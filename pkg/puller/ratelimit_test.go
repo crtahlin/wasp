@@ -5,9 +5,8 @@
 package puller_test
 
 import (
-	"time"
-
 	"testing"
+	"time"
 
 	"github.com/ethersphere/bee/v2/pkg/puller"
 )

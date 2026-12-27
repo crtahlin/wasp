@@ -2,6 +2,11 @@
 
 <!-- One paragraph. This becomes the merge subject's context, not a replacement for it. -->
 
+<!--
+Keep "Closes" in front of the issue number: GitHub then closes the issue when this PR is merged.
+A bare "#123" or an issue URL only links the issue and leaves it open.
+Use "Part of #123" instead if this PR does not fully resolve the issue.
+-->
 Closes #
 
 ## Spec

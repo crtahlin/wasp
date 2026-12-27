@@ -65,7 +65,7 @@ jobs:
 
     steps:
     - name: Checkout repository
-      uses: actions/checkout@v5
+      uses: actions/checkout@v7
 
     # Autobuild runs `go build`, so the Go build cache applies. Bee is a large
     # tree and a cold build is most of this job's runtime.

@@ -101,9 +101,9 @@ jobs:
         os: [macos-latest, windows-latest]
     steps:
     - name: Checkout
-      uses: actions/checkout@v5
+      uses: actions/checkout@v7
     - name: Setup Go
-      uses: actions/setup-go@v6
+      uses: actions/setup-go@v7
       with:
         cache: true
         go-version-file: go.mod
@@ -128,9 +128,9 @@ jobs:
         shard: [api, storage, rest]
     steps:
     - name: Checkout
-      uses: actions/checkout@v5
+      uses: actions/checkout@v7
     - name: Setup Go
-      uses: actions/setup-go@v6
+      uses: actions/setup-go@v7
       with:
         cache: true
         go-version-file: go.mod
@@ -294,9 +294,9 @@ jobs:
       RECOVER_PKGS: ./pkg/crypto/... ./pkg/soc/... ./pkg/postage/... ./pkg/bzz/... ./pkg/pushsync/...
     steps:
     - name: Checkout
-      uses: actions/checkout@v5
+      uses: actions/checkout@v7
     - name: Setup Go
-      uses: actions/setup-go@v6
+      uses: actions/setup-go@v7
       with:
         cache: true
         go-version-file: go.mod
@@ -305,12 +305,12 @@ jobs:
     - name: Vet without cgo
       run: CGO_ENABLED=0 go vet $RECOVER_PKGS
     - name: Lint without cgo
-      uses: golangci/golangci-lint-action@1e7e51e771db61008b38414a730f564565cf7c20 # v9.2.0
+      uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
       env:
         CGO_ENABLED: "0"
       with:
         skip-cache: true
-        version: v2.11.3
+        version: v2.15.0
         args: ./pkg/crypto/... ./pkg/soc/... ./pkg/postage/... ./pkg/bzz/... ./pkg/pushsync/...
     - name: Equivalence fuzz with cgo (60 s)
       run: CGO_ENABLED=1 go test ./pkg/crypto/ -run '^$' -fuzz '^FuzzRecoverEquivalence$' -fuzztime 60s
@@ -319,11 +319,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
     - name: Checkout
-      uses: actions/checkout@v5
+      uses: actions/checkout@v7
       with:
         fetch-depth: 0
     - name: Setup Go
-      uses: actions/setup-go@v6
+      uses: actions/setup-go@v7
       with:
         cache: false
         go-version-file: go.mod
@@ -364,13 +364,13 @@ jobs:
         configFile: commitlint.config.js
     - name: GolangCI-Lint
       if: steps.changed.outputs.code == 'true'
-      uses: golangci/golangci-lint-action@1e7e51e771db61008b38414a730f564565cf7c20 # v9.2.0
+      uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
       with:
         # Disable the golangci-lint cache: a restored stale cache has produced
         # phantom staticcheck findings in files unrelated to the PR diff. The
         # full lint run is fast enough that correctness is worth the trade-off.
         skip-cache: true
-        version: v2.11.3
+        version: v2.15.0
     - name: Whitespace check
       run: make check-whitespace
     - name: go mod tidy check

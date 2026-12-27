@@ -9,6 +9,8 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 )
 
+const statusLabel = "status"
+
 type metrics struct {
 	TotalSent               prometheus.Counter
 	TotalReceived           prometheus.Counter
@@ -48,6 +50,14 @@ type metrics struct {
 	WantSelfOverdraft prometheus.Counter
 
 	WantSelfOverdraftWait prometheus.Counter
+
+	OutOfDepthStoring     prometheus.Counter
+	InflightRejected      prometheus.Counter
+	OriginNoPeersLeft     prometheus.Counter
+	FirstHop              *prometheus.CounterVec
+	FirstHopRecords       prometheus.GaugeFunc
+	FirstHopNeighborhoods prometheus.GaugeFunc
+	FwdOut                prometheus.Counter
 }
 
 // repeatBuckets are the buckets of the repeats-per-entry histograms. A flood
@@ -55,7 +65,9 @@ type metrics struct {
 // 5-minute window can pass 2000.
 var repeatBuckets = []float64{0, 1, 2, 3, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000}
 
-func newMetrics() metrics {
+// newMetrics takes the function that returns the number of neighborhoods and
+// the number of records of the first-hop memory.
+func newMetrics(firstHopSize func() (neighborhoods, records int)) metrics {
 	subsystem := "pushsync"
 
 	return metrics{
@@ -118,7 +130,7 @@ func newMetrics() metrics {
 			Subsystem: subsystem,
 			Name:      "stamp_validation_time",
 			Help:      "Time taken to validate stamps.",
-		}, []string{"status"}),
+		}, []string{statusLabel}),
 		Forwarder: prometheus.NewCounter(prometheus.CounterOpts{
 			Namespace: m.Namespace,
 			Subsystem: subsystem,
@@ -143,7 +155,7 @@ func newMetrics() metrics {
 				Subsystem: subsystem,
 				Name:      "total_handler_time",
 				Help:      "Histogram for time taken for the handler.",
-			}, []string{"status"},
+			}, []string{statusLabel},
 		),
 		PushToPeerTime: prometheus.NewHistogramVec(
 			prometheus.HistogramOpts{
@@ -151,7 +163,7 @@ func newMetrics() metrics {
 				Subsystem: subsystem,
 				Name:      "push_peer_time",
 				Help:      "Histogram for time taken to push a chunk to a peer.",
-			}, []string{"status"},
+			}, []string{statusLabel},
 		),
 		ShallowReceiptDepth: prometheus.NewCounterVec(
 			prometheus.CounterOpts{
@@ -160,7 +172,7 @@ func newMetrics() metrics {
 				Name:      "shallow_receipt_depth",
 				Help:      "Counter of shallow receipts received at different depths.",
 			},
-			[]string{"depth"},
+			[]string{"depth"}, //nolint:goconst // the literal reads better than a shared constant
 		),
 		ShallowReceipt: prometheus.NewCounter(prometheus.CounterOpts{
 			Namespace: m.Namespace,
@@ -239,19 +251,70 @@ func newMetrics() metrics {
 			Namespace: m.Namespace,
 			Subsystem: subsystem,
 			Name:      "want_self_widened_total",
-			Help:      "Peer searches where no healthy peer was closer than this node and pushsync-widen-on-want-self found a closer reachable peer.",
+			Help:      "Peer searches where no healthy peer was closer than this node and the widened search found a closer peer: reachable only with pushsync-widen-on-want-self on, any peer with it off (Bee v2.8.5).",
 		}),
 		WantSelfOverdraft: prometheus.NewCounter(prometheus.CounterOpts{
 			Namespace: m.Namespace,
 			Subsystem: subsystem,
 			Name:      "want_self_overdraft_total",
-			Help:      "Forwarded pushes that ended in want self while closer peers were skipped for overdraft.",
+			Help:      "Forwarded pushes that ended in want self while closer peers were skipped for overdraft, once the bounded wait of pushsync-wait-on-overdraft was used up.",
 		}),
 		WantSelfOverdraftWait: prometheus.NewCounter(prometheus.CounterOpts{
 			Namespace: m.Namespace,
 			Subsystem: subsystem,
 			Name:      "want_self_overdraft_wait_total",
-			Help:      "Overdraft refresh waits a forwarder took, under pushsync-wait-on-overdraft, instead of storing as want self.",
+			Help:      "Overdraft refresh waits a forwarder took instead of storing as want self: bounded with pushsync-wait-on-overdraft on, uncapped with it off (Bee v2.8.5).",
+		}),
+		OutOfDepthStoring: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: m.Namespace,
+			Subsystem: subsystem,
+			Name:      "out_of_depth_storing",
+			Help:      "Total number of times a chunk was refused because it was outside the neighborhood (ErrWantSelf with proximity < radius).",
+		}),
+		InflightRejected: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: m.Namespace,
+			Subsystem: subsystem,
+			Name:      "inflight_rejected",
+			Help:      "Total number of deliveries refused because the same chunk and stamp was already being forwarded by this node: forwarding loops, and copies arriving by another route at the same time.",
+		}),
+		OriginNoPeersLeft: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: m.Namespace,
+			Subsystem: subsystem,
+			Name:      "origin_no_peers_left",
+			Help:      "Total number of pushes given up by an origin outside the chunk's neighborhood because every peer was already tried or skipped.",
+		}),
+		FirstHop: prometheus.NewCounterVec(
+			prometheus.CounterOpts{
+				Namespace: m.Namespace,
+				Subsystem: subsystem,
+				Name:      "first_hop_total",
+				Help:      "Results of origin pushes by the reason the first hop was picked (probe, known_valid, unknown, paused) and the result (valid, shallow, error).",
+			},
+			[]string{"source", "result"},
+		),
+		FirstHopRecords: prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+			Namespace: m.Namespace,
+			Subsystem: subsystem,
+			Name:      "first_hop_records",
+			Help:      "Number of records in the first-hop memory of an origin.",
+		}, func() float64 {
+			_, records := firstHopSize()
+			return float64(records)
+		}),
+		FirstHopNeighborhoods: prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+			Namespace: m.Namespace,
+			Subsystem: subsystem,
+			Name:      "first_hop_neighborhoods",
+			Help:      "Number of neighborhoods in the first-hop memory of an origin.",
+		}, func() float64 {
+			neighborhoods, _ := firstHopSize()
+			return float64(neighborhoods)
+		}),
+		FwdOut: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: m.Namespace,
+			Subsystem: subsystem,
+			Name:      "chunk_forward_out",
+			Help:      "Total number of times a chunk was attempted to be forwarded out and away from a closer peer",
 		}),
 	}
 }

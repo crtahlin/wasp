@@ -42,6 +42,7 @@ func (v *valueItem) ID() string                 { return v.id }
 func (v *valueItem) Namespace() string          { return "cache-test" }
 func (v *valueItem) Marshal() ([]byte, error)   { return append([]byte(nil), v.value...), nil }
 func (v *valueItem) Unmarshal(buf []byte) error { v.value = append([]byte(nil), buf...); return nil }
+
 func (v *valueItem) Clone() storage.Item {
 	return &valueItem{id: v.id, value: append([]byte(nil), v.value...)}
 }

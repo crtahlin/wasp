@@ -17,7 +17,9 @@ import (
 	"math"
 	"math/big"
 	"net/http"
+	"net/url"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,8 +28,18 @@ import (
 	"unicode/utf8"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/go-playground/validator/v10"
+	"github.com/gorilla/mux"
+	"github.com/hashicorp/go-multierror"
+	"github.com/prometheus/client_golang/prometheus"
+	"go.opentelemetry.io/otel/codes"
+	semconv "go.opentelemetry.io/otel/semconv/v1.25.0"
+	"go.opentelemetry.io/otel/trace"
+	"golang.org/x/sync/semaphore"
+
 	"github.com/ethersphere/bee/v2/pkg/accesscontrol"
 	"github.com/ethersphere/bee/v2/pkg/accounting"
+	"github.com/ethersphere/bee/v2/pkg/bps"
 	"github.com/ethersphere/bee/v2/pkg/crypto"
 	"github.com/ethersphere/bee/v2/pkg/feeds"
 	"github.com/ethersphere/bee/v2/pkg/file/pipeline"
@@ -60,14 +72,6 @@ import (
 	"github.com/ethersphere/bee/v2/pkg/topology/lightnode"
 	"github.com/ethersphere/bee/v2/pkg/tracing"
 	"github.com/ethersphere/bee/v2/pkg/transaction"
-	"github.com/go-playground/validator/v10"
-	"github.com/gorilla/mux"
-	"github.com/hashicorp/go-multierror"
-	"github.com/prometheus/client_golang/prometheus"
-	"go.opentelemetry.io/otel/codes"
-	semconv "go.opentelemetry.io/otel/semconv/v1.25.0"
-	"go.opentelemetry.io/otel/trace"
-	"golang.org/x/sync/semaphore"
 )
 
 // loggerName is the tree path name of the logger for this package.
@@ -97,13 +101,17 @@ const (
 	SwarmActTimestampHeader           = "Swarm-Act-Timestamp"
 	SwarmActPublisherHeader           = "Swarm-Act-Publisher"
 	SwarmActHistoryAddressHeader      = "Swarm-Act-History-Address"
+	SwarmEncryptionForcedHeader       = "Swarm-Encryption-Forced"
 	SwarmSocFieldsHeader              = "Swarm-Soc-Fields"
 	SwarmCacheWrappedChunkHeader      = "Swarm-Cache-Wrapped-Chunk"
+	SwarmCacheHeader                  = "Swarm-Cache"
 
 	ImmutableHeader = "Immutable"
 	GasPriceHeader  = "Gas-Price"
 	GasLimitHeader  = "Gas-Limit"
 	ETagHeader      = "ETag"
+
+	FeePriorityHeader = "Fee-Priority"
 
 	AuthorizationHeader        = "Authorization"
 	AcceptEncodingHeader       = "Accept-Encoding"
@@ -118,8 +126,10 @@ const (
 )
 
 const (
-	multiPartFormData = "multipart/form-data"
-	contentTypeTar    = "application/x-tar"
+	multiPartFormData      = "multipart/form-data"
+	contentTypeTar         = "application/x-tar"
+	contentTypeOctetStream = "application/octet-stream"
+	invalidHeaderParams    = "invalid header params"
 )
 
 var (
@@ -129,12 +139,15 @@ var (
 	errInvalidContentType               = errors.New("invalid content-type")
 	errDirectoryStore                   = errors.New("could not store directory")
 	errFileStore                        = errors.New("could not store file")
+	errCouldNotSync                     = errors.New("could not sync chunk")
 	errInvalidPostageBatch              = errors.New("invalid postage batch id")
 	errBatchUnusable                    = errors.New("batch not usable")
 	errOperationSupportedOnlyInFullMode = errors.New("operation is supported only in full mode")
 	errActDownload                      = errors.New("act download failed")
 	errActUpload                        = errors.New("act upload failed")
 	errActGranteeList                   = errors.New("failed to create or update grantee list")
+	errEmptyAddress                     = errors.New("all-zero address is not a valid reference")
+	errInvalidChunkAddress              = errors.New("chunk address must be 32 bytes and not all zeros")
 
 	batchIdOrStampSig = fmt.Sprintf("Either '%s' or '%s' header must be set in the request", SwarmPostageStampHeader, SwarmPostageBatchIdHeader)
 )
@@ -171,6 +184,7 @@ type Service struct {
 	resolver  resolver.Interface
 	pss       pss.Interface
 	gsoc      gsoc.Listener
+	bps       bps.Interface
 	steward   steward.Interface
 	providers Providers
 	// hintConnectWait overrides the constant of the same name when non-zero;
@@ -234,6 +248,8 @@ type Service struct {
 	batchStore   postage.Storer
 	stamperStore storage.Store
 	pinIntegrity PinIntegrity
+	// pinIntegrityFullScan is set while a check of all pins is running.
+	pinIntegrityFullScan atomic.Bool
 
 	syncStatus func() (bool, error)
 	// postageSyncHealth reports whether the batch store is stale (#583).
@@ -243,6 +259,10 @@ type Service struct {
 	transaction transaction.Service
 	lightNodes  *lightnode.Container
 	blockTime   func() time.Duration
+
+	chunkDeliveryWriteDeadline  time.Duration
+	chunkDownloadRequestTimeout time.Duration
+	chunkStreamReadTimeout      time.Duration
 
 	statusSem        *semaphore.Weighted
 	postageSem       *semaphore.Weighted
@@ -255,6 +275,8 @@ type Service struct {
 	chainID      int64
 
 	whitelistedWithdrawalAddress []common.Address
+	minFeePriority               int
+	maxFeePriority               int
 
 	preMapHooks              map[string]func(v string) (string, error)
 	customValidationMessages map[string]func(err validator.FieldError) error
@@ -287,6 +309,28 @@ func (s *Service) SetRedistributionAgent(redistributionAgent *storageincentives.
 	}
 }
 
+// SetMinFeePriority stores the lowest fee priority a request may select.
+// An unset tier is low, the lowest one, so every priority is allowed.
+func (s *Service) SetMinFeePriority(tier int) {
+	if tier == 0 {
+		tier = transaction.FeePriorityLow
+	}
+	if s != nil {
+		s.minFeePriority = tier
+	}
+}
+
+// SetMaxFeePriority stores the highest fee priority a request may select.
+// An unset tier is aggressive, the highest one, so every priority is allowed.
+func (s *Service) SetMaxFeePriority(tier int) {
+	if tier == 0 {
+		tier = transaction.FeePriorityAggressive
+	}
+	if s != nil {
+		s.maxFeePriority = tier
+	}
+}
+
 type Options struct {
 	CORSAllowedOrigins []string
 	WsPingPeriod       time.Duration
@@ -309,6 +353,7 @@ type ExtraOptions struct {
 	Resolver        resolver.Interface
 	Pss             pss.Interface
 	Gsoc            gsoc.Listener
+	Bps             bps.Interface
 	FeedFactory     feeds.Factory
 	Post            postage.Service
 	AccessControl   accesscontrol.Controller
@@ -371,7 +416,7 @@ func New(
 	}
 	s.validate = validator.New()
 	s.validate.RegisterTagNameFunc(func(fld reflect.StructField) string {
-		name := strings.SplitN(fld.Tag.Get(mapStructureTagName), ",", 2)[0]
+		name, _, _ := strings.Cut(fld.Tag.Get(mapStructureTagName), ",")
 		if name == "-" {
 			return ""
 		}
@@ -379,6 +424,8 @@ func New(
 	})
 	s.setupValidation()
 	s.stamperStore = stamperStore
+	s.SetMinFeePriority(0)
+	s.SetMaxFeePriority(0)
 
 	for _, v := range whitelistedWithdrawalAddress {
 		s.whitelistedWithdrawalAddress = append(s.whitelistedWithdrawalAddress, common.HexToAddress(v))
@@ -402,6 +449,7 @@ func (s *Service) Configure(signer crypto.Signer, tracer *tracing.Tracer, o Opti
 	s.resolver = e.Resolver
 	s.pss = e.Pss
 	s.gsoc = e.Gsoc
+	s.bps = e.Bps
 	s.feedFactory = e.FeedFactory
 	s.post = e.Post
 	s.accesscontrol = e.AccessControl
@@ -428,6 +476,10 @@ func (s *Service) Configure(signer crypto.Signer, tracer *tracing.Tracer, o Opti
 		blockTime := e.BlockTime
 		s.blockTime = func() time.Duration { return blockTime }
 	}
+
+	s.chunkDeliveryWriteDeadline = chunkDeliveryWriteDeadline
+	s.chunkDownloadRequestTimeout = chunkDownloadRequestTimeout
+	s.chunkStreamReadTimeout = streamReadTimeout
 
 	s.statusSem = semaphore.NewWeighted(1)
 	s.postageSem = semaphore.NewWeighted(1)
@@ -643,22 +695,92 @@ func (s *Service) observeUploadSpeed(w http.ResponseWriter, r *http.Request, sta
 	s.metrics.UploadSpeed.WithLabelValues(endpoint, mode).Observe(speed)
 }
 
+// maxGasPriceWei caps the Gas-Price header at 1000 gwei, far above normal
+// prices on the chains bee runs on. Under EIP-1559 everything above the base
+// fee is paid as tip, so the cap keeps a mistyped value from overpaying.
+const maxGasPriceWei = 1_000_000_000_000
+
+// gasPriceOutOfRange reports whether a caller-supplied gas price is negative
+// or above maxGasPriceWei.
+func gasPriceOutOfRange(gasPrice *big.Int) bool {
+	return gasPrice != nil && (gasPrice.Sign() < 0 || gasPrice.Cmp(big.NewInt(maxGasPriceWei)) > 0)
+}
+
 // gasConfigMiddleware can be used by the APIs that allow block chain transactions to set
-// gas price and gas limit through the HTTP API headers.
+// gas price, gas limit, and an optional fee priority through the HTTP API headers.
+// An absent fee priority is left unset. A priority outside the configured minimum and maximum
+// is rejected, and so is a request that sets both a fee priority and a gas price.
 func (s *Service) gasConfigMiddleware(handlerName string) func(h http.Handler) http.Handler {
 	return func(h http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			logger := s.logger.WithName(handlerName).Build()
 
 			headers := struct {
-				GasPrice *big.Int `map:"Gas-Price"`
-				GasLimit uint64   `map:"Gas-Limit"`
+				GasPrice    *big.Int `map:"Gas-Price"`
+				GasLimit    uint64   `map:"Gas-Limit"`
+				FeePriority string   `map:"Fee-Priority"`
 			}{}
 			if response := s.mapStructure(r.Header, &headers); response != nil {
-				response("invalid header params", logger, w)
+				response(invalidHeaderParams, logger, w)
 				return
 			}
 			ctx := r.Context()
+			tier, err := transaction.ParseFeePriority(headers.FeePriority)
+			if err != nil {
+				logger.Debug("invalid fee priority header", "error", err)
+				jsonhttp.BadRequest(w, jsonhttp.StatusResponse{
+					Message: invalidHeaderParams,
+					Code:    http.StatusBadRequest,
+					Reasons: []jsonhttp.Reason{{
+						Field: FeePriorityHeader,
+						Error: err.Error(),
+					}},
+				})
+				return
+			}
+			if tier != 0 {
+				if headers.GasPrice != nil {
+					logger.Debug("fee priority and gas price set together", "fee_priority", transaction.FeePriorityName(tier), "gas_price", headers.GasPrice)
+					jsonhttp.BadRequest(w, jsonhttp.StatusResponse{
+						Message: invalidHeaderParams,
+						Code:    http.StatusBadRequest,
+						Reasons: []jsonhttp.Reason{{
+							Field: FeePriorityHeader,
+							Error: fmt.Sprintf("%s cannot be combined with %s", FeePriorityHeader, GasPriceHeader),
+						}},
+					})
+					return
+				}
+				if tier < s.minFeePriority {
+					logger.Debug("fee priority below configured minimum", "fee_priority", transaction.FeePriorityName(tier), "minimum", transaction.FeePriorityName(s.minFeePriority))
+					jsonhttp.BadRequest(w, jsonhttp.StatusResponse{
+						Message: invalidHeaderParams,
+						Code:    http.StatusBadRequest,
+						Reasons: []jsonhttp.Reason{{
+							Field: FeePriorityHeader,
+							Error: fmt.Sprintf("fee priority %q is below minimum %q", transaction.FeePriorityName(tier), transaction.FeePriorityName(s.minFeePriority)),
+						}},
+					})
+					return
+				}
+				if tier > s.maxFeePriority {
+					logger.Debug("fee priority above configured maximum", "fee_priority", transaction.FeePriorityName(tier), "maximum", transaction.FeePriorityName(s.maxFeePriority))
+					jsonhttp.BadRequest(w, jsonhttp.StatusResponse{
+						Message: invalidHeaderParams,
+						Code:    http.StatusBadRequest,
+						Reasons: []jsonhttp.Reason{{
+							Field: FeePriorityHeader,
+							Error: fmt.Sprintf("fee priority %q is above maximum %q", transaction.FeePriorityName(tier), transaction.FeePriorityName(s.maxFeePriority)),
+						}},
+					})
+					return
+				}
+				ctx = sctx.SetFeePriority(ctx, tier)
+			} else if gasPriceOutOfRange(headers.GasPrice) {
+				logger.Debug("gas price out of range", "gas_price", headers.GasPrice)
+				jsonhttp.BadRequest(w, "gas price out of range")
+				return
+			}
 			ctx = sctx.SetGasPrice(ctx, headers.GasPrice)
 			ctx = sctx.SetGasLimit(ctx, headers.GasLimit)
 
@@ -675,15 +797,24 @@ func (s *Service) corsHandler(h http.Handler) http.Handler {
 		SwarmTagHeader, SwarmPinHeader, SwarmEncryptHeader, SwarmIndexDocumentHeader, SwarmErrorDocumentHeader, SwarmCollectionHeader,
 		SwarmPostageBatchIdHeader, SwarmPostageStampHeader, SwarmDeferredUploadHeader, SwarmRedundancyLevelHeader,
 		SwarmRedundancyStrategyHeader, SwarmRedundancyFallbackModeHeader, SwarmChunkRetrievalTimeoutHeader, SwarmLookAheadBufferSizeHeader,
-		SwarmFeedIndexHeader, SwarmFeedIndexNextHeader, SwarmSocSignatureHeader, SwarmOnlyRootChunk, GasPriceHeader, GasLimitHeader, ImmutableHeader,
+		SwarmFeedIndexHeader, SwarmFeedIndexNextHeader, SwarmSocSignatureHeader, SwarmOnlyRootChunk, GasPriceHeader, GasLimitHeader, FeePriorityHeader, ImmutableHeader,
 		SwarmActHeader, SwarmActTimestampHeader, SwarmActPublisherHeader, SwarmActHistoryAddressHeader,
-		WaspProvidersHeader, SwarmSocFieldsHeader, SwarmCacheWrappedChunkHeader,
+		WaspProvidersHeader, SwarmSocFieldsHeader, SwarmCacheWrappedChunkHeader, SwarmCacheHeader,
 	}
 	allowedHeadersStr := strings.Join(allowedHeaders, ", ")
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.isForbiddenCrossOriginRequest(r) {
+			s.logger.Debug("cross origin request rejected", "method", r.Method, "path", r.URL.Path, "origin", r.Header.Get(OriginHeader), "sec_fetch_site", r.Header.Get(secFetchSiteHeader))
+			jsonhttp.Forbidden(w, "cross origin request not allowed")
+			return
+		}
 		if o := r.Header.Get(OriginHeader); o != "" && s.checkOrigin(r) {
-			w.Header().Set("Access-Control-Allow-Credentials", "true")
+			// A wildcard lets any page read responses, so it must not also
+			// grant access to credentialed requests.
+			if s.isOriginListed(o) || !slices.Contains(s.CORSAllowedOrigins, "*") {
+				w.Header().Set("Access-Control-Allow-Credentials", "true")
+			}
 			w.Header().Set("Access-Control-Allow-Origin", o)
 			w.Header().Set("Access-Control-Allow-Headers", allowedHeadersStr)
 			w.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS, POST, PUT, PATCH, DELETE")
@@ -691,6 +822,53 @@ func (s *Service) corsHandler(h http.Handler) http.Handler {
 		}
 		h.ServeHTTP(w, r)
 	})
+}
+
+// secFetchSiteHeader is the Fetch Metadata header browsers set to describe
+// the relation between the requesting page and the target.
+const secFetchSiteHeader = "Sec-Fetch-Site"
+
+// isForbiddenCrossOriginRequest reports whether r is a state-changing request
+// sent by a browser from a page that is not allowed to use the API. Such
+// requests are not always preflighted, for example a form POST, so the CORS
+// headers alone do not stop their side effects.
+//
+// Sec-Fetch-Site is set by the browser and cannot be changed by the page, so
+// it decides when present. Otherwise, as with older browsers, the Origin host
+// is compared with the request host. The scheme is ignored in both cases: the
+// API serves plain HTTP, and a TLS-terminating proxy in front of it makes
+// same-origin pages send an https origin.
+func (s *Service) isForbiddenCrossOriginRequest(r *http.Request) bool {
+	switch r.Method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return false
+	}
+
+	origin := r.Header.Get(OriginHeader)
+	allowed := s.isOriginListed(origin) || slices.Contains(s.CORSAllowedOrigins, "*")
+
+	switch r.Header.Get(secFetchSiteHeader) {
+	case "same-origin", "none":
+		return false
+	case "same-site", "cross-site":
+		return !allowed
+	}
+
+	if origin == "" || allowed {
+		return false
+	}
+	u, err := url.Parse(origin)
+	return err != nil || !strings.EqualFold(u.Host, r.Host)
+}
+
+// isOriginListed reports whether origin is explicitly configured as allowed.
+func (s *Service) isOriginListed(origin string) bool {
+	for _, v := range s.CORSAllowedOrigins {
+		if v != "*" && equalASCIIFold(origin, v) {
+			return true
+		}
+	}
+	return false
 }
 
 // checkOrigin returns true if the origin is not set or is equal to the request host.
@@ -757,16 +935,14 @@ func (s *Service) mapStructure(input, output any) func(string, log.Logger, http.
 					})
 					continue
 				}
-				var perr *parseError
-				if errors.As(err, &perr) {
+				if perr, ok := errors.AsType[*parseError](err); ok {
 					resp.Reasons = append(resp.Reasons, jsonhttp.Reason{
 						Field: perr.Entry,
 						Error: perr.Cause.Error(),
 					})
 					continue
 				}
-				var verr *validationError
-				if errors.As(err, &verr) {
+				if verr, ok := errors.AsType[*validationError](err); ok {
 					resp.Reasons = append(resp.Reasons, jsonhttp.Reason{
 						Field: verr.Entry,
 						Error: verr.Cause.Error(),

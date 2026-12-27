@@ -18,6 +18,7 @@ import (
 
 	"github.com/ethersphere/bee/v2/pkg/jsonhttp"
 	"github.com/ethersphere/bee/v2/pkg/postage"
+	"github.com/ethersphere/bee/v2/pkg/pusher"
 	"github.com/ethersphere/bee/v2/pkg/storage"
 	"github.com/ethersphere/bee/v2/pkg/swarm"
 	"github.com/ethersphere/bee/v2/pkg/topology"
@@ -184,7 +185,12 @@ func (s *Service) chunkUploadHandler(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		logger.Debug("done split failed", "error", err)
 		logger.Error(nil, "done split failed")
-		jsonhttp.InternalServerError(ow, "done split failed")
+		switch {
+		case errors.Is(err, pusher.ErrCouldNotSync):
+			jsonhttp.InternalServerError(ow, errCouldNotSync)
+		default:
+			jsonhttp.InternalServerError(ow, "done split failed")
+		}
 		return
 	}
 
@@ -225,6 +231,10 @@ func (s *Service) chunkGetHandler(w http.ResponseWriter, r *http.Request) {
 	if v := getAddressFromContext(r.Context()); !v.IsZero() {
 		address = v
 	}
+	if !address.IsValidNonEmpty() {
+		jsonhttp.BadRequest(w, errInvalidChunkAddress)
+		return
+	}
 
 	r, perr := s.withProviders(r, nil)
 	if perr != nil {
@@ -237,18 +247,17 @@ func (s *Service) chunkGetHandler(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		// wasp #440: topology.ErrNotFound means retrieval ran out of peers to
 		// ask, which is a statement about the network rather than about this
-		// node, so it is a 404 like any other chunk that could not be fetched.
-		// bzz.go has always mapped both; only this endpoint answered 500, and
-		// a caller talking to both had to special-case it.
-		if errors.Is(err, storage.ErrNotFound) || errors.Is(err, topology.ErrNotFound) {
+		// node, so it is a 404 like any other chunk that could not be fetched,
+		// as on /bzz and /bytes. Bee v2.8.4 answers 503 here; wasp keeps 404.
+		switch {
+		case errors.Is(err, storage.ErrNotFound) || errors.Is(err, topology.ErrNotFound):
 			loggerV1.Debug("chunk not found", "address", address, "error", err)
 			jsonhttp.NotFound(w, "chunk not found")
-			return
-
+		default:
+			logger.Debug("read chunk failed", "chunk_address", address, "error", err)
+			logger.Error(nil, "read chunk failed")
+			jsonhttp.InternalServerError(w, "read chunk failed")
 		}
-		logger.Debug("read chunk failed", "chunk_address", address, "error", err)
-		logger.Error(nil, "read chunk failed")
-		jsonhttp.InternalServerError(w, "read chunk failed")
 		return
 	}
 	w.Header().Set(ContentTypeHeader, "binary/octet-stream")

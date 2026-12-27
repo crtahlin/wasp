@@ -80,8 +80,17 @@ type UploadStore interface {
 	Session(tagID uint64) (SessionInfo, error)
 	// DeleteSession will delete the session info associated with the tag id.
 	DeleteSession(tagID uint64) error
-	// ListSessions will list all the Sessions currently being tracked.
-	ListSessions(offset, limit int) ([]SessionInfo, error)
+	// ListSessions returns up to limit Sessions currently being tracked, after
+	// skipping offset Sessions. Sessions are in lexicographic order of their
+	// decimal tag IDs, so 1, 10, 2 comes before 3. If after is not 0, the list
+	// starts with the first Session whose tag ID sorts after it in that order,
+	// even if tag after was deleted, and offset counts from there. Paging with
+	// after set to the last tag ID of the previous page returns every Session
+	// that existed when paging began exactly once. limit is capped at 1000,
+	// and a limit <= 0 returns no Sessions. A negative offset is treated as 0.
+	// If ctx is canceled before or during the call, it returns the wrapped
+	// context error and no Sessions.
+	ListSessions(ctx context.Context, after uint64, offset, limit int) ([]SessionInfo, error)
 }
 
 // PinStore is a logical component of the storer which deals with pinning
@@ -1136,7 +1145,7 @@ func (db *DB) Metrics() []prometheus.Collector {
 	collectors = append(collectors, prometheus.NewGaugeFunc(
 		prometheus.GaugeOpts{
 			Namespace: m.Namespace,
-			Subsystem: "localstore",
+			Subsystem: localstoreSubsystem,
 			Name:      "eviction_running_seconds",
 			Help:      "Active time of the current reserve eviction episode, not counting time paused for a sample; 0 when none (wasp #649).",
 		},
@@ -1145,7 +1154,7 @@ func (db *DB) Metrics() []prometheus.Collector {
 	collectors = append(collectors, prometheus.NewGaugeFunc(
 		prometheus.GaugeOpts{
 			Namespace: m.Namespace,
-			Subsystem: "localstore",
+			Subsystem: localstoreSubsystem,
 			Name:      "eviction_expiry_running_seconds",
 			Help:      "Active time of the expired-batch eviction run in progress, not counting time paused for a sample; 0 when none (wasp #663).",
 		},
@@ -1154,7 +1163,7 @@ func (db *DB) Metrics() []prometheus.Collector {
 	collectors = append(collectors, prometheus.NewCounterFunc(
 		prometheus.CounterOpts{
 			Namespace: m.Namespace,
-			Subsystem: "localstore",
+			Subsystem: localstoreSubsystem,
 			Name:      "reserve_chunk_type_shadow_mismatch_total",
 			Help:      "Sampled reserve puts whose caller-verified chunk type differed from the recomputed type; the recomputed type was stored (wasp #810).",
 		},

@@ -135,7 +135,7 @@ func newRepeatNode(t *testing.T, o repeatNodeOptions) *repeatNode {
 		func() (uint8, error) { return radius, nil }, o.driver, true,
 		func(swarm.Chunk) {}, func(*soc.SOC) {}, o.validStamp, o.logger, acct,
 		pricermock.NewMockService(defaultPrices.price, defaultPrices.peerPrice), fixedSigner(t), nil,
-		stabilmock.NewSubscriber(true), 0, o.doubling)
+		stabilmock.NewSubscriber(true), o.doubling)
 	t.Cleanup(func() { ps.Close() })
 	clock := newManualClock()
 	ps.SetRepeatClock(clock.Now)
@@ -382,7 +382,12 @@ func TestIdentityAddressMatchesStorage(t *testing.T) {
 func TestWantSelfOutOfRadius(t *testing.T) {
 	t.Parallel()
 
+	// The sender must not be closer to the chunk than the node: Bee v2.8.5
+	// refuses a forwarded chunk from a closer full peer (ErrFwdOut).
 	ch := testingc.GenerateTestRandomChunk()
+	for closer, _ := repeatPeer(0).Closer(ch.Address(), repeatSelf); closer; closer, _ = repeatPeer(0).Closer(ch.Address(), repeatSelf) {
+		ch = testingc.GenerateTestRandomChunk()
+	}
 	po := swarm.Proximity(repeatSelf.Bytes(), ch.Address().Bytes())
 	if po+1 > swarm.MaxPO {
 		t.Skip("random chunk too close to the node")
@@ -394,25 +399,39 @@ func TestWantSelfOutOfRadius(t *testing.T) {
 		doubling uint8
 		driver   topology.Driver
 		want     float64
+		// refused: Bee v2.8.5 refuses a want-self store below the storage
+		// radius (ErrOutOfDepthStoring); wasp still counts the attempt.
+		refused bool
 	}{
-		{name: "below the radius", radius: po + 1, want: 1},
+		{name: "below the radius", radius: po + 1, want: 1, refused: true},
 		// committedDepth is po+1, so the chunk reaches want self, but it is
 		// at the storage radius.
 		{name: "between radius and committed depth", radius: po, doubling: 1, want: 0},
-		{name: "unreachable, inside the area of responsibility", radius: po,
-			driver: notReachableDriver{mock.NewTopologyDriver(mock.WithClosestPeerErr(topology.ErrWantSelf))}, want: 0},
+		{
+			name: "unreachable, inside the area of responsibility", radius: po,
+			driver: notReachableDriver{mock.NewTopologyDriver(mock.WithClosestPeerErr(topology.ErrWantSelf))}, want: 0,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			n := newRepeatNode(t, repeatNodeOptions{radius: tc.radius, doubling: tc.doubling, driver: tc.driver})
-			if r := deliver(t, n.ps, repeatPeer(0), ch); r.Err != "" {
+			r := deliver(t, n.ps, repeatPeer(0), ch)
+			if tc.refused {
+				if !strings.Contains(r.Err, pushsync.ErrOutOfDepthStoring.Error()) {
+					t.Fatalf("delivery: got %q, want %q", r.Err, pushsync.ErrOutOfDepthStoring)
+				}
+			} else if r.Err != "" {
 				t.Fatalf("delivery: %s", r.Err)
 			}
 			if got := n.ps.RepeatMetrics().WantSelfOutOfRadius; got != tc.want {
 				t.Fatalf("want_self_out_of_radius_total %v, want %v", got, tc.want)
 			}
-			if got := n.storer.putVerifiedCalls(); got != 1 {
-				t.Fatalf("stored %d times, want 1 (the want-self path stores)", got)
+			wantStored := 1
+			if tc.refused {
+				wantStored = 0
+			}
+			if got := n.storer.putVerifiedCalls(); got != wantStored {
+				t.Fatalf("stored %d times, want %d", got, wantStored)
 			}
 		})
 	}

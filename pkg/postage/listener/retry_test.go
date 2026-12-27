@@ -100,7 +100,8 @@ func startRetryListener(t *testing.T, f *failingLogsFilterer, backoff time.Durat
 	errC := l.Listen(context.Background(), 0, quietUpdater{})
 	go func() {
 		select {
-		case <-errC:
+		case err := <-errC:
+			_ = err // only the end of the wait matters
 		case <-done:
 		}
 	}()

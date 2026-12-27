@@ -32,7 +32,9 @@ import (
 	"github.com/ethersphere/bee/v2/pkg/jsonhttp"
 	"github.com/ethersphere/bee/v2/pkg/log"
 	"github.com/ethersphere/bee/v2/pkg/manifest"
+	"github.com/ethersphere/bee/v2/pkg/manifest/mantaray"
 	"github.com/ethersphere/bee/v2/pkg/postage"
+	"github.com/ethersphere/bee/v2/pkg/pusher"
 	"github.com/ethersphere/bee/v2/pkg/storage"
 	"github.com/ethersphere/bee/v2/pkg/storer"
 	"github.com/ethersphere/bee/v2/pkg/swarm"
@@ -83,6 +85,7 @@ func (s *Service) bzzUploadHandler(w http.ResponseWriter, r *http.Request) {
 		response("invalid header params", logger, w)
 		return
 	}
+	forceActEncryption(w, headers.Act, &headers.Encrypt)
 
 	var (
 		tag      uint64
@@ -188,6 +191,12 @@ func (s *Service) fileUploadHandler(
 	}{}
 	if response := s.mapStructure(r.URL.Query(), &queries); response != nil {
 		response("invalid query params", logger, w)
+		return
+	}
+	// reject before the body is stored and stamped
+	if len(queries.FileName) > mantaray.MaxPathLength {
+		logger.Debug("file name too long", "file_name_length", len(queries.FileName))
+		jsonhttp.BadRequest(w, "file name too long")
 		return
 	}
 
@@ -328,7 +337,12 @@ func (s *Service) fileUploadHandler(
 	if err != nil {
 		logger.Debug("done split failed", "reference", manifestReference, "error", err)
 		logger.Error(nil, "done split failed")
-		jsonhttp.InternalServerError(w, "done split failed")
+		switch {
+		case errors.Is(err, pusher.ErrCouldNotSync):
+			jsonhttp.InternalServerError(w, errCouldNotSync)
+		default:
+			jsonhttp.InternalServerError(w, "done split failed")
+		}
 		tracing.RecordError(span, err, attribute.String("swarm.operation.action", "putter.Done"))
 		return
 	}
@@ -346,6 +360,7 @@ func (s *Service) fileUploadHandler(
 	if act {
 		w.Header().Set(SwarmActHistoryAddressHeader, historyReference.String())
 		w.Header().Add(AccessControlExposeHeaders, SwarmActHistoryAddressHeader)
+		exposeEncryptionForced(w)
 	}
 
 	jsonhttp.Created(w, bzzUploadResponse{
@@ -570,7 +585,14 @@ FETCH:
 	// unmarshal as mantaray first and possibly resolve the feed, otherwise
 	// go on normally.
 	if !feedDereferenced {
-		if l, err := s.manifestFeed(ctx, m); err == nil {
+		l, err := s.manifestFeed(ctx, m)
+		if errors.Is(err, feeds.ErrFeedTypeNotFound) {
+			logger.Debug("bzz download: unsupported feed type", "address", address, "error", err)
+			logger.Error(nil, "bzz download: unsupported feed type")
+			jsonhttp.NotFound(w, "unsupported feed type")
+			return
+		}
+		if err == nil {
 			// we have a feed manifest here
 			ch, cur, _, err := l.At(ctx, time.Now().Unix(), 0)
 			if err != nil {
@@ -740,6 +762,12 @@ func (s *Service) serveManifestEntry(
 	}
 	if mimeType, ok := mtdt[manifest.EntryMetadataContentTypeKey]; ok {
 		additionalHeaders[ContentTypeHeader] = []string{mimeType}
+		// Files uploaded in a collection with an unknown extension are stored
+		// with an empty type and served without one. Leave those for the
+		// browser to sniff: with nosniff it would not load or render them.
+		if mimeType == "" {
+			w.Header().Del(xContentTypeOptionsHeader)
+		}
 	}
 
 	s.downloadHandler(logger, w, r, manifestEntry.Reference(), additionalHeaders, etag, headersOnly, nil)
@@ -752,8 +780,10 @@ func (s *Service) downloadHandler(logger log.Logger, w http.ResponseWriter, r *h
 		RLevel                *redundancy.Level `map:"Swarm-Redundancy-Level" validate:"omitempty,rLevel"`
 		FallbackMode          *bool             `map:"Swarm-Redundancy-Fallback-Mode"`
 		ChunkRetrievalTimeout *string           `map:"Swarm-Chunk-Retrieval-Timeout"`
-		LookaheadBufferSize   *int              `map:"Swarm-Lookahead-Buffer-Size"`
-		Cache                 *bool             `map:"Swarm-Cache"`
+		// The buffer is allocated eagerly, so it must be bounded: 4 MiB is 8x
+		// the largest default (largeFileBufferSize).
+		LookaheadBufferSize *int  `map:"Swarm-Lookahead-Buffer-Size" validate:"omitempty,gte=0,lte=4194304"`
+		Cache               *bool `map:"Swarm-Cache"`
 	}{}
 
 	if response := s.mapStructure(r.Header, &headers); response != nil {
@@ -799,6 +829,8 @@ func (s *Service) downloadHandler(logger log.Logger, w http.ResponseWriter, r *h
 		}
 	}
 	if err != nil {
+		// wasp #440: no peer found is a 404 like a chunk nobody has; Bee
+		// v2.8.4 answers 503 for topology.ErrNotFound.
 		if errors.Is(err, storage.ErrNotFound) || errors.Is(err, topology.ErrNotFound) {
 			logger.Debug("api download: not found ", "address", reference, "error", err)
 			logger.Error(nil, err.Error())
@@ -836,7 +868,7 @@ func (s *Service) downloadHandler(logger log.Logger, w http.ResponseWriter, r *h
 
 	bufSize := lookaheadBufferSize(l)
 	if headers.LookaheadBufferSize != nil {
-		bufSize = *(headers.LookaheadBufferSize)
+		bufSize = *headers.LookaheadBufferSize
 	}
 	if bufSize > 0 {
 		http.ServeContent(w, r, "", time.Now(), langos.NewBufferedLangos(reader, bufSize))
@@ -894,7 +926,7 @@ func (s *Service) manifestFeed(
 	if e := meta[feedMetadataEntryType]; e != "" {
 		err := t.FromString(e)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("feed type %q: %w", e, err)
 		}
 	}
 	if len(owner) == 0 || len(topic) == 0 {

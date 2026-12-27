@@ -50,21 +50,41 @@ func TestClassification(t *testing.T) {
 		{"url error wrapping a dial failure", &url.Error{Op: "Post", Err: syscall.ECONNREFUSED}, true, ""},
 		{"wrapped dial failure", fmt.Errorf("dialing: %w", syscall.ECONNREFUSED), true, ""},
 
-		{"context canceled", context.Canceled, false,
-			"the caller gave up; re-issuing to another endpoint serves nobody"},
-		{"json-rpc error", jsonRPCError{"execution reverted"}, false,
-			"a revert is a correct answer; a second opinion would hide a real problem"},
+		{
+			"context canceled", context.Canceled, false,
+			"the caller gave up; re-issuing to another endpoint serves nobody",
+		},
+		{
+			"json-rpc error",
+			jsonRPCError{"execution reverted"},
+			false,
+			"a revert is a correct answer; a second opinion would hide a real problem",
+		},
 		{"http 500", rpc.HTTPError{StatusCode: 500}, true, "the transport failed, not the chain"},
 		{"http 503", rpc.HTTPError{StatusCode: 503}, true, ""},
-		{"http 429", rpc.HTTPError{StatusCode: 429}, true,
-			"rate limited here, so another endpoint is worth trying"},
-		{"http 400", rpc.HTTPError{StatusCode: 400}, false,
-			"we sent something wrong; every endpoint would say the same"},
-		{"http 401", rpc.HTTPError{StatusCode: 401}, false,
-			"an auth problem is configuration, not availability"},
-		{"plain error", errors.New("something went wrong"), false,
+		{
+			"http 429",
+			rpc.HTTPError{StatusCode: 429},
+			true,
+			"rate limited here, so another endpoint is worth trying",
+		},
+		{
+			"http 400",
+			rpc.HTTPError{StatusCode: 400},
+			false,
+			"we sent something wrong; every endpoint would say the same",
+		},
+		{
+			"http 401",
+			rpc.HTTPError{StatusCode: 401},
+			false,
+			"an auth problem is configuration, not availability",
+		},
+		{
+			"plain error", errors.New("something went wrong"), false,
 			"unrecognised errors are treated as answers, so an unknown case cannot " +
-				"silently strand the node moving between endpoints"},
+				"silently strand the node moving between endpoints",
+		},
 	}
 
 	for _, c := range cases {

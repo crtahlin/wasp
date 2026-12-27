@@ -4,12 +4,15 @@
 
 package node
 
-import "io"
+import (
+	"io"
+
+	"github.com/ethersphere/bee/v2/pkg/log"
+)
 
 var (
 	ValidatePublicAddress            = validatePublicAddress
 	UseEmbeddedSnapshot              = useEmbeddedSnapshot
-	ShallowReceiptToleranceFor       = shallowReceiptToleranceFor
 	EffectiveMaxDoubling             = effectiveMaxDoubling
 	SyncedWithinThreshold            = syncedWithinThreshold
 	RadiusWithoutWaiting             = radiusWithoutWaiting
@@ -19,6 +22,9 @@ var (
 	ValidatePostageStallShutdown     = validatePostageStallShutdown
 	PostageReadyForLottery           = postageReadyForLottery
 	WarnSingleEndpoint               = warnSingleEndpoint
+	IsChainEnabled                   = isChainEnabled
+	SnapshotSkipReason               = snapshotSkipReason
+	ChooseSnapshotSource             = chooseSnapshotSource
 )
 
 // NewTestBeeWithClosers builds a Bee with only the push-sync and retrieval
@@ -48,3 +54,14 @@ func (b *Bee) ShutdownClosersByName() map[string]io.Closer {
 // preserves can be tested. Getting it wrong turns an unset flag into a
 // saturation limit of zero, which stops the node connecting to anyone.
 var OptionalInt = optionalInt
+
+// NewTestBeeWithAPI builds a Bee with only what Shutdown needs and the API
+// server and service closers set, for exercising how Shutdown closes the API.
+func NewTestBeeWithAPI(apiServer, apiService io.Closer) *Bee {
+	return &Bee{
+		logger:           log.Noop,
+		ctxCancel:        func() {},
+		apiCloser:        apiServer,
+		apiServiceCloser: apiService,
+	}
+}

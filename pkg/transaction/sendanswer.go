@@ -59,7 +59,7 @@ func (k AnswerKind) String() string {
 	case AnswerUnreachable:
 		return "unreachable"
 	}
-	return "unknown"
+	return "unknown" //nolint:goconst // the literal reads better than a shared constant
 }
 
 // SendAnswer is one endpoint's answer to a sent transaction.

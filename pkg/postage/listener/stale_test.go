@@ -88,7 +88,8 @@ func startStale(t *testing.T, f listener.BlockHeightContractFilterer, logger log
 	synced := l.Listen(context.Background(), 0, quietUpdater{})
 	go func() {
 		select {
-		case <-synced:
+		case err := <-synced:
+			_ = err // only the end of the wait matters
 		case <-done:
 		}
 	}()
@@ -269,7 +270,8 @@ func TestStaleEndsStartupWaitOnlyForChain(t *testing.T) {
 
 			waitFor(t, "the batch store to go stale", l.(postage.SyncHealth).Stale)
 			select {
-			case <-synced:
+			case err := <-synced:
+				_ = err // only the end of the wait matters
 				if tc.snapshot {
 					t.Fatal("a stale snapshot load ended the wait")
 				}

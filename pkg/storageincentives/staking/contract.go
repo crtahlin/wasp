@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"math/big"
 	"sync"
+	"time"
 
 	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
@@ -20,6 +21,9 @@ import (
 	"github.com/ethersphere/bee/v2/pkg/transaction"
 	"github.com/ethersphere/bee/v2/pkg/util/abiutil"
 )
+
+// receiptWaitTimeout bounds each wait for a mined staking transaction.
+const receiptWaitTimeout = 120 * time.Second
 
 var (
 	MinimumStakeAmount = big.NewInt(100000000000000000)
@@ -321,6 +325,7 @@ func (c *contract) sendApproveTransaction(ctx context.Context, amount *big.Int) 
 		To:          &c.bzzTokenAddress,
 		Data:        callData,
 		GasPrice:    sctx.GetGasPrice(ctx),
+		FeePriority: sctx.GetFeePriority(ctx),
 		GasLimit:    max(sctx.GetGasLimit(ctx), c.gasLimit),
 		Value:       big.NewInt(0),
 		Description: approveDescription,
@@ -333,21 +338,13 @@ func (c *contract) sendApproveTransaction(ctx context.Context, amount *big.Int) 
 			err,
 			c.stakingContractABI.Errors,
 		)
+		var timeoutErr *transaction.ReceiptTimeoutError
+		if errors.As(err, &timeoutErr) {
+			err = transaction.NewApprovalTimeout()
+		}
 	}()
 
-	// A send whose outcome is unknown can still be mined; its receipt
-	// decides (#802).
-	txHash, err := c.transactionService.Send(ctx, request, transaction.DefaultTipBoostPercent)
-	receipt, err = c.transactionService.WaitForSentReceipt(ctx, txHash, err)
-	if err != nil {
-		return nil, err
-	}
-
-	if receipt.Status == 0 {
-		return nil, transaction.ErrTransactionReverted
-	}
-
-	return receipt, nil
+	return c.transactionService.SendAndWait(ctx, request, transaction.DefaultTipBoostPercent, receiptWaitTimeout)
 }
 
 func (c *contract) sendTransaction(ctx context.Context, callData []byte, desc string) (receipt *types.Receipt, err error) {
@@ -355,6 +352,7 @@ func (c *contract) sendTransaction(ctx context.Context, callData []byte, desc st
 		To:          &c.stakingContractAddress,
 		Data:        callData,
 		GasPrice:    sctx.GetGasPrice(ctx),
+		FeePriority: sctx.GetFeePriority(ctx),
 		GasLimit:    max(sctx.GetGasLimit(ctx), c.gasLimit),
 		Value:       big.NewInt(0),
 		Description: desc,
@@ -369,19 +367,7 @@ func (c *contract) sendTransaction(ctx context.Context, callData []byte, desc st
 		)
 	}()
 
-	// A send whose outcome is unknown can still be mined; its receipt
-	// decides (#802).
-	txHash, err := c.transactionService.Send(ctx, request, transaction.DefaultTipBoostPercent)
-	receipt, err = c.transactionService.WaitForSentReceipt(ctx, txHash, err)
-	if err != nil {
-		return nil, err
-	}
-
-	if receipt.Status == 0 {
-		return nil, transaction.ErrTransactionReverted
-	}
-
-	return receipt, nil
+	return c.transactionService.SendAndWait(ctx, request, transaction.DefaultTipBoostPercent, receiptWaitTimeout)
 }
 
 func (c *contract) sendManageStakeTransaction(ctx context.Context, stakedAmount *big.Int) (*types.Receipt, error) {

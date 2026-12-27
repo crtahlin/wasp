@@ -58,7 +58,7 @@ func chunkServerFailingWith(t *testing.T, err error) *http.Client {
 func TestChunkNotFoundStatus(t *testing.T) {
 	t.Parallel()
 
-	addr := swarm.MustParseHexAddress("aabbcc")
+	addr := swarm.MustParseHexAddress("aabbcc0000000000000000000000000000000000000000000000000000000000")
 
 	t.Run("peer walk depleted gives 404", func(t *testing.T) {
 		t.Parallel()

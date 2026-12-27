@@ -9,12 +9,13 @@ import (
 	"math/big"
 	"testing"
 
+	"github.com/ethereum/go-ethereum"
+
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethersphere/bee/v2/pkg/settlement/swap/chequebook"
 	chequestoremock "github.com/ethersphere/bee/v2/pkg/settlement/swap/chequestore/mock"
 	storemock "github.com/ethersphere/bee/v2/pkg/statestore/mock"
-	"github.com/ethersphere/bee/v2/pkg/transaction/backendmock"
 	transactionmock "github.com/ethersphere/bee/v2/pkg/transaction/mock"
 	"github.com/ethersphere/bee/v2/pkg/util/abiutil"
 	"github.com/ethersphere/go-sw3-abi/sw3abi"
@@ -36,25 +37,18 @@ func TestCashout(t *testing.T) {
 	cumulativePayout := big.NewInt(500)
 
 	cheque := &chequebook.SignedCheque{
-		Cheque: chequebook.Cheque{
-			Beneficiary:      common.HexToAddress("aaaa"),
-			CumulativePayout: cumulativePayout,
-			Chequebook:       chequebookAddress,
-		},
-		Signature: []byte{},
+		Beneficiary:      common.HexToAddress("aaaa"),
+		CumulativePayout: cumulativePayout,
+		Chequebook:       chequebookAddress,
+		Signature:        []byte{},
 	}
 
 	store := storemock.NewStateStore()
 	cashoutService := chequebook.NewCashoutService(
 		store,
-		backendmock.New(
-			backendmock.WithTransactionByHashFunc(func(ctx context.Context, hash common.Hash) (tx *types.Transaction, isPending bool, err error) {
-				if hash != txHash {
-					t.Fatalf("fetching wrong transaction. wanted %v, got %v", txHash, hash)
-				}
-				return nil, false, nil
-			}),
-			backendmock.WithTransactionReceiptFunc(func(ctx context.Context, hash common.Hash) (*types.Receipt, error) {
+		transactionmock.New(
+			transactionmock.WithABISend(&chequebookABI, txHash, chequebookAddress, big.NewInt(0), "cashChequeBeneficiary", recipientAddress, cheque.CumulativePayout, cheque.Signature),
+			transactionmock.WithTransactionReceiptFunc(func(ctx context.Context, hash common.Hash) (*types.Receipt, error) {
 				if hash != txHash {
 					t.Fatalf("fetching receipt for transaction. wanted %v, got %v", txHash, hash)
 				}
@@ -65,6 +59,7 @@ func TestCashout(t *testing.T) {
 				}
 
 				return &types.Receipt{
+					TxHash: txHash,
 					Status: types.ReceiptStatusSuccessful,
 					Logs: []*types.Log{
 						{
@@ -81,11 +76,8 @@ func TestCashout(t *testing.T) {
 				}, nil
 			}),
 		),
-		transactionmock.New(
-			transactionmock.WithABISend(&chequebookABI, txHash, chequebookAddress, big.NewInt(0), "cashChequeBeneficiary", recipientAddress, cheque.CumulativePayout, cheque.Signature),
-		),
 		chequestoremock.NewChequeStore(
-			chequestoremock.WithLastChequeFunc(func(c common.Address) (*chequebook.SignedCheque, error) {
+			chequestoremock.WithLastReceivedChequeFunc(func(c common.Address) (*chequebook.SignedCheque, error) {
 				if c != chequebookAddress {
 					t.Fatalf("using wrong chequebook. wanted %v, got %v", chequebookAddress, c)
 				}
@@ -137,25 +129,18 @@ func TestCashoutBounced(t *testing.T) {
 	cumulativePayout := big.NewInt(500)
 
 	cheque := &chequebook.SignedCheque{
-		Cheque: chequebook.Cheque{
-			Beneficiary:      common.HexToAddress("aaaa"),
-			CumulativePayout: cumulativePayout,
-			Chequebook:       chequebookAddress,
-		},
-		Signature: []byte{},
+		Beneficiary:      common.HexToAddress("aaaa"),
+		CumulativePayout: cumulativePayout,
+		Chequebook:       chequebookAddress,
+		Signature:        []byte{},
 	}
 
 	store := storemock.NewStateStore()
 	cashoutService := chequebook.NewCashoutService(
 		store,
-		backendmock.New(
-			backendmock.WithTransactionByHashFunc(func(ctx context.Context, hash common.Hash) (*types.Transaction, bool, error) {
-				if hash != txHash {
-					t.Fatalf("fetching wrong transaction. wanted %v, got %v", txHash, hash)
-				}
-				return nil, false, nil
-			}),
-			backendmock.WithTransactionReceiptFunc(func(ctx context.Context, hash common.Hash) (*types.Receipt, error) {
+		transactionmock.New(
+			transactionmock.WithABISend(&chequebookABI, txHash, chequebookAddress, big.NewInt(0), "cashChequeBeneficiary", recipientAddress, cheque.CumulativePayout, cheque.Signature),
+			transactionmock.WithTransactionReceiptFunc(func(ctx context.Context, hash common.Hash) (*types.Receipt, error) {
 				if hash != txHash {
 					t.Fatalf("fetching receipt for transaction. wanted %v, got %v", txHash, hash)
 				}
@@ -166,6 +151,7 @@ func TestCashoutBounced(t *testing.T) {
 				}
 
 				return &types.Receipt{
+					TxHash: txHash,
 					Status: types.ReceiptStatusSuccessful,
 					Logs: []*types.Log{
 						{
@@ -186,11 +172,8 @@ func TestCashoutBounced(t *testing.T) {
 				}, nil
 			}),
 		),
-		transactionmock.New(
-			transactionmock.WithABISend(&chequebookABI, txHash, chequebookAddress, big.NewInt(0), "cashChequeBeneficiary", recipientAddress, cheque.CumulativePayout, cheque.Signature),
-		),
 		chequestoremock.NewChequeStore(
-			chequestoremock.WithLastChequeFunc(func(c common.Address) (*chequebook.SignedCheque, error) {
+			chequestoremock.WithLastReceivedChequeFunc(func(c common.Address) (*chequebook.SignedCheque, error) {
 				if c != chequebookAddress {
 					t.Fatalf("using wrong chequebook. wanted %v, got %v", chequebookAddress, c)
 				}
@@ -243,39 +226,30 @@ func TestCashoutStatusReverted(t *testing.T) {
 	beneficiary := common.HexToAddress("aaaa")
 
 	cheque := &chequebook.SignedCheque{
-		Cheque: chequebook.Cheque{
-			Beneficiary:      beneficiary,
-			CumulativePayout: cumulativePayout,
-			Chequebook:       chequebookAddress,
-		},
-		Signature: []byte{},
+		Beneficiary:      beneficiary,
+		CumulativePayout: cumulativePayout,
+		Chequebook:       chequebookAddress,
+		Signature:        []byte{},
 	}
 
 	store := storemock.NewStateStore()
 	cashoutService := chequebook.NewCashoutService(
 		store,
-		backendmock.New(
-			backendmock.WithTransactionByHashFunc(func(ctx context.Context, hash common.Hash) (tx *types.Transaction, isPending bool, err error) {
-				if hash != txHash {
-					t.Fatalf("fetching wrong transaction. wanted %v, got %v", txHash, hash)
-				}
-				return nil, false, nil
-			}),
-			backendmock.WithTransactionReceiptFunc(func(ctx context.Context, hash common.Hash) (*types.Receipt, error) {
+		transactionmock.New(
+			transactionmock.WithABISend(&chequebookABI, txHash, chequebookAddress, big.NewInt(0), "cashChequeBeneficiary", recipientAddress, cheque.CumulativePayout, cheque.Signature),
+			transactionmock.WithABICall(&chequebookABI, chequebookAddress, onChainPaidOut.FillBytes(make([]byte, 32)), "paidOut", beneficiary),
+			transactionmock.WithTransactionReceiptFunc(func(ctx context.Context, hash common.Hash) (*types.Receipt, error) {
 				if hash != txHash {
 					t.Fatalf("fetching receipt for transaction. wanted %v, got %v", txHash, hash)
 				}
 				return &types.Receipt{
+					TxHash: txHash,
 					Status: types.ReceiptStatusFailed,
 				}, nil
 			}),
 		),
-		transactionmock.New(
-			transactionmock.WithABISend(&chequebookABI, txHash, chequebookAddress, big.NewInt(0), "cashChequeBeneficiary", recipientAddress, cheque.CumulativePayout, cheque.Signature),
-			transactionmock.WithABICall(&chequebookABI, chequebookAddress, onChainPaidOut.FillBytes(make([]byte, 32)), "paidOut", beneficiary),
-		),
 		chequestoremock.NewChequeStore(
-			chequestoremock.WithLastChequeFunc(func(c common.Address) (*chequebook.SignedCheque, error) {
+			chequestoremock.WithLastReceivedChequeFunc(func(c common.Address) (*chequebook.SignedCheque, error) {
 				if c != chequebookAddress {
 					t.Fatalf("using wrong chequebook. wanted %v, got %v", chequebookAddress, c)
 				}
@@ -317,30 +291,26 @@ func TestCashoutStatusPending(t *testing.T) {
 	cumulativePayout := big.NewInt(500)
 
 	cheque := &chequebook.SignedCheque{
-		Cheque: chequebook.Cheque{
-			Beneficiary:      common.HexToAddress("aaaa"),
-			CumulativePayout: cumulativePayout,
-			Chequebook:       chequebookAddress,
-		},
-		Signature: []byte{},
+		Beneficiary:      common.HexToAddress("aaaa"),
+		CumulativePayout: cumulativePayout,
+		Chequebook:       chequebookAddress,
+		Signature:        []byte{},
 	}
 
 	store := storemock.NewStateStore()
 	cashoutService := chequebook.NewCashoutService(
 		store,
-		backendmock.New(
-			backendmock.WithTransactionByHashFunc(func(ctx context.Context, hash common.Hash) (tx *types.Transaction, isPending bool, err error) {
-				if hash != txHash {
-					t.Fatalf("fetching wrong transaction. wanted %v, got %v", txHash, hash)
-				}
-				return nil, true, nil
-			}),
-		),
 		transactionmock.New(
 			transactionmock.WithABISend(&chequebookABI, txHash, chequebookAddress, big.NewInt(0), "cashChequeBeneficiary", recipientAddress, cheque.CumulativePayout, cheque.Signature),
+			transactionmock.WithTransactionReceiptFunc(func(_ context.Context, hash common.Hash) (*types.Receipt, error) {
+				if hash != txHash {
+					t.Fatalf("receipt for %v, want %v", hash, txHash)
+				}
+				return nil, ethereum.NotFound
+			}),
 		),
 		chequestoremock.NewChequeStore(
-			chequestoremock.WithLastChequeFunc(func(c common.Address) (*chequebook.SignedCheque, error) {
+			chequestoremock.WithLastReceivedChequeFunc(func(c common.Address) (*chequebook.SignedCheque, error) {
 				if c != chequebookAddress {
 					t.Fatalf("using wrong chequebook. wanted %v, got %v", chequebookAddress, c)
 				}

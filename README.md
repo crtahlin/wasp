@@ -136,6 +136,16 @@ Chain calls are off the cheque path.
 **Recovering stranded stake.** `GET` and `POST /stake/legacy` list and recover
 stake held in retired staking contracts. Recovery on startup is off by default.
 
+**Bee v2.8.5 base.** wasp carries Bee v2.8.4 and v2.8.5, with their security
+fixes and their changes in default behaviour: stricter push-sync receipts and
+loop protection, no outbound dials to private addresses unless
+`allow-private-cidrs` is set, 403 for cross-site write requests, epoch feeds
+removed, and receipt waits of 120 s for postage and staking calls. A 504 from
+`POST /stamps` or `POST /stake` does not mean the operation failed: the
+transaction can still be mined, so check before trying again, or a second
+batch or deposit can follow. The full list is in the
+[sync notes](docs/experiments/upstream-sync-v2.8.5/notes.md).
+
 **Identity.** The libp2p user agent leads with `wasp/<version>` and keeps
 `bee/<upstream base>`, so a crawler reads a wasp node as its own client. Version
 numbers are this fork's own line and `bee version` reports both.

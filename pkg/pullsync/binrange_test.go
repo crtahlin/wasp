@@ -135,7 +135,8 @@ func TestBinRefusedBeforeRegistration(t *testing.T) {
 		case <-time.After(waitDeadline):
 		}
 		_ = valid.Reset()
-		<-done
+		err := <-done
+		_ = err // only the end of the wait matters
 	})
 }
 

@@ -353,8 +353,11 @@ func TestCreateBatchAfterRefusedApproveMined(t *testing.T) {
 
 // TestCreateBatchApproveNeverMined asserts the end of the wait: the
 // approve's send fails and the approve gets no receipt, so CreateBatch
-// returns when the caller's context ends, with the send error, sends no
-// createBatch, and logs the approve's hash at warning level.
+// returns when the caller's context ends, sends no createBatch, and logs
+// the approve's hash at warning level. Since Bee v2.8.5 the error is the
+// approval timeout, which the API answers with 504 and without the
+// approve's hash, as sending the approve again completes nothing; the
+// hash is in the warning.
 func TestCreateBatchApproveNeverMined(t *testing.T) {
 	f := newChainFixture()
 	f.approveSendErr = http429
@@ -362,9 +365,8 @@ func TestCreateBatchApproveNeverMined(t *testing.T) {
 	c, _ := f.contract(t)
 
 	_, err := createBatchWithin(c, 300*time.Millisecond)
-	var httpErr rpc.HTTPError
-	if !errors.As(err, &httpErr) || !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("CreateBatch: %v, want the send error and the end of the wait", err)
+	if !errors.Is(err, transaction.ErrApprovalTimeout) {
+		t.Fatalf("CreateBatch: %v, want the approval timeout at the end of the wait", err)
 	}
 	if n := f.distinctSentTo(f.postageStamp); n != 0 {
 		t.Fatalf("%d createBatch transactions sent without a mined approve, want 0", n)

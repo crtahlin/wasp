@@ -1102,7 +1102,8 @@ func TestWaitCoversEarlyReveal(t *testing.T) {
 		go func() { waited <- f.revealer.Wait(context.Background()) }()
 		synctest.Wait()
 		select {
-		case <-waited:
+		case err := <-waited:
+			_ = err // only the end of the wait matters
 			t.Fatal("the stop did not wait for the early reveal")
 		default:
 		}

@@ -50,7 +50,7 @@ func newStatsCollector(store *Store) *statsCollector {
 				"Pebble starts compacting at L0CompactionThreshold and blocks writes at "+
 				"L0StopWritesThreshold. A level-0 count pinned at the stop threshold is a "+
 				"stalled node, the Pebble equivalent of goleveldb's write_paused.",
-			[]string{"level"}, nil),
+			[]string{"level"}, nil), //nolint:goconst // the literal reads better than a shared constant
 		levelSize: prometheus.NewDesc(fq("level_size_bytes"),
 			"Total size of SST files at each level, in bytes.",
 			[]string{"level"}, nil),

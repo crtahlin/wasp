@@ -87,6 +87,7 @@ func (c *erc20Service) Transfer(ctx context.Context, address common.Address, val
 		To:                   &c.address,
 		Data:                 callData,
 		GasPrice:             sctx.GetGasPrice(ctx),
+		FeePriority:          sctx.GetFeePriority(ctx),
 		MinEstimatedGasLimit: TransferGasLimitFloor,
 		// When estimation fails, gas-limit-fallback, as in Bee v2.8.3.
 		FallbackOnEstimateError: true,

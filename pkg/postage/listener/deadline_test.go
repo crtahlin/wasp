@@ -78,7 +78,8 @@ func runHanging(t *testing.T, h *hangingFilterer) {
 	synced := l.Listen(context.Background(), 0, quietUpdater{})
 	go func() {
 		select {
-		case <-synced:
+		case err := <-synced:
+			_ = err
 		case <-done:
 		}
 	}()

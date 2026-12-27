@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"time"
 
 	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
@@ -20,6 +21,9 @@ import (
 	"github.com/ethersphere/bee/v2/pkg/util/abiutil"
 	"github.com/ethersphere/go-sw3-abi/sw3abi"
 )
+
+// receiptWaitTimeout bounds each wait for a mined postage transaction.
+const receiptWaitTimeout = 120 * time.Second
 
 var (
 	BucketDepth = uint8(16)
@@ -166,6 +170,7 @@ func (c *postageContract) sendApproveTransaction(ctx context.Context, amount *bi
 		To:          &c.bzzTokenAddress,
 		Data:        callData,
 		GasPrice:    sctx.GetGasPrice(ctx),
+		FeePriority: sctx.GetFeePriority(ctx),
 		GasLimit:    max(sctx.GetGasLimit(ctx), c.gasLimit),
 		Value:       big.NewInt(0),
 		Description: approveDescription,
@@ -178,31 +183,30 @@ func (c *postageContract) sendApproveTransaction(ctx context.Context, amount *bi
 			err,
 			c.postageStampContractABI.Errors,
 		)
+		var timeoutErr *transaction.ReceiptTimeoutError
+		if errors.As(err, &timeoutErr) {
+			err = transaction.NewApprovalTimeout()
+		}
 	}()
 
-	// A send whose outcome is unknown can still be mined; its receipt
-	// decides (#802).
-	txHash, err := c.transactionService.Send(ctx, request, transaction.DefaultTipBoostPercent)
-	receipt, err = c.transactionService.WaitForSentReceipt(ctx, txHash, err)
-	if err != nil {
-		return nil, err
-	}
-
-	if receipt.Status == 0 {
-		return nil, transaction.ErrTransactionReverted
-	}
-
-	return receipt, nil
+	// SendAndWait lets the receipt decide after a send whose outcome is
+	// unknown (#802), as the former Send and WaitForSentReceipt did.
+	return c.transactionService.SendAndWait(ctx, request, transaction.DefaultTipBoostPercent, receiptWaitTimeout)
 }
 
 func (c *postageContract) sendTransaction(ctx context.Context, callData []byte, desc string) (receipt *types.Receipt, err error) {
+	// The gas cost of postage stamp contract calls changes with the block
+	// number (batch expiry, batch tree insertion), so an estimate can be
+	// short by 200k or more one block later. The floor covers that.
 	request := &transaction.TxRequest{
-		To:          &c.postageStampContractAddress,
-		Data:        callData,
-		GasPrice:    sctx.GetGasPrice(ctx),
-		GasLimit:    max(sctx.GetGasLimit(ctx), c.gasLimit),
-		Value:       big.NewInt(0),
-		Description: desc,
+		To:                   &c.postageStampContractAddress,
+		Data:                 callData,
+		GasPrice:             sctx.GetGasPrice(ctx),
+		GasLimit:             max(sctx.GetGasLimit(ctx), c.gasLimit),
+		FeePriority:          sctx.GetFeePriority(ctx),
+		MinEstimatedGasLimit: transaction.DefaultGasLimit,
+		Value:                big.NewInt(0),
+		Description:          desc,
 	}
 
 	defer func() {
@@ -214,19 +218,9 @@ func (c *postageContract) sendTransaction(ctx context.Context, callData []byte, 
 		)
 	}()
 
-	// A send whose outcome is unknown can still be mined; its receipt
-	// decides (#802).
-	txHash, err := c.transactionService.Send(ctx, request, transaction.DefaultTipBoostPercent)
-	receipt, err = c.transactionService.WaitForSentReceipt(ctx, txHash, err)
-	if err != nil {
-		return nil, err
-	}
-
-	if receipt.Status == 0 {
-		return nil, transaction.ErrTransactionReverted
-	}
-
-	return receipt, nil
+	// SendAndWait lets the receipt decide after a send whose outcome is
+	// unknown (#802), as the former Send and WaitForSentReceipt did.
+	return c.transactionService.SendAndWait(ctx, request, transaction.DefaultTipBoostPercent, receiptWaitTimeout)
 }
 
 func (c *postageContract) sendCreateBatchTransaction(ctx context.Context, owner common.Address, initialBalance *big.Int, depth uint8, nonce common.Hash, immutable bool) (*types.Receipt, error) {

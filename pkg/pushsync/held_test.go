@@ -62,7 +62,7 @@ func TestHeldChunkNoReceipt(t *testing.T) {
 	psStorer := pushsync.New(storerNode, 1, blockHash.Bytes(), streamtest.NewRecorderDisconnecter(streamtest.New()), storer,
 		func() (uint8, error) { return 0, nil }, mock.NewTopologyDriver(mock.WithClosestPeerErr(topology.ErrWantSelf)), true,
 		func(swarm.Chunk) {}, func(*soc.SOC) {}, unknownBatch, log.Noop, storerAccounting,
-		pricermock.NewMockService(defaultPrices.price, defaultPrices.peerPrice), defaultSigner(chunk), nil, stabilmock.NewSubscriber(true), 0, 0)
+		pricermock.NewMockService(defaultPrices.price, defaultPrices.peerPrice), defaultSigner(chunk), nil, stabilmock.NewSubscriber(true), 0)
 	t.Cleanup(func() { psStorer.Close() })
 	holder := &pushHolder{}
 	psStorer.SetChunkHolder(holder)

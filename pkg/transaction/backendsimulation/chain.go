@@ -241,7 +241,7 @@ func (c *Chain) add(endpoint string, tx *types.Transaction) error {
 		return RPCError{"invalid sender"}
 	}
 	if _, ok := c.pool[tx.Hash()]; ok {
-		return RPCError{"already known"}
+		return RPCError{"already known"} //nolint:goconst // the literal reads better than a shared constant
 	}
 	if _, ok := c.mined[tx.Hash()]; ok {
 		return RPCError{"already known"}
@@ -378,6 +378,11 @@ func (e *chainEndpoint) BalanceAt(_ context.Context, a common.Address, _ *big.In
 		}
 	}
 	return new(big.Int).Lsh(big.NewInt(1), 128), nil
+}
+
+// SuggestFeeHistory is not simulated; fee priority falls back to an error.
+func (e *chainEndpoint) SuggestFeeHistory(context.Context, int) (*big.Int, *big.Int, error) {
+	return nil, nil, errors.New("fee history not simulated")
 }
 
 func (e *chainEndpoint) SuggestedFeeAndTip(_ context.Context, gasPrice *big.Int, boost int) (*big.Int, *big.Int, error) {

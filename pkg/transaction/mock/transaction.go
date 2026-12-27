@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"time"
 
 	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
@@ -32,6 +33,7 @@ type transactionServiceMock struct {
 	isLottery            func(txHash common.Hash) bool
 	cancelForReveal      func(ctx context.Context, txHash common.Hash, round uint64) (common.Hash, error)
 	cancelLateLottery    func(ctx context.Context, txHash common.Hash, round uint64, phase string) (common.Hash, error)
+	transactionReceipt   func(ctx context.Context, txHash common.Hash) (*types.Receipt, error)
 	storedTransaction    func(txHash common.Hash) (*transaction.StoredTransaction, error)
 	cancelTransaction    func(ctx context.Context, originalTxHash common.Hash) (common.Hash, error)
 	transactionFee       func(ctx context.Context, txHash common.Hash) (*big.Int, error)
@@ -108,11 +110,58 @@ func (m *transactionServiceMock) Send(ctx context.Context, request *transaction.
 	return common.Hash{}, errors.New("not implemented")
 }
 
+// SendAndWait composes the configured Send and WaitForReceipt functions,
+// with the service's rule for a send whose outcome is unknown (#802): the
+// receipt decides, through WaitForSentReceipt. A positive timeout limits
+// only the wait for the receipt. Zero waits until the receipt arrives or
+// ctx is cancelled.
+func (m *transactionServiceMock) SendAndWait(ctx context.Context, request *transaction.TxRequest, boostPercent int, timeout time.Duration) (*types.Receipt, error) {
+	txHash, sendErr := m.Send(ctx, request, boostPercent)
+	if sendErr != nil && !transaction.SendOutcomeUnknown(txHash, sendErr) {
+		return nil, sendErr
+	}
+
+	waitCtx := ctx
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		waitCtx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	receipt, err := m.WaitForSentReceipt(waitCtx, txHash, sendErr)
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil, transaction.NewReceiptTimeout(txHash)
+		}
+		return nil, err
+	}
+
+	if receipt.Status != types.ReceiptStatusSuccessful {
+		return nil, transaction.ErrTransactionReverted
+	}
+
+	return receipt, nil
+}
+
 func (m *transactionServiceMock) WaitForReceipt(ctx context.Context, txHash common.Hash) (receipt *types.Receipt, err error) {
 	if m.waitForReceipt != nil {
 		return m.waitForReceipt(ctx, txHash)
 	}
-	return nil, errors.New("not implemented")
+	if m.watchSentTransaction == nil {
+		return nil, errors.New("not implemented")
+	}
+
+	receiptC, errC, err := m.WatchSentTransaction(txHash)
+	if err != nil {
+		return nil, err
+	}
+	select {
+	case receipt := <-receiptC:
+		return &receipt, nil
+	case err := <-errC:
+		return nil, err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // WaitForSentReceipt applies transaction.WaitForSentReceipt to the mock's
@@ -211,6 +260,13 @@ func (m *transactionServiceMock) CancelLateLottery(ctx context.Context, txHash c
 	return common.Hash{}, errors.New("not implemented")
 }
 
+func (m *transactionServiceMock) TransactionReceipt(ctx context.Context, txHash common.Hash) (*types.Receipt, error) {
+	if m.transactionReceipt != nil {
+		return m.transactionReceipt(ctx, txHash)
+	}
+	return nil, errors.New("not implemented")
+}
+
 func (m *transactionServiceMock) StoredTransaction(txHash common.Hash) (*transaction.StoredTransaction, error) {
 	if m.storedTransaction != nil {
 		return m.storedTransaction(txHash)
@@ -259,6 +315,12 @@ func WithSendFunc(f func(context.Context, *transaction.TxRequest, int) (txHash c
 func WithWaitForReceiptFunc(f func(ctx context.Context, txHash common.Hash) (receipt *types.Receipt, err error)) Option {
 	return optionFunc(func(s *transactionServiceMock) {
 		s.waitForReceipt = f
+	})
+}
+
+func WithWatchSentTransactionFunc(f func(txHash common.Hash) (chan types.Receipt, chan error, error)) Option {
+	return optionFunc(func(s *transactionServiceMock) {
+		s.watchSentTransaction = f
 	})
 }
 
@@ -327,6 +389,12 @@ func WithCancelForRevealFunc(f func(ctx context.Context, txHash common.Hash, rou
 func WithCancelLateLotteryFunc(f func(ctx context.Context, txHash common.Hash, round uint64, phase string) (common.Hash, error)) Option {
 	return optionFunc(func(s *transactionServiceMock) {
 		s.cancelLateLottery = f
+	})
+}
+
+func WithTransactionReceiptFunc(f func(ctx context.Context, txHash common.Hash) (*types.Receipt, error)) Option {
+	return optionFunc(func(s *transactionServiceMock) {
+		s.transactionReceipt = f
 	})
 }
 

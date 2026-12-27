@@ -32,6 +32,7 @@ import (
 	"github.com/ethersphere/bee/v2/pkg/accounting"
 	"github.com/ethersphere/bee/v2/pkg/addressbook"
 	"github.com/ethersphere/bee/v2/pkg/api"
+	"github.com/ethersphere/bee/v2/pkg/bps"
 	"github.com/ethersphere/bee/v2/pkg/chaincheck"
 	"github.com/ethersphere/bee/v2/pkg/chainprofile"
 	"github.com/ethersphere/bee/v2/pkg/config"
@@ -102,6 +103,7 @@ type Bee struct {
 	ctxCancel                context.CancelFunc
 	apiCloser                io.Closer
 	apiServer                *http.Server
+	apiServiceCloser         io.Closer
 	resolverCloser           io.Closer
 	errorLogWriter           io.Writer
 	tracerCloser             io.Closer
@@ -116,6 +118,7 @@ type Bee struct {
 	pullSyncCloser           io.Closer
 	pssCloser                io.Closer
 	gsocCloser               io.Closer
+	bpsCloser                io.Closer
 	transactionMonitorCloser io.Closer
 	transactionCloser        io.Closer
 	listenerCloser           io.Closer
@@ -153,6 +156,23 @@ type revealGuard interface {
 	// is pending.
 	WaitBudget() time.Duration
 	io.Closer
+}
+
+// NodeMode represents the operational mode of a Bee node as configured by the operator.
+type NodeMode string
+
+const (
+	FullMode       NodeMode = "full"
+	LightMode      NodeMode = "light"
+	UltraLightMode NodeMode = "ultra-light"
+)
+
+func (m NodeMode) IsValid() bool {
+	switch m {
+	case FullMode, LightMode, UltraLightMode:
+		return true
+	}
+	return false
 }
 
 type Options struct {
@@ -304,6 +324,23 @@ type Options struct {
 	ReserveWakeUpDuration           time.Duration
 	ReserveBatchSweepInterval       time.Duration
 	WhitelistedWithdrawalAddress    []string
+	// NodeMode is node-mode (Bee v2.8.4, #5596): empty when the option is
+	// not set, and then FullNodeMode and the chain endpoints decide as
+	// before. With it set, FullNodeMode is NodeMode == FullMode and an
+	// ultra-light node runs without the chain backend.
+	NodeMode NodeMode
+	// BpsBroker enables the bps broker (Bee v2.8.4, #5626); full nodes only.
+	BpsBroker bool
+	// PostageSnapshotFile replaces the embedded postage snapshot (Bee
+	// v2.8.4, #5629).
+	PostageSnapshotFile string
+	// FeeHistoryBlockCount is the eth_feeHistory block count of the fee
+	// priority pricing (Bee v2.8.4, #5695); 0 uses the default.
+	FeeHistoryBlockCount uint64
+	// TransactionFeePriorityMin and TransactionFeePriorityMax bound the
+	// Fee-Priority header of API transactions (Bee v2.8.4, #5695).
+	TransactionFeePriorityMin string
+	TransactionFeePriorityMax string
 }
 
 const (
@@ -326,20 +363,6 @@ const (
 	cacheMinEvictCount           = 10_000
 	maxAllowedDoubling           = 1
 )
-
-// shallowReceiptToleranceFor returns how many proximity orders shallower than the
-// storage radius a push-sync receipt may be and still be accepted, given the
-// network's maximum doubling and this node's own capacity doubling. It is computed
-// in signed arithmetic and clamped at zero so that raising the doubling cap can
-// never make the difference negative and wrap it to a large uint8, which would
-// silently disable the shallow-receipt check. See issue #62.
-func shallowReceiptToleranceFor(maxAllowedDoubling, capacityDoubling int) uint8 {
-	t := maxAllowedDoubling - capacityDoubling
-	if t < 0 {
-		return 0
-	}
-	return uint8(t)
-}
 
 // effectiveMaxDoubling clamps the configured maximum doubling to the compiled-in
 // floor and validates the requested reserve capacity doubling against it. The
@@ -636,15 +659,20 @@ func NewBee(
 		}
 	}(b)
 
+	if !o.FullNodeMode && o.BpsBroker {
+		return nil, fmt.Errorf("bps broker is only allowed for full nodes")
+	}
+
 	if !o.FullNodeMode && o.ReserveCapacityDoubling != 0 {
 		return nil, fmt.Errorf("reserve capacity doubling is only allowed for full nodes")
 	}
 
-	maxDoubling, err := effectiveMaxDoubling(o.ReserveCapacityDoubling, o.MaxReserveCapacityDoubling)
-	if err != nil {
+	// The shallow-receipt tolerance this maximum also set is gone with Bee
+	// v2.8.4's strict receipts (#5390); the check of the requested doubling
+	// stays.
+	if _, err := effectiveMaxDoubling(o.ReserveCapacityDoubling, o.MaxReserveCapacityDoubling); err != nil {
 		return nil, err
 	}
-	shallowReceiptTolerance := shallowReceiptToleranceFor(maxDoubling, o.ReserveCapacityDoubling)
 
 	// reserve-capacity sets the base the doubling multiplies; unset keeps the
 	// default constant so an upgrading node is unchanged (#283).
@@ -735,6 +763,13 @@ func NewBee(
 	if err != nil {
 		return nil, fmt.Errorf("batchstore: exists: %w", err)
 	}
+	// The batch service resets the store after a dirty shutdown, so a snapshot
+	// applies then just as it does on a resync.
+	dirtyShutdown, err := batchservice.DirtyShutdown(stateStore)
+	if err != nil {
+		return nil, fmt.Errorf("batchstore: dirty shutdown: %w", err)
+	}
+	rebuildBatchStore := o.Resync || dirtyShutdown
 
 	addressbook := addressbook.New(stateStore)
 
@@ -776,8 +811,10 @@ func NewBee(
 		return nil, errors.New("swap is enabled but the chain backend is not; provide --blockchain-rpc-endpoint or disable swap")
 	}
 
-	if o.ChequebookVerification && (!o.FullNodeMode || !o.ChequebookEnable || !chainEnabled) {
-		return nil, fmt.Errorf("chequebook-verification requires full-node mode, chequebook-enable, and an enabled chain backend (full_node=%t, chequebook_enable=%t, chain_enabled=%t)", o.FullNodeMode, o.ChequebookEnable, chainEnabled)
+	// The verifier checks peers' chequebooks over the chain backend; it does
+	// not use this node's own chequebook.
+	if o.ChequebookVerification && (!o.FullNodeMode || !chainEnabled) {
+		return nil, fmt.Errorf("chequebook-verification requires full-node mode and an enabled chain backend (full_node=%t, chain_enabled=%t)", o.FullNodeMode, chainEnabled)
 	}
 
 	var batchStore postage.Storer = new(postage.NoOpBatchStore)
@@ -795,6 +832,24 @@ func NewBee(
 		if err != nil {
 			return nil, fmt.Errorf("batchstore: %w", err)
 		}
+	}
+
+	minFeePriority, err := transaction.ParseFeePriority(o.TransactionFeePriorityMin)
+	if err != nil {
+		return nil, fmt.Errorf("transaction fee priority min: %w", err)
+	}
+	maxFeePriority, err := transaction.ParseFeePriority(o.TransactionFeePriorityMax)
+	if err != nil {
+		return nil, fmt.Errorf("transaction fee priority max: %w", err)
+	}
+	if minFeePriority == 0 {
+		minFeePriority = transaction.FeePriorityLow
+	}
+	if maxFeePriority == 0 {
+		maxFeePriority = transaction.FeePriorityAggressive
+	}
+	if minFeePriority > maxFeePriority {
+		return nil, fmt.Errorf("transaction fee priority min %q is above max %q", transaction.FeePriorityName(minFeePriority), transaction.FeePriorityName(maxFeePriority))
 	}
 
 	chainBackend, overlayEthAddress, chainID, transactionMonitor, transactionService, chainRefusal, err := InitChain(
@@ -819,6 +874,7 @@ func NewBee(
 			Keepalive:   o.BlockchainRpcKeepalive,
 		},
 		o.BlockSyncInterval,
+		o.FeeHistoryBlockCount,
 		transaction.WithResetNonceFloor(o.TransactionResetNonceFloor),
 	)
 	if errors.Is(err, ErrWrongNetwork) || chainRefusal != nil {
@@ -1012,10 +1068,13 @@ func NewBee(
 		return nil, pending
 	}
 
-	beeNodeMode := api.LightMode
-	if o.FullNodeMode {
+	var beeNodeMode api.BeeNodeMode
+	switch {
+	case o.FullNodeMode:
 		beeNodeMode = api.FullMode
-	} else if !chainEnabled {
+	case chainEnabled:
+		beeNodeMode = api.LightMode
+	default:
 		beeNodeMode = api.UltraLightMode
 	}
 
@@ -1068,6 +1127,8 @@ func NewBee(
 		)
 
 		apiService.Mount()
+		apiService.SetMinFeePriority(minFeePriority)
+		apiService.SetMaxFeePriority(maxFeePriority)
 		apiService.SetProbe(probe)
 		apiService.SetIsWarmingUp(true)
 		apiService.SetSwarmAddress(&swarmAddress)
@@ -1182,6 +1243,7 @@ func NewBee(
 				chequebookFactory,
 				o.SwapInitialDeposit,
 				erc20Service,
+				o.BlockTime,
 			)
 			if err != nil {
 				return nil, fmt.Errorf("init chequebook service: %w", err)
@@ -1190,7 +1252,6 @@ func NewBee(
 
 		chequeStore, cashoutService = initChequeStoreCashout(
 			stateStore,
-			chainBackend,
 			chequebookFactory,
 			chainID,
 			overlayEthAddress,
@@ -1505,11 +1566,29 @@ func NewBee(
 	)
 
 	var batchSnapshot *batchservice.Snapshot
-	if useEmbeddedSnapshot(o.SkipPostageSnapshot, batchStoreExists, o.Resync, networkID, beeNodeMode) {
-		batchSnapshot, err = snapshot.New(ctx, logger, archive.Getter{}, b.syncingStopped, postageStampContractAddress, postageStampContractABI, blockTime, o.PostageConfirmationDepth, postageSyncingStallingTimeout, postageSyncingBackoffTimeout, postageSyncStart)
-		if err != nil {
-			// A corrupt snapshot is not fatal: rebuild from the chain instead.
+	snapshotSource, skipReason := chooseSnapshotSource(o.PostageSnapshotFile, o.SkipPostageSnapshot, batchStoreExists, rebuildBatchStore, networkID, beeNodeMode)
+	if skipReason != "" {
+		logger.Warning("postage snapshot file will not be used", "path", o.PostageSnapshotFile, "reason", skipReason)
+	}
+	if snapshotSource != nil {
+		snap, info, err := snapshot.Load(logger, snapshotSource, snapshot.Config{
+			Contract:        postageStampContractAddress,
+			ABI:             postageStampContractABI,
+			StartBlock:      postageSyncStart,
+			BlockTime:       o.BlockTime,
+			StallingTimeout: postageSyncingStallingTimeout,
+			BackoffTimeout:  postageSyncingBackoffTimeout,
+		})
+		switch {
+		case err != nil && o.PostageSnapshotFile != "":
+			// The operator asked for this file explicitly, so do not start without it.
+			return nil, fmt.Errorf("postage snapshot file %q: %w", o.PostageSnapshotFile, err)
+		case err != nil:
+			// A corrupt embedded snapshot is not fatal: rebuild from the chain instead.
 			logger.Error(err, "postage snapshot unavailable, syncing from chain instead")
+		default:
+			batchSnapshot = snap
+			logger.Info("using postage snapshot", "source", snapshotSource.Name(), "path", o.PostageSnapshotFile, "log_count", info.LogCount, "max_block", info.MaxBlock)
 		}
 	}
 
@@ -1517,6 +1596,11 @@ func NewBee(
 	batchSvc, snapshotLoaded, err = batchservice.New(ctx, stateStore, batchStore, logger, eventListener, overlayEthAddress.Bytes(), post, sha3.New256, batchSnapshot, o.Resync)
 	if err != nil {
 		return nil, fmt.Errorf("init batch service: %w", err)
+	}
+	if batchSnapshot != nil && o.PostageSnapshotFile != "" && !snapshotLoaded {
+		// The replay failed and the batch service fell back to the chain, but the
+		// operator asked for this file explicitly, so do not start without it.
+		return nil, fmt.Errorf("postage snapshot file %q: replay failed", o.PostageSnapshotFile)
 	}
 	chainInfo.setSnapshotUsed(snapshotLoaded)
 	if snapshotLoaded {
@@ -1555,7 +1639,7 @@ func NewBee(
 				blockHeight uint64
 				blockErr    error
 			)
-			for i := 0; i < startupBlockHeightChecks; i++ {
+			for range startupBlockHeightChecks {
 				blockHeight, blockErr = chainBackend.BlockNumber(ctx)
 				if blockErr != nil || blockHeight >= cs.Block {
 					break
@@ -1724,6 +1808,14 @@ func NewBee(
 	b.pssCloser = pssService
 	b.gsocCloser = gsocService
 
+	bpsService := bps.New(p2ps, p2ps, o.BpsBroker, logger, bps.DefaultOptions)
+	b.bpsCloser = bpsService
+	if o.BpsBroker {
+		if err = p2ps.AddProtocol(bpsService.Protocol()); err != nil {
+			return nil, fmt.Errorf("bps protocol: %w", err)
+		}
+	}
+
 	validStamp := postage.ValidStamp(batchStore)
 
 	// metrics exposed on the status protocol
@@ -1784,7 +1876,7 @@ func NewBee(
 		}
 	}
 
-	pushSyncProtocol := pushsync.New(swarmAddress, networkID, nonce, p2ps, localStore, waitNetworkRFunc, kad, o.FullNodeMode && !o.BootnodeMode, pssService.TryUnwrap, gsocService.Handle, validStamp, logger, acc, pricer, signer, tracer, detector, shallowReceiptTolerance, uint8(o.ReserveCapacityDoubling))
+	pushSyncProtocol := pushsync.New(swarmAddress, networkID, nonce, p2ps, localStore, waitNetworkRFunc, kad, o.FullNodeMode && !o.BootnodeMode, pssService.TryUnwrap, gsocService.Handle, validStamp, logger, acc, pricer, signer, tracer, detector, uint8(o.ReserveCapacityDoubling))
 	pushSyncProtocol.SetRepeatFastPath(repeatFastPathBatches(o.PushsyncRepeatFastPath, batchStore))
 	pushSyncProtocol.SetWidenOnWantSelf(o.PushsyncWidenOnWantSelf)
 	pushSyncProtocol.SetWaitOnOverdraft(o.PushsyncWaitOnOverdraft)
@@ -2082,6 +2174,7 @@ func NewBee(
 		Resolver:        multiResolver,
 		Pss:             pssService,
 		Gsoc:            gsocService,
+		Bps:             bpsService,
 		FeedFactory:     feedFactory,
 		Post:            post,
 		AccessControl:   accesscontrol,
@@ -2105,6 +2198,7 @@ func NewBee(
 	if o.APIAddr != "" {
 		// register metrics from components
 		apiService.MustRegisterMetrics(p2ps.Metrics()...)
+		apiService.MustRegisterMetrics(bpsService.Metrics()...)
 		apiService.MustRegisterMetrics(pingPong.Metrics()...)
 		apiService.MustRegisterMetrics(acc.Metrics()...)
 		apiService.MustRegisterMetrics(localStore.Metrics()...)
@@ -2132,6 +2226,7 @@ func NewBee(
 		apiService.MustRegisterMetrics(retrieval.Metrics()...)
 		apiService.MustRegisterMetrics(lightNodes.Metrics()...)
 		apiService.MustRegisterMetrics(hive.Metrics()...)
+		apiService.MustRegisterMetrics(feedFactory.(metrics.Collector).Metrics()...)
 
 		if bs, ok := batchStore.(metrics.Collector); ok {
 			apiService.MustRegisterMetrics(bs.Metrics()...)
@@ -2163,11 +2258,17 @@ func NewBee(
 		if chequeStoreMetrics, ok := chequeStore.(metrics.Collector); ok {
 			apiService.MustRegisterMetrics(chequeStoreMetrics.Metrics()...)
 		}
+		if c, ok := chequebookService.(metrics.Collector); ok {
+			apiService.MustRegisterMetrics(c.Metrics()...)
+		}
 
 		apiService.Configure(signer, tracer, api.Options{
 			CORSAllowedOrigins: o.CORSAllowedOrigins,
 			WsPingPeriod:       60 * time.Second,
 		}, extraOpts, chainID, erc20Service)
+		// Close needs what Configure sets up, so the service is only closed
+		// on shutdown once it has been configured.
+		b.apiServiceCloser = apiService
 
 		apiService.EnableFullAPI()
 
@@ -2213,6 +2314,7 @@ func (b *Bee) shutdownClosers() []namedCloser {
 	closers := []namedCloser{
 		{b.pssCloser, "pss"},
 		{b.gsocCloser, "gsoc"},
+		{b.bpsCloser, "bps"},
 		{b.pusherCloser, "pusher"},
 		{b.pullerCloser, "puller"},
 		{b.accountingCloser, "accounting"},
@@ -2373,6 +2475,10 @@ func (b *Bee) Shutdown(ctx context.Context) error {
 		},
 		api: func() {
 			tryClose(b.apiCloser, "api")
+			// Closing the server leaves hijacked websocket connections
+			// open; closing the service tells their handlers to send a
+			// close frame and return (Bee v2.8.4, #5671).
+			tryClose(b.apiServiceCloser, "api service")
 
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
@@ -2459,6 +2565,12 @@ func (b *Bee) Shutdown(ctx context.Context) error {
 var ErrShutdownInProgress = errors.New("shutdown in progress")
 
 func isChainEnabled(o *Options, swapEndpoints []string, logger log.Logger) bool {
+	if o.NodeMode == UltraLightMode {
+		// node-mode: ultra-light runs without the chain backend whatever
+		// endpoints are configured (Bee v2.8.4, #5596)
+		logger.Info("chain backend disabled - starting in ultra-light mode", "node_mode", o.NodeMode)
+		return false
+	}
 	chainDisabled := len(swapEndpoints) == 0
 	lightMode := !o.FullNodeMode
 
@@ -2537,12 +2649,41 @@ func batchStoreExists(s storage.StateStorer) (bool, error) {
 	return hasOne, err
 }
 
+// snapshotSkipReason explains why a postage snapshot would not be replayed, or
+// returns an empty string when it would be. rebuild reports that the batch
+// store is reset on start anyway (resync or dirty shutdown), so an existing
+// store is no reason to skip.
+func snapshotSkipReason(batchStoreExists, rebuild bool, mode api.BeeNodeMode) string {
+	switch {
+	case mode == api.UltraLightMode:
+		return "ultra-light node does not sync postage data"
+	case batchStoreExists && !rebuild:
+		return "batch store already exists; use --resync to rebuild it from the snapshot"
+	default:
+		return ""
+	}
+}
+
 // useEmbeddedSnapshot reports whether to rebuild the batch store from the
 // embedded snapshot: mainnet, full or light node, and the store will be built
-// from scratch (no store yet, or a resync wipes it), unless explicitly skipped.
-func useEmbeddedSnapshot(skip, batchStoreExists, resync bool, networkID uint64, mode api.BeeNodeMode) bool {
-	storeWillRebuild := !batchStoreExists || resync
-	return !skip && storeWillRebuild && networkID == mainnetNetworkID && mode != api.UltraLightMode
+// from scratch (no store yet, or a rebuild wipes it), unless explicitly skipped.
+func useEmbeddedSnapshot(skip, batchStoreExists, rebuild bool, networkID uint64, mode api.BeeNodeMode) bool {
+	return !skip && snapshotSkipReason(batchStoreExists, rebuild, mode) == "" && networkID == mainnetNetworkID
+}
+
+// chooseSnapshotSource picks the snapshot source, if any. A file named by the
+// operator wins on any network; skipReason says why it will not be used.
+func chooseSnapshotSource(file string, skip, batchStoreExists, rebuild bool, networkID uint64, mode api.BeeNodeMode) (src snapshot.Source, skipReason string) {
+	if file != "" {
+		if reason := snapshotSkipReason(batchStoreExists, rebuild, mode); reason != "" {
+			return nil, reason
+		}
+		return snapshot.File(file), ""
+	}
+	if useEmbeddedSnapshot(skip, batchStoreExists, rebuild, networkID, mode) {
+		return snapshot.Embedded(archive.Getter{}), ""
+	}
+	return nil, ""
 }
 
 // optionalInt turns a zero-means-unset configuration value into the pointer

@@ -27,8 +27,13 @@ type next struct {
 	expiresAt time.Time
 }
 
+// minSweepSize is the number of entries below which expired entries are not
+// swept.
+const minSweepSize = 1024
+
 type WaitNext struct {
 	next             map[string]*next
+	sweepAt          int
 	stableConnection time.Duration
 	maxBackoff       time.Duration
 	prunedEntryTTL   time.Duration
@@ -42,6 +47,7 @@ type WaitNext struct {
 func New(stableConnection, maxShortLivedBackoff, prunedEntryTTL time.Duration) *WaitNext {
 	return &WaitNext{
 		next:             make(map[string]*next),
+		sweepAt:          minSweepSize,
 		stableConnection: stableConnection,
 		maxBackoff:       maxShortLivedBackoff,
 		prunedEntryTTL:   prunedEntryTTL,
@@ -78,11 +84,33 @@ func later(a, b time.Time) time.Time {
 func (r *WaitNext) entry(addr swarm.Address, now time.Time) *next {
 	info, ok := r.lookup(addr, now)
 	if !ok {
+		r.sweep(now)
 		info = &next{}
 		r.next[addr.ByteString()] = info
 	}
 	info.expiresAt = time.Time{}
 	return info
+}
+
+// sweep removes entries that no longer affect any answer, so that peers
+// which disconnect and never return do not accumulate (Bee #5753). An entry
+// is kept while it holds a failure count, a short-lived count, a recorded
+// connection, a wait that has not passed, or an unexpired reduced-entry
+// expiry. The threshold doubles with the remaining size, which keeps the
+// cost amortized constant per insert. The caller holds the lock.
+func (r *WaitNext) sweep(now time.Time) {
+	if len(r.next) < r.sweepAt {
+		return
+	}
+	for k, info := range r.next {
+		expired := !info.expiresAt.IsZero() && !now.Before(info.expiresAt)
+		idle := info.expiresAt.IsZero() && info.failedAttempts == 0 && info.shortLived == 0 &&
+			info.connectedAt.IsZero() && !now.Before(info.tryAfter)
+		if expired || idle {
+			delete(r.next, k)
+		}
+	}
+	r.sweepAt = max(minSweepSize, 2*len(r.next))
 }
 
 // lookup returns the entry for addr, deleting it first when it has expired.

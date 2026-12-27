@@ -62,7 +62,7 @@ type metrics struct {
 
 // newMetrics is a convenient constructor for creating new metrics.
 func newMetrics() metrics {
-	const subsystem = "localstore"
+	const subsystem = localstoreSubsystem
 
 	return metrics{
 		MethodCalls: prometheus.NewCounterVec(
@@ -136,7 +136,7 @@ func newMetrics() metrics {
 		HeldChunks: prometheus.NewGauge(
 			prometheus.GaugeOpts{
 				Namespace: m.Namespace,
-				Subsystem: "postage",
+				Subsystem: postageSubsystem,
 				Name:      "held_chunks",
 				Help: "Distinct chunks held while the batch store is stale because their stamp names a batch not seen yet (#583). " +
 					"They are served, and validated once caught up. Downgrade only when this reads 0.",
@@ -145,7 +145,7 @@ func newMetrics() metrics {
 		HeldPromoted: prometheus.NewCounter(
 			prometheus.CounterOpts{
 				Namespace: m.Namespace,
-				Subsystem: "postage",
+				Subsystem: postageSubsystem,
 				Name:      "held_promoted",
 				Help:      "Held chunks found valid and inside the radius after catch-up and put into the reserve (#583).",
 			},
@@ -153,7 +153,7 @@ func newMetrics() metrics {
 		HeldDropped: prometheus.NewCounter(
 			prometheus.CounterOpts{
 				Namespace: m.Namespace,
-				Subsystem: "postage",
+				Subsystem: postageSubsystem,
 				Name:      "held_dropped",
 				Help:      "Held chunks dropped after catch-up: invalid stamp, outside the radius, or gone from the chunk store (#583).",
 			},
@@ -161,7 +161,7 @@ func newMetrics() metrics {
 		HeldValidationSeconds: prometheus.NewGauge(
 			prometheus.GaugeOpts{
 				Namespace: m.Namespace,
-				Subsystem: "postage",
+				Subsystem: postageSubsystem,
 				Name:      "held_validation_seconds",
 				Help:      "Duration of the last validation pass that emptied the held area (#583).",
 			},
@@ -169,7 +169,7 @@ func newMetrics() metrics {
 		HeldValidationErrors: prometheus.NewCounter(
 			prometheus.CounterOpts{
 				Namespace: m.Namespace,
-				Subsystem: "postage",
+				Subsystem: postageSubsystem,
 				Name:      "held_validation_errors",
 				Help:      "Held chunks whose validation hit an error and was left for a later pass (#583).",
 			},
@@ -480,3 +480,11 @@ func (m getterWithMetrics) Get(ctx context.Context, address swarm.Address) (swar
 func captureDuration(start time.Time) func() float64 {
 	return func() float64 { return time.Since(start).Seconds() }
 }
+
+// localstoreSubsystem is the Prometheus subsystem of the local store
+// metrics.
+const localstoreSubsystem = "localstore"
+
+// postageSubsystem is the Prometheus subsystem of the postage metrics the
+// local store reports.
+const postageSubsystem = "postage"
