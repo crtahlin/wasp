@@ -310,6 +310,12 @@ type revealerMetrics struct {
 	// RevealLastChanceSends counts reveals sent with the fallback gas
 	// limit although their gas estimate kept reverting (wasp #851).
 	RevealLastChanceSends prometheus.Counter
+	// FirstBlockReveals counts first-block reveal attempts, by result
+	// (wasp #1060).
+	FirstBlockReveals *prometheus.CounterVec
+	// RevealMinedOffset is the block offset in the round at which the
+	// node's reveal was mined (wasp #1060).
+	RevealMinedOffset prometheus.Histogram
 }
 
 func newRevealerMetrics() revealerMetrics {
@@ -337,6 +343,19 @@ func newRevealerMetrics() revealerMetrics {
 			Subsystem: metricsSubsystem,
 			Name:      "reveal_last_chance_sends",
 			Help:      "Reveals sent once with the fallback gas limit close to the claim phase because their gas estimate kept reverting (wasp #851).",
+		}),
+		FirstBlockReveals: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: m.Namespace,
+			Subsystem: "storageincentives",
+			Name:      "first_block_reveal",
+			Help:      "Reveals sent when the last block of the commit phase was seen, so that they land in the first block of the reveal phase, by result: sent, head_missed, not_owed, error, stopped (wasp #1060).",
+		}, []string{"result"}),
+		RevealMinedOffset: prometheus.NewHistogram(prometheus.HistogramOpts{
+			Namespace: m.Namespace,
+			Subsystem: "storageincentives",
+			Name:      "reveal_mined_offset",
+			Help:      "Block offset in the round at which the node's reveal was mined; the reveal phase of a 152-block round starts at offset 38 (wasp #1060).",
+			Buckets:   []float64{38, 39, 40, 41, 42, 43, 45, 50, 60, 75},
 		}),
 	}
 }

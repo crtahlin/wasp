@@ -127,6 +127,7 @@ const (
 	optionNameAllowPrivateCIDRs            = "allow-private-cidrs"
 	optionNameSleepAfter                   = "sleep-after"
 	optionNameStorageIncentivesEnable      = "storage-incentives-enable"
+	optionNameFirstBlockReveal             = "storage-incentives-first-block-reveal"
 	optionNameStopWaitForReveal            = "stop-wait-for-reveal"
 	optionNameJoinEarlyContract            = "redistribution-join-early-contract"
 	optionNameJoinEarlyWatchBlocks         = "redistribution-join-early-watch-blocks"
@@ -537,6 +538,7 @@ func (c *command) setAllFlags(cmd *cobra.Command) {
 	cmd.Flags().StringSlice(optionNameStaticNodes, []string{}, "protect nodes from getting kicked out on bootnode")
 	cmd.Flags().Bool(optionNameAllowPrivateCIDRs, false, "allow to advertise private CIDRs to the public network and to dial peers at private addresses, including DNS names that resolve to them")
 	cmd.Flags().Bool(optionNameStorageIncentivesEnable, true, "enable storage incentives feature")
+	cmd.Flags().Bool(optionNameFirstBlockReveal, true, "send the storage lottery reveal as soon as the last block of the commit phase is seen, with a fixed gas limit of 800000 and a tip of at least 0.1 gwei, so that it lands in the first block of the reveal phase; the first reveal of a round sets its seed, and a reveal in the first block keeps any other revealer from choosing the block. On costs about 60 block header reads per round in which the node commits, and a tip of about 0.00002 xDAI per reveal above what most nodes pay; nothing for other nodes. Off reveals once the agent sees the reveal phase, as before. See docs/experiments/first-block-reveal/spec.md")
 	cmd.Flags().Bool(optionNamePushsyncRepeatFastPath, false, "answer a pushed chunk this node already has in its reserve with the same stamp without checking the stamp signature again, without a reserve write and with a cached receipt signature; the batch must still exist and the stamp index must still fit it. Peers get the same receipt bytes. On costs up to about 4 MB for the signature cache; a chunk loaded with 'bee db import' whose stamp was never checked can then be receipted on a repeat. See docs/experiments/repeat-fast-path/spec.md")
 	cmd.Flags().Bool(optionNameJoinEarlyContract, false, "no effect: removed with the join-early lane (#1008); accepted for one release so that a bee.yaml naming it still starts, with a warning")
 	cmd.Flags().Uint64(optionNameJoinEarlyWatchBlocks, 0, "no effect: removed with the join-early lane (#1008); accepted for one release so that a bee.yaml naming it still starts, with a warning")

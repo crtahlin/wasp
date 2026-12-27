@@ -254,6 +254,29 @@ more.
 `main` would silently narrow the range and could miss the very commit being
 looked for.
 
+**15. One git worktree per session and per agent.**
+
+Every working session and every agent it starts works in its own git worktree
+(`git worktree add <dir> -b <branch> origin/main`, or the harness's worktree
+isolation), on its own branch. Never edit, build, switch branches or run a
+merge in the main checkout or in another session's worktree. Two sessions in one
+checkout overwrite each other's files and branch state without any error.
+
+Before starting work that touches shared ground, such as an upstream sync, a
+release or a change to many packages, check what the other sessions are doing
+(`git worktree list`, `git ls-remote origin`, open pull requests) and agree who
+does it. Scratch files go in a directory of your own, with names prefixed by
+your task, never in a shared directory under a generic name.
+
+**16. Never open a credentials file.**
+
+No session or agent opens, prints, greps, sources or "masks" a file that holds
+secrets, such as the bench inventory with host passwords and keys. Anything a
+command prints reaches the model's context. Use host access only through the
+existing ssh configuration and scripts that use secrets without printing them.
+If a task seems to need a secret that cannot be used that way, stop and ask the
+operator. Every prompt that sends an agent to a host repeats this rule.
+
 ## Writing
 
 Plain language. No project-management jargon: not "park", "parked", "spike",

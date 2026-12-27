@@ -381,6 +381,7 @@ func buildBeeNode(ctx context.Context, c *command, cmd *cobra.Command, logger lo
 		DBWriteSlowdownTrigger:          c.config.GetInt(optionNameDBWriteSlowdownTrigger),
 		DBWritePauseTrigger:             c.config.GetInt(optionNameDBWritePauseTrigger),
 		EnableStorageIncentives:         c.config.GetBool(optionNameStorageIncentivesEnable),
+		FirstBlockReveal:                c.config.GetBool(optionNameFirstBlockReveal),
 		EnableWS:                        c.config.GetBool(optionNameP2PWSEnable),
 		AutoTLSDomain:                   c.config.GetString(optionAutoTLSDomain),
 		AutoTLSRegistrationEndpoint:     c.config.GetString(optionAutoTLSRegistrationEndpoint),
