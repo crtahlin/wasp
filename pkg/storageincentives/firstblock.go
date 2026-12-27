@@ -33,6 +33,9 @@ const (
 	// commit-phase block the polling starts; before that the wait goes by
 	// the block time.
 	firstBlockPollStartBlocks = 3
+	// firstBlockMaxSleepBlocks caps one wait by the block time, so a
+	// single head read far behind is read again within that many blocks.
+	firstBlockMaxSleepBlocks = 5
 	// revealGasLimit is the gas limit of the first-block reveal. A set
 	// limit keeps the transaction service from estimating, and the
 	// estimate reverts with NotRevealPhase before the reveal phase. It is
@@ -93,6 +96,10 @@ func (r *Revealer) firstBlockReveal(ctx context.Context, round uint64) firstBloc
 		return firstBlockNotOwed
 	}
 	trigger := revealStart - 1
+	// one round length of block times at most: a head that keeps
+	// reading far behind, or never moves, does not hold the goroutine
+	ctx, cancel := context.WithTimeout(ctx, time.Duration(max(r.length(round), 1))*r.blockTime())
+	defer cancel()
 	for {
 		if ctx.Err() != nil {
 			return firstBlockStopped
@@ -114,7 +121,8 @@ func (r *Revealer) firstBlockReveal(ctx context.Context, round uint64) firstBloc
 		case head == trigger:
 			return r.sendFirstBlockReveal(ctx, round, head)
 		case trigger-head > firstBlockPollStartBlocks:
-			wait = time.Duration(trigger-head-firstBlockPollStartBlocks) * r.blockTime()
+			// capped, so one head read far behind is checked again soon
+			wait = time.Duration(min(trigger-head-firstBlockPollStartBlocks, firstBlockMaxSleepBlocks)) * r.blockTime()
 		}
 		select {
 		case <-ctx.Done():
@@ -163,19 +171,64 @@ func (r *Revealer) commitMined(ctx context.Context, round uint64) bool {
 	return mined != (common.Hash{})
 }
 
-// revertedBeforePhase reports whether txHash, a reveal of the round,
-// reverted in a block before the round's reveal phase. Only a reveal sent
-// at the last commit-phase block can, and only when a reorganisation
-// replaced that block: such a revert used the nonce but does not end the
-// round (wasp #1060).
-func (r *Revealer) revertedBeforePhase(ctx context.Context, round uint64, txHash common.Hash) bool {
+// revertPlace is where a reverted reveal was mined, from its receipt.
+type revertPlace int
+
+const (
+	// revertInPhase: in the reveal phase or later; the round is over.
+	revertInPhase revertPlace = iota
+	// revertBeforePhase: in a block before the round's reveal phase.
+	// Only a reveal sent at the last commit-phase block can be, and only
+	// when a reorganisation replaced that block. It used its nonce but
+	// does not end the round (wasp #1060).
+	revertBeforePhase
+	// revertUnknown: the receipt could not be read. The round is not
+	// ended on it; the next step reads it again, and the claim phase
+	// still ends the steps.
+	revertUnknown
+)
+
+// revertedWhere reads the receipt of txHash, a reverted reveal of the
+// round, and reports where it was mined.
+func (r *Revealer) revertedWhere(ctx context.Context, round uint64, txHash common.Hash) revertPlace {
 	rctx, cancel := context.WithTimeout(ctx, outcomeReadTimeout)
 	defer cancel()
 	receipt, err := r.txService.WaitForReceipt(rctx, txHash)
 	if err != nil || receipt == nil || receipt.BlockNumber == nil {
-		return false
+		return revertUnknown
 	}
-	return receipt.Status == 0 && receipt.BlockNumber.Uint64() < r.revealStart(round)
+	if receipt.Status == 0 && receipt.BlockNumber.Uint64() < r.revealStart(round) {
+		return revertBeforePhase
+	}
+	return revertInPhase
+}
+
+// scanSentReveals is scanSent for the round's listed reveals, except that
+// a reveal that reverted before the reveal phase is skipped: after one,
+// the list holds reveals on two nonces, and the old revert says nothing
+// about the newer nonce. A reverted reveal whose receipt cannot be read
+// counts as a failed lookup (wasp #1060).
+func (r *Revealer) scanSentReveals(ctx context.Context, round uint64, txs []common.Hash) (mined, reverted common.Hash, failed bool) {
+	for len(txs) > 0 {
+		mined, reverted, failed = scanSent(ctx, r.txService, txs)
+		if mined != (common.Hash{}) || reverted == (common.Hash{}) {
+			return mined, reverted, failed
+		}
+		switch r.revertedWhere(ctx, round, reverted) {
+		case revertInPhase:
+			return mined, reverted, failed
+		case revertUnknown:
+			return common.Hash{}, common.Hash{}, true
+		}
+		rest := make([]common.Hash, 0, len(txs)-1)
+		for _, h := range txs {
+			if h != reverted {
+				rest = append(rest, h)
+			}
+		}
+		txs = rest
+	}
+	return common.Hash{}, common.Hash{}, failed
 }
 
 // receiptReader is the part of a chain backend that reads a receipt by

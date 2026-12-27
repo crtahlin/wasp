@@ -202,6 +202,19 @@ reverted in a block before `revealStart(round)`, the reveal step treats it as
 a used nonce and sends a new reveal, as it does for `TxCancelled`. A revert
 at or after `revealStart` is handled as today.
 
+Two cases follow from that, both found in review:
+
+- A reverted reveal whose receipt cannot be read is not taken as final.
+  The step returns "not done" and reads it again at the next step; the
+  claim phase still ends the steps. This applies to every reverted reveal,
+  not only first-block ones: an unreadable receipt can no longer end a
+  round that might still be revealed.
+- After a revert before the reveal phase, the round's list holds reveals
+  on two nonces. Where the reveal step looks at all listed reveals to
+  decide whether a new one is needed (a reveal whose nonce another
+  transaction used), the one that reverted before the phase is skipped,
+  so the old revert does not end the round.
+
 ### What the node reports
 
 - `storageincentives_reveal_mined_offset`: a histogram of the block offset in

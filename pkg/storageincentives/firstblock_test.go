@@ -209,13 +209,15 @@ func TestRevealRevertedBeforePhase(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct {
-		name      string
-		minedAt   func(revealStart uint64) uint64
-		wantNew   bool
-		wantError bool
+		name       string
+		minedAt    func(revealStart uint64) uint64
+		unreadable bool
+		wantNew    bool
+		wantWait   bool
 	}{
-		{"before the reveal phase", func(s uint64) uint64 { return s - 1 }, true, false},
-		{"in the reveal phase", func(s uint64) uint64 { return s }, false, true},
+		{"before the reveal phase", func(s uint64) uint64 { return s - 1 }, false, true, false},
+		{"in the reveal phase", func(s uint64) uint64 { return s }, false, false, false},
+		{"receipt unreadable", nil, true, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -225,7 +227,7 @@ func TestRevealRevertedBeforePhase(t *testing.T) {
 			reverted := txs.newHash()
 			txs.extra = []transactionmock.Option{
 				transactionmock.WithWaitForReceiptFunc(func(_ context.Context, h common.Hash) (*types.Receipt, error) {
-					if h != reverted {
+					if h != reverted || tc.unreadable {
 						return nil, errors.New("no receipt")
 					}
 					return &types.Receipt{Status: 0, TxHash: h, BlockNumber: new(big.Int).SetUint64(tc.minedAt(revealStart))}, nil
@@ -246,6 +248,12 @@ func TestRevealRevertedBeforePhase(t *testing.T) {
 			if tc.wantNew {
 				if err != nil || !done || reveals != 1 {
 					t.Fatalf("got done %v err %v reveals %d, want a new reveal sent and mined", done, err, reveals)
+				}
+				return
+			}
+			if tc.wantWait {
+				if err != nil || done || reveals != 0 {
+					t.Fatalf("got done %v err %v reveals %d, want another step without a send", done, err, reveals)
 				}
 				return
 			}
@@ -367,5 +375,43 @@ func TestRevealMinedOffsetRecorded(t *testing.T) {
 	want := float64(revealStart - f.revealer.firstBlock(1))
 	if h.GetSampleCount() != 1 || h.GetSampleSum() != want {
 		t.Fatalf("offsets: %d recorded, sum %v, want one at %v", h.GetSampleCount(), h.GetSampleSum(), want)
+	}
+}
+
+// After a reveal reverted before the reveal phase and a new one was sent
+// on the next nonce, the new one losing its nonce to another transaction
+// sends a third reveal; the old revert does not end the round (wasp #1060).
+func TestRevealCancelledAfterRevertBeforePhase(t *testing.T) {
+	t.Parallel()
+
+	txs := newFakeTxs()
+	var revealStart uint64
+	early := txs.newHash()
+	cancelled := txs.newHash()
+	txs.extra = []transactionmock.Option{
+		transactionmock.WithWaitForReceiptFunc(func(_ context.Context, h common.Hash) (*types.Receipt, error) {
+			if h != early {
+				return nil, errors.New("no receipt")
+			}
+			return &types.Receipt{Status: 0, TxHash: h, BlockNumber: new(big.Int).SetUint64(revealStart - 1)}, nil
+		}),
+	}
+	f := revealFixtureInRevealPhase(t)
+	f.txs = txs
+	f.contract.txs = txs
+	f.restart(t)
+	revealStart = f.revealer.revealStart(1)
+	txs.set(early, transaction.TxReverted)
+	txs.set(cancelled, transaction.TxCancelled)
+	if err := f.state().AddRevealTx(1, early, revealStart-1); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.state().AddRevealTx(1, cancelled, revealStart); err != nil {
+		t.Fatal(err)
+	}
+
+	done, err := f.revealer.Reveal(context.Background(), 1)
+	if _, reveals := f.contract.counts(); err != nil || !done || reveals != 1 {
+		t.Fatalf("got done %v err %v reveals %d, want a new reveal sent and mined", done, err, reveals)
 	}
 }

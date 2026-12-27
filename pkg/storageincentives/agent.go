@@ -952,6 +952,11 @@ func (a *Agent) startFirstBlockReveal(round uint64) {
 	if _, ok := a.state.CommitKey(round); !ok {
 		return
 	}
+	select {
+	case <-a.quit:
+		return
+	default:
+	}
 	old := a.firstBlockRound.Load()
 	if old == round+1 || !a.firstBlockRound.CompareAndSwap(old, round+1) {
 		return

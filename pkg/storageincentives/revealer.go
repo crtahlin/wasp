@@ -988,8 +988,11 @@ func (r *Revealer) revealStep(ctx context.Context, round uint64) (bool, error) {
 			if r.listedRevealMined(ctx, round) {
 				return true, nil
 			}
-			if !r.revertedBeforePhase(ctx, round, newest) {
+			switch r.revertedWhere(ctx, round, newest) {
+			case revertInPhase:
 				return true, fmt.Errorf("%w: %s", errRevealReverted, newest)
+			case revertUnknown:
+				return false, nil
 			}
 			// a first-block reveal that a reorganisation put into the
 			// last commit-phase block: its nonce is used, the round is
@@ -1017,10 +1020,11 @@ func (r *Revealer) revealStep(ctx context.Context, round uint64) (bool, error) {
 			if !r.synced(ctx) {
 				return false, nil
 			}
-			// every listed reveal shares one nonce: look at all of them
-			// before a new reveal, and decide only when every lookup
-			// answered (#845, part 4)
-			mined, reverted, failed := scanSent(ctx, r.txService, txs)
+			// every listed reveal shares one nonce, apart from one that
+			// reverted before the reveal phase, which is skipped: look
+			// at all of them before a new reveal, and decide only when
+			// every lookup answered (#845, part 4; wasp #1060)
+			mined, reverted, failed := r.scanSentReveals(ctx, round, txs)
 			switch {
 			case mined != (common.Hash{}):
 				r.revealed(ctx, round, mined)
@@ -1073,8 +1077,9 @@ func (r *Revealer) revealStep(ctx context.Context, round uint64) (bool, error) {
 				return true, nil
 			}
 			// reverted before the reveal phase: the next step sends a
-			// new reveal (wasp #1060)
-			if r.revertedBeforePhase(ctx, round, txHash) {
+			// new reveal; with the receipt unreadable, the next step
+			// reads it again (wasp #1060)
+			if r.revertedWhere(ctx, round, txHash) != revertInPhase {
 				return false, err
 			}
 			return true, err
