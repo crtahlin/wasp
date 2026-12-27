@@ -1784,7 +1784,17 @@ func appendSpace(s string) string {
 // read this file, so it passing is necessary and not evidence; the evidence
 // is inbound connections continuing to arrive from stock Bee peers.
 func userAgent() string {
-	return userAgentString(bee.Version, runtime.Version(), runtime.GOOS, runtime.GOARCH)
+	return userAgentString(bee.Version, goVersion(runtime.Version()), runtime.GOOS, runtime.GOARCH)
+}
+
+// goVersion returns the Go release without the experiment suffix that a
+// GOEXPERIMENT build adds to runtime.Version (go1.27.4-X:nogreenteagc). wasp
+// builds with GOEXPERIMENT=nogreenteagc (#69) and stock Bee with none, so the
+// suffix alone would tell a wasp node apart in the user agent (wasp #1058).
+func goVersion(v string) string {
+	v, _, _ = strings.Cut(v, "-X:")
+	v, _, _ = strings.Cut(v, " X:")
+	return v
 }
 
 // userAgentString formats the agent from explicit values, so the format can

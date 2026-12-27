@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/ethersphere/bee/v2"
@@ -48,6 +49,10 @@ func TestBuiltVersionIsUpstreamBase(t *testing.T) {
 	t.Parallel()
 
 	bin := filepath.Join(t.TempDir(), "bee")
+	if runtime.GOOS == "windows" {
+		// go build -o adds no .exe, and exec finds only names with one
+		bin += ".exe"
+	}
 	ldflags := "-X github.com/ethersphere/bee/v2.version=0.1.6-rc.3" +
 		" -X github.com/ethersphere/bee/v2.commitHash=96023aa4a" +
 		" -X github.com/ethersphere/bee/v2.upstreamBase=v2.8.5"

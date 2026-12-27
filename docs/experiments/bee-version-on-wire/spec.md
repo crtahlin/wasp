@@ -72,6 +72,14 @@ Where each value appears:
 `userAgentString` in `pkg/p2p/libp2p/libp2p.go` goes back to the stock
 format, and its tests change with it.
 
+Found in review: wasp builds with `GOEXPERIMENT=nogreenteagc` (#69), which
+makes `runtime.Version()` read `go1.27.4-X:nogreenteagc`. Stock Bee v2.8.5
+sets no experiment and builds with the same Go 1.27.4, so the suffix alone
+would tell a wasp node apart. The agent drops the suffix. The release
+workflow also refuses to build when `.upstream-base` is missing or not a
+version, because such a build would quietly report the fork version on the
+wire.
+
 ### What is not changed
 
 - Release tags stay on the fork's line (`v0.1.x`) for now. They are not

@@ -62,7 +62,11 @@ jobs:
       - name: Set build-time versions
         run: |
           echo "BEE_API_VERSION=$(grep '^  version:' openapi/Swarm.yaml | awk '{print $2}')" >> $GITHUB_ENV
-          echo "UPSTREAM_BASE=$(cat .upstream-base)" >> $GITHUB_ENV
+          # A release without the upstream base would report the fork's own
+          # version on the wire (wasp #1058): refuse it.
+          base=$(cat .upstream-base)
+          case "$base" in v[0-9]*) ;; *) echo "::error::.upstream-base is missing or not a version: '$base'"; exit 1 ;; esac
+          echo "UPSTREAM_BASE=$base" >> $GITHUB_ENV
       - name: Build the release notes
         # scripts/build-release-notes.sh is the same script
         # scripts/check-release-notes.sh runs on every pull request, so a

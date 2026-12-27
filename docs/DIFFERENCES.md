@@ -380,7 +380,7 @@ on a node that has stake stranded in one of them. `stake-recovery-on-startup` is
   upstream release. The leading `wasp/` token of
   [#474](https://github.com/crtahlin/wasp/issues/474) is removed by the
   operator's decision of 2026-12-27; a node therefore cannot be told apart
-  from stock Bee by its agent, except that its commit is not a Bee commit.
+  from stock Bee by its agent, except that its commit is not a Bee commit. The Go version token drops the `-X:nogreenteagc` suffix that wasp's `GOEXPERIMENT` build adds to `runtime.Version()`, because stock Bee sends none.
 - **Packages.** The `.deb` and `.rpm` packages are named `wasp`. They install the
   same binary path, systemd unit and configuration file as Bee's package, declare
   that they replace it, and carry epoch 1 so that `apt` treats them as an upgrade.
