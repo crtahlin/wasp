@@ -235,6 +235,7 @@ func lotteryPricing(ctx context.Context, request *transaction.TxRequest) {
 	request.MinBaseFeeMultiple = RevealBaseFeeMultiple
 	request.SelfReplacing = true
 	request.NoSendOnEstimateRevert = !EstimateRevertFallback(ctx)
+	request.MinTipCap = MinTip(ctx)
 }
 
 // ReserveSalt provides the current round anchor by transacting on the blockchain.

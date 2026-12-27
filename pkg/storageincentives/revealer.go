@@ -211,6 +211,9 @@ type Revealer struct {
 	owedLogged map[owedKey]struct{}
 
 	metrics revealerMetrics
+	// firstBlockOn is storage-incentives-first-block-reveal: send the
+	// reveal at the last block of the commit phase (wasp #1060).
+	firstBlockOn bool
 
 	// revealTarget, when not nil, gives the contract a round's reveal goes
 	// to: the join-early drain's routing (#1008). Set before
@@ -985,7 +988,13 @@ func (r *Revealer) revealStep(ctx context.Context, round uint64) (bool, error) {
 			if r.listedRevealMined(ctx, round) {
 				return true, nil
 			}
-			return true, fmt.Errorf("%w: %s", errRevealReverted, newest)
+			if !r.revertedBeforePhase(ctx, round, newest) {
+				return true, fmt.Errorf("%w: %s", errRevealReverted, newest)
+			}
+			// a first-block reveal that a reorganisation put into the
+			// last commit-phase block: its nonce is used, the round is
+			// not over (wasp #1060)
+			r.logger.Warning("reveal: a reveal reverted before the reveal phase, sending a new one", "round", round, "tx", newest)
 		case transaction.TxPending:
 			if !aged && !r.feeAtRisk(ctx, newest) {
 				return false, nil
@@ -1062,6 +1071,11 @@ func (r *Revealer) revealStep(ctx context.Context, round uint64) (bool, error) {
 			// round is revealed already.
 			if r.listedRevealMined(ctx, round) {
 				return true, nil
+			}
+			// reverted before the reveal phase: the next step sends a
+			// new reveal (wasp #1060)
+			if r.revertedBeforePhase(ctx, round, txHash) {
+				return false, err
 			}
 			return true, err
 		}
@@ -1209,6 +1223,7 @@ func (r *Revealer) revealed(ctx context.Context, round uint64, txHash common.Has
 		// zero for a reveal the contract reports as done (AlreadyRevealed)
 		r.state.AddFee(ctx, txHash)
 		r.state.RecordGas(ctx, GasReveal, round, txHash)
+		r.observeRevealMined(ctx, round, txHash)
 	}
 	if _, ok := r.startupRounds[round]; ok {
 		r.state.countStop(0, 0, 1)

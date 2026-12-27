@@ -138,6 +138,10 @@ type Agent struct {
 
 	// pos is the current round of the round schedule (#1026).
 	pos position
+
+	// firstBlockRound is one more than the last round a first-block
+	// reveal was started for, 0 for none (wasp #1060).
+	firstBlockRound atomic.Uint64
 }
 
 // AgentOption configures an Agent.
@@ -333,6 +337,7 @@ func (a *Agent) start(blockTime func() time.Duration) {
 		round, _ := a.state.currentRoundAndPhase()
 		err := a.handleCommit(ctx, round)
 		logErr(commit, round, err)
+		a.startFirstBlockReveal(round)
 	})
 
 	phaseEvents.On(reveal, func(ctx context.Context) {
@@ -933,6 +938,38 @@ func roundsDiffer(contractRound, nodeRound uint64) bool {
 		return contractRound-nodeRound > 1
 	}
 	return nodeRound-contractRound > 1
+}
+
+// startFirstBlockReveal starts, once per round, the wait for the last
+// block of the round's commit phase, at which the reveal is sent so that it
+// lands in the first block of the reveal phase (wasp #1060). It runs on
+// the agent's own context: the commit phase's context ends when the agent
+// sees the reveal phase, which can be before the reveal is mined.
+func (a *Agent) startFirstBlockReveal(round uint64) {
+	if !a.revealer.FirstBlockRevealEnabled() {
+		return
+	}
+	if _, ok := a.state.CommitKey(round); !ok {
+		return
+	}
+	old := a.firstBlockRound.Load()
+	if old == round+1 || !a.firstBlockRound.CompareAndSwap(old, round+1) {
+		return
+	}
+	a.wg.Add(1)
+	go func() {
+		defer a.wg.Done()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go func() {
+			select {
+			case <-a.quit:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+		a.revealer.FirstBlockReveal(transaction.WithPersistentCalls(ctx, lotteryAttemptTimeout), round)
+	}()
 }
 
 // handleReveal reveals through the shared Revealer, retrying every block

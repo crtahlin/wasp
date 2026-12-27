@@ -282,6 +282,15 @@ password-file: "/var/lib/bee/password"
 # stop-wait-for-reveal: true
 ## enable storage incentives feature
 # storage-incentives-enable: true
+## send the storage lottery reveal as soon as the last block of the commit
+## phase is seen, with a fixed gas limit of 800000 and a tip of at least
+## 0.1 gwei, so that it lands in the first block of the reveal phase (#1060).
+## The first reveal of a round sets the round's seed, and a reveal in the
+## first block keeps any other revealer from choosing that block. On costs
+## about 60 block header reads per round in which the node commits, and a
+## tip of about 0.00002 xDAI per reveal above what most nodes pay; nothing
+## for other nodes. Off reveals once the agent sees the reveal phase.
+# storage-incentives-first-block-reveal: true
 ## enable swap
 # swap-enable: false
 ## swap factory addresses

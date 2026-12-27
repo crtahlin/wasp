@@ -234,6 +234,7 @@ type Options struct {
 	DBWriteSlowdownTrigger          int
 	DBWritePauseTrigger             int
 	EnableStorageIncentives         bool
+	FirstBlockReveal                bool
 	EnableWS                        bool
 	AutoTLSDomain                   string
 	AutoTLSRegistrationEndpoint     string
@@ -923,6 +924,7 @@ func NewBee(
 		revealer.SetStartupRoundLength(plan.startupLength)
 		revealer.SetChain(plan.persist)
 		revealer.SetCancelAtRemainingBlocks(profile.StorageIncentives.CancelAtRemainingBlocks)
+		revealer.SetFirstBlockReveal(o.FirstBlockReveal)
 		// the round reads go to the version of the round of the block
 		// read under the round schedule, with epoch 0's length from the
 		// tracker, or the startup length while it is not known (#947,
