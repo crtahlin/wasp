@@ -410,49 +410,6 @@ func TestListener(t *testing.T) {
 		}
 	})
 
-	t.Run("stall marks stale instead of stopping", func(t *testing.T) {
-		defer listener.SetStaleTimings(5*time.Millisecond, time.Hour)()
-
-		ev := newEventUpdaterMock()
-		mf := newMockFilterer(
-			WithBlockNumberError(errors.New("dummy error")),
-		)
-		c := syncutil.NewSignaler()
-
-		l := listener.New(
-			c,
-			log.Noop,
-			mf,
-			postageStampContractAddress,
-			postageStampContractABI,
-			func() time.Duration { return 1 },
-			listener.DefaultConfirmationDepth,
-			50*time.Millisecond,
-			0,
-		)
-		testutil.CleanupCloser(t, l)
-
-		// The startup wait ends when the batch store goes stale, with no
-		// error: the node comes up degraded (#583).
-		select {
-		case err := <-l.Listen(context.Background(), 0, ev):
-			if err != nil {
-				t.Fatalf("startup wait ended with %v, want nil for a stale store", err)
-			}
-		case <-time.After(5 * time.Second):
-			t.Fatal("startup wait did not end when the batch store went stale")
-		}
-
-		if !l.(postage.SyncHealth).Stale() {
-			t.Fatal("batch store not reported stale after the stall timeout")
-		}
-		select {
-		case <-c.C:
-			t.Fatal("a stall stopped the node")
-		case <-time.After(200 * time.Millisecond):
-		}
-	})
-
 	t.Run("shutdown on processing error", func(t *testing.T) {
 		blockNumber := uint64(500)
 		ev := newEventUpdaterMockWithBlockNumberUpdateError(errors.New("err"))
@@ -1100,3 +1057,49 @@ func (noopUpdater) UpdateBlockNumber(uint64) error                         { ret
 func (noopUpdater) Start(context.Context, uint64) error                    { return nil }
 func (noopUpdater) TransactionStart() error                                { return nil }
 func (noopUpdater) TransactionEnd() error                                  { return nil }
+
+// TestListenerStallMarksStale is not parallel: it changes the package's
+// stale timings, which every New reads, so it must not run while a parallel
+// test builds a listener. Go runs the tests that are not parallel first.
+func TestListenerStallMarksStale(t *testing.T) {
+	defer listener.SetStaleTimings(5*time.Millisecond, time.Hour)()
+
+	ev := newEventUpdaterMock()
+	mf := newMockFilterer(
+		WithBlockNumberError(errors.New("dummy error")),
+	)
+	c := syncutil.NewSignaler()
+
+	l := listener.New(
+		c,
+		log.Noop,
+		mf,
+		postageStampContractAddress,
+		postageStampContractABI,
+		func() time.Duration { return 1 },
+		listener.DefaultConfirmationDepth,
+		50*time.Millisecond,
+		0,
+	)
+	testutil.CleanupCloser(t, l)
+
+	// The startup wait ends when the batch store goes stale, with no
+	// error: the node comes up degraded (#583).
+	select {
+	case err := <-l.Listen(context.Background(), 0, ev):
+		if err != nil {
+			t.Fatalf("startup wait ended with %v, want nil for a stale store", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("startup wait did not end when the batch store went stale")
+	}
+
+	if !l.(postage.SyncHealth).Stale() {
+		t.Fatal("batch store not reported stale after the stall timeout")
+	}
+	select {
+	case <-c.C:
+		t.Fatal("a stall stopped the node")
+	case <-time.After(200 * time.Millisecond):
+	}
+}
