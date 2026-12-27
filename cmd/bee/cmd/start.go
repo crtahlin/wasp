@@ -62,7 +62,7 @@ func (c *command) initStartCmd() (err error) {
 			// months from now must be able to tell what they are running, and
 			// which upstream release it derives from.
 			logger.Warning("this is wasp, an unofficial experimental build of Bee; it is not affiliated with or supported by the Swarm Foundation, and carries changes not reviewed by the Bee maintainers")
-			logger.Info("wasp version", "version", bee.Version, "upstream_base", bee.UpstreamBase)
+			logger.Info("version", "version", bee.Version, "fork_version", bee.ForkVersion, "upstream_base", bee.UpstreamBase)
 
 			// Resolve the node mode before the node is built, so that an invalid
 			// configuration exits with a non-zero status, and before the keystore

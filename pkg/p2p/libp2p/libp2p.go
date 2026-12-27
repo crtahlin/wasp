@@ -1771,52 +1771,26 @@ func appendSpace(s string) string {
 // userAgent returns the User Agent string passed to the libp2p host, which is
 // what a peer or a crawler reads about this node from the identify exchange.
 //
-// wasp #474: THE FORK'S OWN NAME LEADS, and the upstream Bee release follows.
-//
-// An earlier version of this comment argued the opposite, that the Bee release
-// should come first "so that peers, crawlers and network dashboards parsing
-// bee/<semver> keep working unchanged". Breaking exactly those dashboards is
-// now the intent: a client distribution keyed on this string put wasp in its
-// own row, and that row began "bee/" like every other row but one, so a wasp
-// node read as a Bee node. Anything counting Bee nodes by a "bee/" PREFIX now
-// stops counting wasp nodes, which is the point and is also a cost, since a
-// wasp node is protocol-compatible and does carry traffic.
-//
-// The bee/<upstream base> token is KEPT, deliberately: it is the only place on
-// the wire that says which Bee this build derives from, and a counter matching
-// "bee/" anywhere rather than at the start still sees it.
-//
-// Encoding the fork in the version instead, as bee/2.8.2-wasp.0.1.4, was
-// rejected in docs/experiments/wasp-user-agent/spec.md: it claims to be a
-// 2.8.2 prerelease and sorts below 2.8.2, so wasp would read as outdated
-// rather than as different.
+// wasp #1058: the stock Bee format, bee/<version> <go version> <os>/<arch>,
+// where bee.Version is the upstream Bee release this build is on plus the
+// commit. The operator decided that a wasp node does not identify as wasp on
+// the network. This reverses #474, which put a leading wasp/<fork version>
+// token in front of bee/<upstream base> (docs/experiments/wasp-user-agent
+// and docs/experiments/bee-version-on-wire).
 //
 // This string is informational only. The handshake gates on ProtocolVersion
 // and NetworkID and nothing in this repository parses a peer's agent, so
-// changing it cannot affect interoperability. Note that make protocol-freeze
-// does not check this: scripts/protocol-freeze.sh never reads this file, so it
-// passing is necessary and not evidence. The evidence is
-// docs/agent-playbooks/protocol-compatibility.md, which lists the user agent
-// first under what is safe to change, and inbound connections continuing to
-// arrive from stock Bee peers after deployment.
+// changing it cannot affect interoperability. make protocol-freeze does not
+// read this file, so it passing is necessary and not evidence; the evidence
+// is inbound connections continuing to arrive from stock Bee peers.
 func userAgent() string {
-	return userAgentString(bee.Version, bee.UpstreamBase,
-		runtime.Version(), runtime.GOOS, runtime.GOARCH)
+	return userAgentString(bee.Version, runtime.Version(), runtime.GOOS, runtime.GOARCH)
 }
 
-// userAgentString formats the agent from explicit values.
-//
-// Split out from userAgent so the formatting can be tested with inputs the
-// build-time variables never take in a test binary. bee.UpstreamBase is
-// "unknown" under a plain go test, which has no leading "v" to trim, and the
-// Makefile's test targets do not pass LDFLAGS. So dropping the TrimPrefix is
-// invisible to every test that reads the globals, and would ship "bee/v2.8.2"
-// where a crawler expects "bee/2.8.2". A test calls this directly with a
-// v-prefixed base for that reason.
-func userAgentString(waspVersion, upstreamBase, goVersion, goos, goarch string) string {
-	return fmt.Sprintf("wasp/%s bee/%s %s %s/%s",
-		waspVersion, strings.TrimPrefix(upstreamBase, "v"),
-		goVersion, goos, goarch)
+// userAgentString formats the agent from explicit values, so the format can
+// be tested against literals.
+func userAgentString(version, goVersion, goos, goarch string) string {
+	return fmt.Sprintf("bee/%s %s %s/%s", version, goVersion, goos, goarch)
 }
 
 func newConnMetricNotify(m metrics) *connectionNotifier {

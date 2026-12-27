@@ -363,29 +363,24 @@ on a node that has stake stranded in one of them. `stake-recovery-on-startup` is
 
 ## Version, identity and packaging
 
-- **Version numbers.** wasp has its own version line, starting at v0.1.0. `bee
-  version` prints `wasp <version> (upstream bee <base>)`.
+- **Version numbers.** The version a node shows to other nodes and API readers
+  is the upstream Bee release it is built on plus the commit, `2.8.5-<commit>`,
+  the form stock Bee uses, in the user agent, `/health`, `/readiness`, the
+  `bee_info` metric and tracing ([#1058](https://github.com/crtahlin/wasp/issues/1058)).
+  The fork's own release line (`v0.1.x`) is unchanged for tags and packages,
+  and is shown only on the machine: `bee version` prints `bee <version>` and
+  then `wasp build <fork version> of bee <base>`, and the start-up log line
+  `version` carries `fork_version`. Two builds on the same Bee base differ in
+  the version only by the commit.
 - **Startup warning.** The node logs that it is wasp, an unofficial experimental
   build that the Swarm Foundation does not support.
-- **libp2p user agent.** Peers see `wasp/<version> bee/<base> <go version>
-  <os>/<arch>` instead of Bee's `bee/<version> ...`. The fork's own name leads,
-  because a crawler reads the agent without asking the node anything and
-  swarmscan keys its client distribution on the **complete** string: while the
-  first token was `bee/`, a wasp node had its own row in that distribution but
-  the row read as a Bee row. `storer-node/0.1.0` is the precedent for a distinct
-  client leading with its own name, and it is also the evidence that an agent
-  not beginning `bee/` takes part normally: swarmscan's client distribution
-  **read on 2026-09-23** put 376 nodes on it, against 3,414 on the commonest
-  `bee/` string. Those are one crawler's counts on one day, not a standing
-  property of the network
-  ([#474](https://github.com/crtahlin/wasp/issues/474)). The `bee/<base>` token
-  is kept, because it is the only place on the wire that says which Bee the
-  build derives from. **The cost, stated as one:** anything counting Bee nodes
-  by a `bee/` prefix stops counting wasp nodes, which is the intent, and which
-  makes such a count slightly less accurate about the network even while being
-  more accurate about clients. The handshake checks only the protocol version
-  and network ID, never the user agent, and the agent is not in
-  `.github/protocol-freeze.lock`.
+- **libp2p user agent.** No difference since [#1058](https://github.com/crtahlin/wasp/issues/1058)
+  peers see the stock Bee form, `bee/<version> <go version> <os>/<arch>`, with
+  the version above, so crawlers count a wasp node as a Bee node of its
+  upstream release. The leading `wasp/` token of
+  [#474](https://github.com/crtahlin/wasp/issues/474) is removed by the
+  operator's decision of 2026-12-27; a node therefore cannot be told apart
+  from stock Bee by its agent, except that its commit is not a Bee commit.
 - **Packages.** The `.deb` and `.rpm` packages are named `wasp`. They install the
   same binary path, systemd unit and configuration file as Bee's package, declare
   that they replace it, and carry epoch 1 so that `apt` treats them as an upgrade.
