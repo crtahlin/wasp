@@ -56,6 +56,21 @@ var (
 	ErrApprovalTimeout = errors.New("approval was not mined before the wait timed out")
 )
 
+// SentTransactionError is returned by SendAndWait when the wait for the
+// receipt of a stored transaction ended with an error other than its
+// timeout, such as a cancelled context or a nonce used by another
+// transaction. Hash is that transaction, which may still be mined.
+type SentTransactionError struct {
+	Hash common.Hash
+	err  error
+}
+
+func (e *SentTransactionError) Error() string {
+	return fmt.Sprintf("%s: transaction %s", e.err, e.Hash.Hex())
+}
+
+func (e *SentTransactionError) Unwrap() error { return e.err }
+
 // ReceiptTimeoutError is returned by SendAndWait when the receipt wait times out.
 // Hash is the transaction the client can resend. It is zero when resending would not complete the operation.
 type ReceiptTimeoutError struct {
@@ -767,7 +782,9 @@ func (t *transactionService) sendAndWait(ctx context.Context, request *TxRequest
 		if errors.Is(err, context.DeadlineExceeded) {
 			return nil, txHash, NewReceiptTimeout(txHash)
 		}
-		return nil, common.Hash{}, err
+		// The transaction was stored and may still be mined: keep its hash
+		// in the error, so the caller can report it.
+		return nil, txHash, &SentTransactionError{Hash: txHash, err: err}
 	}
 
 	return receipt, txHash, nil

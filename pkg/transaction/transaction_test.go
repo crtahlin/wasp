@@ -1667,6 +1667,29 @@ func TestTransactionSendAndWait(t *testing.T) {
 		}
 	})
 
+	t.Run("keeps the hash when the receipt wait fails", func(t *testing.T) {
+		t.Parallel()
+		// no receipt prepared: the watch fails with an error that is not
+		// the timeout, after the transaction was stored
+		service, sentGas := newService(t, estimatedGas, nil)
+
+		_, err := service.SendAndWait(context.Background(), request(), 0, 0)
+		var sentErr *transaction.SentTransactionError
+		if !errors.As(err, &sentErr) {
+			t.Fatalf("got %v, want a SentTransactionError", err)
+		}
+		if len(*sentGas) != 1 {
+			t.Fatalf("got %d sends, want 1", len(*sentGas))
+		}
+		stored, serr := service.StoredTransaction(sentErr.Hash)
+		if serr != nil {
+			t.Fatalf("hash %s in the error is not the stored transaction: %v", sentErr.Hash, serr)
+		}
+		if stored.Description != "call" {
+			t.Fatalf("stored description %q, want call", stored.Description)
+		}
+	})
+
 	t.Run("does not retry a revert that left gas unused", func(t *testing.T) {
 		t.Parallel()
 		service, sentGas := newService(t, estimatedGas, []types.Receipt{
