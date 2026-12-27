@@ -12,8 +12,9 @@ is built and packaged.
   rewritten, and what Bee v2.8.4 and v2.8.5 brought is now in wasp except
   what the tables below list as a difference. The audit of every entry is in
   [the sync's notes](experiments/upstream-sync-v2.8.5/notes.md).
-- **wasp described:** branch sync/upstream/v2.8.5: the merge commit
-  `chore(upstream): sync bee v2.8.5`, followed by a merge of `main` at the
+- **wasp described:** `main` at `96023aa4a`, the merge of
+  [#1065](https://github.com/crtahlin/wasp/issues/1065)
+  (`chore(upstream): sync bee v2.8.5`), which includes `main` up to the
   merge of [#1064](https://github.com/crtahlin/wasp/issues/1064)
   (`da1e26389`). Every merge since the last full check, the merge of
   [#1042](https://github.com/crtahlin/wasp/issues/1042) (`771ed5a70`), was
