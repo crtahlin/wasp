@@ -948,6 +948,69 @@ Not reproduced here: the size of the bench host's cached-read slowdown
 (about 90 times at p50 there, 6 to 9 times here). Why the two differ was
 not examined; the bench host is a Linux virtual machine with a shared disk.
 
+## Implementation of the selective design
+
+Measured on 2026-12-28 on the development machine (macOS), not on a
+server, after the spec's "Design after the bench gate" was implemented on
+branch `fix/1046-selective-sync`. No bench host was used; the bench gate
+of that section is still to be run.
+
+### Tests on `main` and on the branch
+
+Run with the test files of the branch copied onto `origin/main` at
+`945b6d535`, then on the branch. "Fails on `main`" means it failed there
+in every run made (one run, and three for the kill tests).
+
+| Test (spec number) | On `main` | On the branch |
+|---|---|---|
+| `TestReturnedWriteIsInTheFile` and the WAL wrapper tests (1) | as recorded in "Tests and mutation checks" | pass |
+| `TestCommitNoSyncIsWrittenOutByALaterCommit` (2) | fails: the batch has no `CommitNoSync` | passes, 50 of 50 with `-count=50` |
+| `TestCommitNoSync` (3) | does not compile: no `Transaction.CommitNoSync` | passes |
+| `TestCommitNoSyncCallers` (3, the optional list of callers) | does not compile (same package) | passes |
+| `TestReserveSurvivesSIGKILL` (4) | 18 lost, 3 of 3 runs | 0 lost, 3 of 3 |
+| `TestMixedCommitsSurviveSIGKILL` (5) | 15, 16, 15 reserve entries lost; cache index consistent; tail 0 of 5 | 0 lost, 3 of 3; cache index consistent; tail 0 of 5 |
+| `TestUploadSessionSurvivesSIGKILL` (5) | 20 of 20 chunks lost and 0 pending, 3 of 3 | 20 of 20 readable and pending, 3 of 3 |
+| `TestUnsyncedCommitsAreNotWaitedFor` (6) | passes (on `main` every commit is unsynced; it guards the cost) | passes, 50 of 50 with `-count=50` |
+
+The new tests were also run once with the WAL-write build (the merge of
+PR #1057 before the selective change): the reserve and upload kill tests
+passed, the mixed test passed with the tail surviving (5 of 5), and test
+6 failed in all three subtests, as it must when every commit is synced.
+
+### Mutation checks
+
+Each mutation applied by a script that checks the file changed, runs the
+tests and restores the file. Every row of the spec's mutation table, and
+the WAL wrapper mutations of PR #1057, were caught:
+
+| Mutation | Caught by |
+|---|---|
+| `Batch.Commit` with `pebble.NoSync` | test 1 (batch commit), test 2, tests 4 and 5 (all three) |
+| `Batch.CommitNoSync` with `pebble.Sync` | test 2, test 6 (all subtests) |
+| `transaction.CommitNoSync` calls `Commit` | test 3, test 6 (all subtests) |
+| `transaction.Commit` asks for the batch's `CommitNoSync` | test 3, tests 4 and 5 (all three) |
+| slot-release fallback removed | test 3 |
+| `PutSync` fallback removed | test 3 |
+| `Cache.Getter` back to `Commit` | test 6, cache |
+| `Cache.Putter` back to `Commit` | test 6, cache |
+| upload session chunk puts synced | test 6, both upload subtests |
+| only the pin store's puts of a pinned upload synced | test 6, the pinned upload subtest |
+| upload session `Done` unsynced | test 5, upload |
+| reserve put (`reserve.put`'s transaction) unsynced | test 4, test 5 mixed |
+| `Store.Put`, `Store.Delete` with `pebble.NoSync` | test 1, put and delete |
+| WAL `Sync`, `SyncData`, `SyncTo` always real | `TestWALWriteFSMethods` (`SyncData` also `TestNoWALSyncPerWrite`) |
+| sync no-ops on every file | `TestPutSyncSurvivesResetToSyncedState`, `TestPowerLossKeepsClosedWALFiles` |
+| `PutSync` does not ask for a real sync | both `PutSync` tests, `TestNoWALSyncPerWrite` |
+| WAL file closed without a sync | `TestWALWriteFSMethods`, `TestPowerLossKeepsClosedWALFiles` |
+| recycled WAL file not wrapped | `TestNoWALSyncPerWrite` |
+| `OpenReadWrite` not wrapped | `TestWALWriteFSMethods` |
+| `New` changes the caller's options | `TestNewLeavesOptionsUnchanged` |
+| no WAL wrapper | `TestNoWALSyncPerWrite` |
+
+Not measured here: the cost of the implemented build. The local cost
+figures above are from the scratch build of the same design; the bench
+gate decides.
+
 ## What was not done
 
 - The kill measurements used no bench node, only the local chain, as asked.
