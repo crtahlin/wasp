@@ -126,10 +126,11 @@ func New(path string, opts *pebble.Options) (*Store, error) {
 		opts.FS = vfs.NewMem()
 		path = "mem"
 	} else {
-		// Every write commits with pebble.Sync, and this wrapper turns the
-		// WAL's syncs into no-ops: a write returns once it is with the
-		// operating system, so a killed process loses nothing, at the cost
-		// of a write call and no fsync (wasp #1046).
+		// Every write commits with pebble.Sync, except a batch ended with
+		// CommitNoSync, and this wrapper turns the WAL's syncs into no-ops:
+		// a write returns once it is with the operating system, so a killed
+		// process loses nothing, at the cost of a write call and no fsync
+		// (wasp #1046).
 		fs := opts.FS
 		if fs == nil {
 			fs = vfs.Default

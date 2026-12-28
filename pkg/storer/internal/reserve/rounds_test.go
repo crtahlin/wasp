@@ -53,6 +53,7 @@ func (s *indexStorage) Run(ctx context.Context, f func(transaction.Store) error)
 func (t *indexTrx) IndexStore() storage.IndexStore { return t.idx }
 func (t *indexTrx) ChunkStore() storage.ChunkStore { return t.cs }
 func (t *indexTrx) Commit() error                  { return nil }
+func (t *indexTrx) CommitNoSync() error            { return nil }
 
 // engines returns a fresh storage per index engine: in memory, leveldb and
 // pebble. leveldb and pebble position a PrefixAtStart query differently,

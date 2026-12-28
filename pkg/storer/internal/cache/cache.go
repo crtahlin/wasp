@@ -113,7 +113,10 @@ func (c *Cache) Putter(store transaction.Storage) storage.Putter {
 			return fmt.Errorf("failed adding chunk to chunkstore: %w", err)
 		}
 
-		if err := trx.Commit(); err != nil {
+		// Unsynced: a kill can lose this cache entry. The recovery at the
+		// next start frees the chunk's slot and the node fetches the chunk
+		// again when it is asked for it (wasp #1046).
+		if err := trx.CommitNoSync(); err != nil {
 			return fmt.Errorf("batch commit: %w", err)
 		}
 
@@ -173,7 +176,11 @@ func (c *Cache) Getter(store transaction.Storage) storage.Getter {
 			return nil, fmt.Errorf("failed adding cache entry: %w", err)
 		}
 
-		err = trx.Commit()
+		// Unsynced: a kill can lose this access-order update, which only
+		// leaves the chunk with the access time of its previous read. A
+		// synced commit here made every cached read wait for the WAL
+		// writer (wasp #1046).
+		err = trx.CommitNoSync()
 		if err != nil {
 			return nil, fmt.Errorf("batch commit: %w", err)
 		}

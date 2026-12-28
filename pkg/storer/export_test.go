@@ -227,6 +227,10 @@ func (db *DB) ValidateHeldPass(ctx context.Context) error { return db.validateHe
 // HeldCount returns the number of distinct held addresses.
 func (db *DB) HeldCount() uint64 { return db.held.count() }
 
+// CacheSize returns the cache size the storer counts, which it reads from
+// the cache index when it opens.
+func (db *DB) CacheSize() int64 { return db.cacheObj.Size() }
+
 // DeleteChunkForTest removes one chunk-store reference, as a crash or a
 // recovery prune might leave a held entry without its chunk.
 func (db *DB) DeleteChunkForTest(ctx context.Context, addr swarm.Address) error {

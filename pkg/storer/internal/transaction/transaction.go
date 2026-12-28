@@ -37,7 +37,24 @@ import (
 
 type Transaction interface {
 	Store
+	// Commit commits the transaction. On the Pebble index store it returns
+	// once the batch is written to the WAL file, so a killed process does
+	// not lose it (wasp #1046).
 	Commit() error
+	// CommitNoSync commits the transaction like Commit, except that on the
+	// Pebble index store it does not wait for the WAL write: a killed
+	// process can lose the batch until a later Commit writes it out. It
+	// commits as Commit when the transaction released a sharky slot or
+	// called PutSync, and when the index store's batch cannot commit
+	// unsynced (goleveldb, the in-memory store). Use it only where losing the transaction is harmless, and
+	// add the caller to the list in nosync_callers_test.go (wasp #1046).
+	CommitNoSync() error
+}
+
+// noSyncCommitter is a batch that can commit without waiting for the WAL
+// write. Only the Pebble batch implements it; storage.Batch is unchanged.
+type noSyncCommitter interface {
+	CommitNoSync() error
 }
 
 type Store interface {
@@ -82,7 +99,7 @@ func (s *store) StopAdmitting(still func(inside int64)) {
 type transaction struct {
 	start      time.Time
 	batch      storage.Batch
-	indexstore storage.IndexStore
+	indexstore *indexTrx
 	chunkStore *chunkStoreTrx
 	sharkyTrx  *sharkyTrx
 	metrics    metrics
@@ -105,7 +122,7 @@ func (s *store) NewTransaction(ctx context.Context) (Transaction, func()) {
 
 	b := s.bstore.Batch(ctx)
 
-	index := &indexTrx{s.bstore, b, s.metrics, s.gate, false}
+	index := &indexTrx{store: s.bstore, batch: b, metrics: s.metrics, gate: s.gate}
 	sharky := &sharkyTrx{s.sharky, s.metrics, nil, nil}
 
 	t := &transaction{
@@ -136,13 +153,13 @@ func (s *store) NewTransaction(ctx context.Context) (Transaction, func()) {
 // IndexStore returns a reader outside any transaction. Each call is
 // admitted on its own (wasp #634).
 func (s *store) IndexStore() storage.Reader {
-	return &indexTrx{s.bstore, nil, s.metrics, s.gate, true}
+	return &indexTrx{store: s.bstore, metrics: s.metrics, gate: s.gate, topLevel: true}
 }
 
 // ChunkStore returns a read-only chunk store outside any transaction. Each
 // call is admitted on its own (wasp #634).
 func (s *store) ChunkStore() storage.ReadOnlyChunkStore {
-	indexStore := &indexTrx{s.bstore, nil, s.metrics, s.gate, false}
+	indexStore := &indexTrx{store: s.bstore, metrics: s.metrics, gate: s.gate}
 	sharyTrx := &sharkyTrx{s.sharky, s.metrics, nil, nil}
 	return &chunkStoreTrx{indexStore, sharyTrx, s.chunkLocker, nil, s.metrics, true, s.gate}
 }
@@ -186,7 +203,15 @@ func (s *store) Close() error {
 	return errors.Join(s.bstore.Close(), s.sharky.Close())
 }
 
-func (t *transaction) Commit() (err error) {
+func (t *transaction) Commit() error {
+	return t.commit(false)
+}
+
+func (t *transaction) CommitNoSync() error {
+	return t.commit(true)
+}
+
+func (t *transaction) commit(noSync bool) (err error) {
 	defer func() {
 		t.metrics.MethodDuration.WithLabelValues("transaction", "success").Observe(time.Since(t.start).Seconds())
 	}()
@@ -200,8 +225,19 @@ func (t *transaction) Commit() (err error) {
 		t.sharkyTrx.writtenLocs = nil
 	}()
 
-	h := handleMetric("batch_commit", t.metrics)
-	err = t.batch.Commit()
+	// A released slot is freed only after the commit returns. If a kill
+	// lost an unsynced commit, the slot could already hold another chunk's
+	// data while the restarted node still points at it. PutSync inside a
+	// transaction only adds to the batch, so an unsynced commit would
+	// silently drop its promise. Both commit synced.
+	commit, label := t.batch.Commit, "batch_commit"
+	if noSync && len(t.sharkyTrx.releasedLocs) == 0 && !t.indexstore.putSync {
+		if b, ok := t.batch.(noSyncCommitter); ok {
+			commit, label = b.CommitNoSync, "batch_commit_nosync"
+		}
+	}
+	h := handleMetric(label, t.metrics)
+	err = commit()
 	h(&err)
 	if err != nil {
 		// since the batch commit has failed, we must release the written chunks from sharky.
@@ -357,6 +393,9 @@ type indexTrx struct {
 	// topLevel admits each call on its own: a reader outside any
 	// transaction (wasp #634).
 	topLevel bool
+	// putSync records that PutSync was called, so that the transaction
+	// commits synced even when it is ended with CommitNoSync (wasp #1046).
+	putSync bool
 }
 
 // admit admits one top-level call; inside a transaction, or for the index
@@ -440,9 +479,14 @@ func (s *indexTrx) CountContext(ctx context.Context, k storage.Key) (int, error)
 func (s *indexTrx) Put(i storage.Item) error { return s.batch.Put(i) }
 
 // PutSync puts into the transaction's batch: the batch is committed as a
-// whole, so a synced write of one item is not meaningful here.
-func (s *indexTrx) PutSync(i storage.Item) error { return s.batch.Put(i) }
-func (s *indexTrx) Delete(i storage.Item) error  { return s.batch.Delete(i) }
+// whole, so a synced write of one item is not meaningful here. It makes the
+// transaction commit synced, even when it is ended with CommitNoSync.
+func (s *indexTrx) PutSync(i storage.Item) error {
+	s.putSync = true
+	return s.batch.Put(i)
+}
+
+func (s *indexTrx) Delete(i storage.Item) error { return s.batch.Delete(i) }
 
 type sharkyTrx struct {
 	sharky       *sharky.Store
