@@ -14,7 +14,10 @@ loss. A fix is proposed in [spec.md](spec.md).
 The implemented fix was checked on the local chain on the same day (3 runs
 of condition D with the implemented build, no lost entry; see
 "Implementation check"). The cost measurement on a bench host (spec,
-measurement 2) has not been run yet; its steps are under "Bench cost run".
+measurement 2) ran on 2026-12-27 and 2026-12-28, with three runs of each
+build. Its result is negative: commits during reads of cached chunks were
+about 90 times slower at the median, and several smaller limits were also
+missed (see "Bench cost run").
 
 **How claims are labelled.** **Measured**: read from a run on 2026-12-24
 (node API answers, node logs, a read-only walk of the index store copied
@@ -527,8 +530,8 @@ not measured separately.
 
 ## Bench cost run
 
-Not run yet. The spec's measurement 2, written out as steps. The bench host
-is shared, so the run is scheduled separately.
+The spec's measurement 2, written out as steps. The results and the
+deviations from these steps follow them.
 
 1. On the bench-1 host, check that no other measurement runs, and pause
    `com.wasp.rchash` for the whole run (`test-bench.md`).
@@ -565,14 +568,184 @@ sample duration within the stock spread; device flushes per second within
 the stock spread. Any limit missed is a negative result, and then the timer
 alternative is measured the same way instead (spec, "Measurement").
 
+### Results, 2026-12-27 and 2026-12-28
+
+**Result: negative.** The implemented build missed several limits. The
+clearest miss is commit latency while cached chunks are read: `batch_commit`
+p50 rose from about 3.6 us to 307 to 355 us, against a limit of +0.1 ms.
+Under the spec, the change is therefore not accepted as designed, and the
+timer alternative is the next thing to measure. That was not done here.
+
+How claims in this section are labelled: **measured** means read from
+these runs (node API, `/metrics`, `/proc/diskstats`, `/proc/<pid>/io`, the
+node log). **Calculated** means arithmetic on measured values.
+**Hypothesis** means not checked.
+
+#### What ran
+
+- **Where**: the bench-1 host, which also runs the bench-1 mainnet node and
+  the bench-1 testnet node. A separate, unstaked wasp instance ran as the
+  login user. It had its own data directory, keys, configuration, API port
+  and p2p port. It ran on mainnet as a full node with swap off,
+  `reserve-capacity-doubling: 2` (as on the bench-1 mainnet node) and a
+  Pebble index store. The host's p2p port for the instance was not
+  forwarded, so all of its connections were outbound.
+- **Builds**: stock is `ff128787b`, the fix's merge base with `main`.
+  Implemented is `892986b13`, the head of the fix branch. Both were built
+  with `make binary` for linux/amd64, with go1.26.4 and
+  `GOEXPERIMENT=nogreenteagc`. Both carry the same one-line measurement
+  patch (see the deviations below). sha256: stock `1c230f5d...`,
+  implemented `b798d22e...`. The implemented binary contains the WAL
+  wrapper types, and the stock binary does not (checked in the binaries).
+- **Order and time**: stock, implemented, stock, implemented, stock,
+  implemented, back to back, from 2026-12-27 23:51 to 2026-12-28 08:03 CET.
+- **Each run**:
+  1. Stop the instance, delete everything in its data directory except
+     `keys/`, start the build.
+  2. Wait until the version matches, `/readiness` answers 200, warm-up is
+     over, the batch is usable and the node has at least 50 peers. This
+     took 732 to 841 s after the start (measured). Each run's version
+     string named its build's commit.
+  3. **Fill**: 3600 s of pull sync. The fill rate is the growth of
+     `reserveSize` divided by 3600 s.
+  4. **Cached reads**: one download of a 200 MB file that the fresh node
+     did not hold, from the network, with its checksum checked. Then three
+     more downloads of the same file. The phase figures cover only those
+     three.
+  5. **Uploads**: three `POST /bytes` of 200 MB of new random data each,
+     with `Swarm-Deferred-Upload: true`.
+  6. Wait until every upload chunk was pushed (210 to 241 s).
+  7. **Sample**: one `/rchash` at the node's `committedDepth`, which was 12
+     in every run. anchor1 is the node's overlay, which was the same in
+     every run, and anchor2 is a fixed random value.
+- **Snapshots**: `/metrics`, the disk's `/proc/diskstats` line and the
+  process's `/proc/<pid>/io` were read at each phase boundary. Percentiles
+  are interpolated within histogram buckets that are 25 % apart, so a
+  quoted p50 or p99 is good to about a quarter of its value.
+- **Matched state** (measured): every run had 50 to 53 peers at the start
+  of the fill and 80 to 84 at its end, storage radius 10 and committed
+  depth 12 at its end, and the same overlay. Every run's sample covered
+  635,354 to 635,688 chunks. Every download's checksum matched.
+- **Other load on the host**: `com.wasp.rchash` was paused for the whole
+  series. bench-2 made no sample in that time (its log). The bench-1
+  testnet node made one sample, from 04:10:15 to 04:12:37, in the first
+  four minutes of run 4's fill. Nothing else was measured on the host.
+  Its other nodes' disk traffic counts in the disk's figures.
+
+#### Deviations from the plan, and why
+
+- **Finer histogram buckets in both builds.** The transaction package's
+  `method_duration` histogram uses Prometheus' default buckets, whose
+  smallest is 5 ms. Every commit in the scratch benchmark took
+  microseconds, so a p50 or p99 read from the stock histogram would only
+  say "under 5 ms", and the 0.1 ms limit could not be checked. Both builds
+  set `Buckets: prometheus.ExponentialBuckets(1e-6, 1.25, 72)` on that
+  histogram and change nothing else. The histograms of the other packages
+  are unchanged.
+- **Storage incentives on.** The planned instance had them off. With them
+  off, `/rchash` dereferences a nil redistribution agent (code:
+  `pkg/api/rchash.go` has no guard, and `pkg/node/node.go` creates the
+  agent only when incentives are on). The instance is unstaked, so it
+  never plays (test-bench.md).
+- **A fixed `target-neighborhood`.** Without it, each fresh data directory
+  asks the suggester for a neighbourhood and can get a different one.
+  Overlay mining starts at nonce 0 (code: `pkg/util/nbhdutil/miner.go`), so
+  a fixed target gives the same overlay in every run.
+- **One batch for all runs**, not one per run. The funding was 0.1 xBZZ.
+  At the price on 2026-12-27, the 24 h minimum lifetime made one depth-18
+  batch cost about 0.08 xBZZ. The batch is mutable. Every run started
+  with an empty stamp issuer, so stamping work was the same in each run.
+- **The cached-read file is the previous run's third upload.** Run 1 read
+  a file uploaded before the series. Reusing the batch makes each run
+  restamp the indexes of earlier uploads, so a file is read before the
+  run's own uploads are pushed. Each file is 200 MB of random data.
+
+#### Per run
+
+Table: wasp #1046 bench cost run on the bench-1 host, mainnet, a fresh
+unstaked full node (swap off, doubling 2, Pebble). `batch_commit` p50 and
+p99 are in us, per phase. Measured, except the rate, which is calculated.
+
+| Run | Build | Fill rate (chunks/s) | Fill p50 / p99 | Cached-read p50 / p99 | Upload p50 / p99 | Uploads (s) | Cached reads (s) | Sample (s) |
+|---|---|---|---|---|---|---|---|---|
+| 1 | stock | 699.8 | 5.9 / 19.2 | 3.3 / 590 | 6.1 / 20.3 | 12.92, 15.27, 15.07 | 0.532, 0.611, 0.574 | 9.82 |
+| 2 | impl | 696.2 | 11.6 / 82.4 | 307 / 2367 | 14.2 / 130 | 13.55, 15.49, 16.22 | 0.578, 0.599, 0.685 | 10.42 |
+| 3 | stock | 678.7 | 5.9 / 19.2 | 3.7 / 904 | 5.9 / 20.3 | 12.63, 14.86, 15.17 | 0.645, 0.632, 0.600 | 11.90 |
+| 4 | impl | 665.0 | 12.2 / 198 | 313 / 2543 | 14.7 / 41.2 | 13.47, 16.45, 16.66 | 0.628, 0.645, 0.691 | 24.26 |
+| 5 | stock | 674.3 | 5.9 / 19.6 | 3.7 / 896 | 6.7 / 21.7 | 13.19, 15.85, 15.76 | 0.602, 0.656, 0.681 | 12.20 |
+| 6 | impl | 684.2 | 12.0 / 86.5 | 355 / 3331 | 15.9 / 184 | 13.71, 17.91, 18.93 | 0.692, 0.716, 0.780 | 12.33 |
+
+Each fill stored 2.39 to 2.52 million chunks. The first, uncached download
+took 196 to 221 s in every run (measured). Each phase made about 179,000
+commits in its three cached reads (calculated: 3 x about 53,000 chunks plus
+the tree), and 0.20 to 0.23 million commits in its uploads.
+
+#### Against the limits
+
+Table: the spec's pass limits, implemented runs (3) against stock runs (3),
+same conditions as above. Calculated from the table above.
+
+| Limit | Stock (range, mean) | Implemented (range) | Pass |
+|---|---|---|---|
+| Fill: p50 at most +0.1 ms | 5.9 to 5.9 us, mean 5.9 us | 11.6 to 12.2 us (+6.3 us at most) | pass |
+| Fill: p99 at most +1 ms | 19.2 to 19.6 us, mean 19.3 us | 82 to 198 us (+0.18 ms at most) | pass |
+| Cached reads: p50 at most +0.1 ms | 3.3 to 3.7 us, mean 3.6 us | 307 to 355 us (+0.35 ms at most) | **fail** |
+| Cached reads: p99 at most +1 ms | 590 to 904 us, mean 796 us | 2367 to 3331 us (+2.5 ms at most) | **fail** |
+| Uploads: p50 at most +0.1 ms | 5.9 to 6.7 us, mean 6.2 us | 14.2 to 15.9 us (+9.7 us at most) | pass |
+| Uploads: p99 at most +1 ms | 20.3 to 21.7 us, mean 20.8 us | 41 to 184 us (+0.16 ms at most) | pass |
+| Fill rate at least 95 % of the stock mean and not below the lowest stock run | 674.3 to 699.8, mean 684.2 (95 %: 650.0) | 665.0 to 696.2 | **fail** (run 4: 665.0, below 674.3) |
+| Upload durations at most 105 % of the stock mean | per upload position: means 12.92, 15.33, 15.33 s (105 %: 13.56, 16.09, 16.10 s) | 13.47 to 13.71, 15.49 to 17.91, 16.22 to 18.93 s | **fail** (5 of 9 above) |
+| Cached-read durations at most 105 % of the stock mean | per download position: means 0.593, 0.633, 0.618 s (105 %: 0.623, 0.664, 0.649 s) | 0.578 to 0.692, 0.599 to 0.716, 0.685 to 0.780 s | **fail** (5 of 9 above) |
+| Sample duration within the stock spread | 9.82 to 12.20 s | 10.42 to 24.26 s | **fail** (run 4) |
+| Device flushes per second within the stock spread: fill | 2.10 to 2.19 | 2.12 to 2.33 | **fail** (run 4: 2.33) |
+| Device flushes per second within the stock spread: cached reads | 18.7 to 36.4 | 31.8 to 36.2 | pass |
+| Device flushes per second within the stock spread: uploads | 9.52 to 11.02 | 9.55 to 10.31 | pass |
+
+How the misses differ (calculated):
+
+- **Cached-read commits are a large, consistent change.** The p50 is about
+  90 times the stock value in each of the three implemented runs, and the
+  ranges of the two builds are far apart. The process also made 48,000 to
+  55,000 write calls per second in that phase, against 18,000 to 23,000 for
+  stock (measured, `/proc/<pid>/io`). The downloads themselves slowed much
+  less: the mean of the nine cached reads was 0.668 s against 0.615 s, 9 %
+  slower.
+- **Uploads**: the mean of the nine implemented uploads was 15.82 s against
+  14.53 s for stock (+9 %). Run 6 was the slowest.
+- **The fill rate, the sample duration and the fill flushes each miss
+  because of run 4 alone.** The other two implemented runs are inside the
+  stock range on all three. Run 4's sample took 24.26 s for the same number
+  of chunks, twice the stock spread. The testnet node's sample overlapped
+  the start of run 4's fill but not its sample. Run 4's numbers are not
+  explained. Whether they come from the change or from the host cannot be
+  told from three runs.
+- **Fill and upload commits pass by a wide margin.** p50 roughly doubles
+  (about 6 us to about 12 to 16 us), and p99 grows by 0.06 to 0.18 ms.
+
+Hypothesis, not checked: during a download many reads of cached chunks
+commit at the same time. With `pebble.Sync`, each commit waits until
+Pebble's single WAL writer has written its record, so concurrent commits
+queue behind one another. With `pebble.NoSync` they return as soon as the
+record is in the memory buffer. During the fill, commits are fewer and
+mostly come one at a time (the batch lock in `reserve.put`), which would
+fit the much smaller difference there. A goroutine or mutex profile of the
+cached-read phase would test this.
+
+What the spec says follows from a negative result: the change is not
+implemented as designed, and the timer alternative is measured the same
+way, with the window it leaves stated (spec, "Measurement").
+
 ## What was not done
 
-- No bench node was used; local chain only, as asked.
+- The kill measurements used no bench node, only the local chain, as asked.
 - wasp on goleveldb (`storage-engine: leveldb`) was not killed. Its write
   path is the same as Bee's (code), and Bee lost nothing.
 - A power loss was not simulated.
-- The write cost was measured on the development machine only; see the
-  spec's measurement plan for a server disk.
+- The bench cost run measured one bench host only, a virtual machine with
+  a shared disk. The busy-node run (spec, measurement 3) and the timer
+  alternative were not run.
+- No profile was taken during the cached-read phase, so the cause of the
+  slower commits there is a hypothesis.
 - The upload in the B and D runs took as long as in A and C (3 min 39 s to
   3 min 46 s from start to full reserves in every run), but that time is
   mostly waiting for the chain and says nothing about write cost.
