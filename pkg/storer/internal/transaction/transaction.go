@@ -46,8 +46,9 @@ type Transaction interface {
 	// process can lose the batch until a later Commit writes it out. It
 	// commits as Commit when the transaction released a sharky slot or
 	// called PutSync, and when the index store's batch cannot commit
-	// unsynced (goleveldb, the in-memory store). Use it only where losing the transaction is harmless, and
-	// add the caller to the list in nosync_callers_test.go (wasp #1046).
+	// unsynced (goleveldb, the in-memory store). Use it only where losing
+	// the transaction is harmless, and add the caller to the list in
+	// nosync_callers_test.go (wasp #1046).
 	CommitNoSync() error
 }
 
@@ -230,15 +231,27 @@ func (t *transaction) commit(noSync bool) (err error) {
 	// data while the restarted node still points at it. PutSync inside a
 	// transaction only adds to the batch, so an unsynced commit would
 	// silently drop its promise. Both commit synced.
-	commit, label := t.batch.Commit, "batch_commit"
+	commit, unsynced := t.batch.Commit, false
 	if noSync && len(t.sharkyTrx.releasedLocs) == 0 && !t.indexstore.putSync {
 		if b, ok := t.batch.(noSyncCommitter); ok {
-			commit, label = b.CommitNoSync, "batch_commit_nosync"
+			commit, unsynced = b.CommitNoSync, true
 		}
 	}
-	h := handleMetric(label, t.metrics)
+	// Both kinds count as batch_commit, as on stock Bee: MethodDuration is
+	// sent to peers in the status protocol, and a label value of its own
+	// would tell them the node is not stock. Unsynced commits are timed
+	// again in a local histogram that is not sent (wasp #1046).
+	start := time.Now()
+	h := handleMetric("batch_commit", t.metrics)
 	err = commit()
 	h(&err)
+	if unsynced {
+		status := "success"
+		if err != nil {
+			status = "failure"
+		}
+		t.metrics.CommitNoSyncDuration.WithLabelValues(status).Observe(time.Since(start).Seconds())
+	}
 	if err != nil {
 		// since the batch commit has failed, we must release the written chunks from sharky.
 		for _, l := range t.sharkyTrx.writtenLocs {

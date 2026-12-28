@@ -503,12 +503,19 @@ measured below):
 - `Cache.Getter` and `Cache.Putter` call `CommitNoSync` instead of
   `Commit`. The upload session's `Put` uses a transaction ended with
   `CommitNoSync` instead of `db.storage.Run`.
-- The `batch_commit` duration metric of the transaction package gets a
-  second label value, `batch_commit_nosync`, for unsynced commits, so the
-  two kinds can be told apart on a node and in the bench gate, while the
-  sum of both still gives every commit (see "Bench gate, to run again").
-  This is a metric an operator can see, so it goes into
-  `docs/DIFFERENCES.md`.
+- Unsynced commits are timed in a histogram of their own,
+  `bee_transaction_commit_nosync_duration`, so that the bench gate can read
+  their latency. Both kinds of commit still count as `batch_commit` in the
+  transaction package's `method_duration` and `method_calls`, exactly as
+  on stock Bee. That histogram is one of the metrics a node sends to a
+  peer that asks for its status (the status protocol: `StatusMetrics` in
+  the storer, `encodeMetrics` in `pkg/status`), and a label value of its
+  own would let peers tell a wasp node from a stock one, which the operator
+  decided must not happen. The new histogram is collected by `Metrics()`
+  and not by `StatusMetrics()`. It is a metric an operator can see, so it
+  goes into `docs/DIFFERENCES.md`. (Amended during implementation, after
+  review. The first version of this section added a label value
+  `batch_commit_nosync` to `method_duration`.)
 
 Considered and not chosen for selecting the write option:
 
@@ -727,11 +734,12 @@ build) and measurement 2 (the bench cost run) are repeated with the
 implemented build, with the same plan, the same phases and the same pass
 limits as in "Measurement" above. Two changes to how it is read:
 
-- Record `batch_commit` and `batch_commit_nosync` separately per phase.
-  For the commit limits (p50 at most +0.1 ms, p99 at most +1 ms over the
-  stock mean), sum the histogram buckets of both label values for the
-  phase, then take p50 and p99 from the sum, so that every commit of the
-  phase counts, as before. Each kind is reported on its own as well.
+- Read the commit limits (p50 at most +0.1 ms, p99 at most +1 ms over
+  the stock mean) from `batch_commit` as before. It counts every commit of
+  the phase, synced and unsynced, as on a stock build. Report the
+  unsynced commits on their own from
+  `bee_transaction_commit_nosync_duration`; the synced ones are the
+  difference of the two histograms' buckets.
 - Record the `Report` commits per phase (`DB.Report` calls and their
   `batch_commit` share; with a stock build the count of `Report` calls from
   the pusher's metrics), and the reserve puts during the upload phase, so

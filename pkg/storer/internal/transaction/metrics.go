@@ -12,6 +12,11 @@ import (
 type metrics struct {
 	MethodCalls    *prometheus.CounterVec
 	MethodDuration *prometheus.HistogramVec
+	// CommitNoSyncDuration times the batch commits made without waiting
+	// for the WAL write. They are also in MethodDuration as batch_commit.
+	// It is a metric of its own, not a label value of MethodDuration,
+	// because StatusMetrics sends MethodDuration to peers (wasp #1046).
+	CommitNoSyncDuration *prometheus.HistogramVec
 }
 
 // newMetrics is a convenient constructor for creating new metrics.
@@ -36,6 +41,15 @@ func newMetrics() metrics {
 				Help:      "The duration each method call took.",
 			},
 			[]string{"method", "status"},
+		),
+		CommitNoSyncDuration: prometheus.NewHistogramVec(
+			prometheus.HistogramOpts{
+				Namespace: m.Namespace,
+				Subsystem: subsystem,
+				Name:      "commit_nosync_duration",
+				Help:      "The duration of batch commits that do not wait for the WAL write.",
+			},
+			[]string{"status"},
 		),
 	}
 }
