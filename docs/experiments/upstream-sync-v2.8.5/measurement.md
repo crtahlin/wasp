@@ -227,13 +227,26 @@ rules above change. Where it says nothing, the rules above apply.
 
 | Role | Commit | sha256 prefix of the linux/amd64 binary |
 |---|---|---|
-| Build under test: `origin/main`, which carries the sync (#1065) and the Bee version on the wire (#1070); this is the build the fleet gets next | `9628aa62b` | `93bf1293018bf0ee` |
+| Build under test, first chosen: `origin/main`, which carries the sync (#1065) and the Bee version on the wire (#1070) | `9628aa62b` | `93bf1293018bf0ee` |
+| Build under test for the soak (see below): `origin/main` with #1075 | `af8c8adee` | `ed83548031211eea` |
 | Comparison: v0.1.6-rc.3 release asset | `a84719d7` | `92118f94359bb4a8` |
 
 The main build is built with `make binary` for linux/amd64 from a clean
 checkout and carries `GOEXPERIMENT=nogreenteagc` (`go version -m`). It
 replaces the sync branch build `c47dcdf83` of the runs above, because the
 fleet will get `main`, not the branch.
+
+**Change made during the rc.3 windows, before the soak started:** the fleet
+build must also carry #1075 (merged as `af8c8adee`, #1077), which changes
+only where the storer's duration metrics are recorded, so that the labels in
+the status protocol match Bee v2.8.5; `git diff 9628aa62b af8c8adee` touches
+`pkg/storer` metrics code and tests and documentation only. The soak and the
+reserve samples on main therefore run `af8c8adee` (linux/amd64 sha256
+prefix `ed83548031211eea`, built with `make binary` from a clean export of
+that commit, `GOEXPERIMENT=nogreenteagc`). Condition 2 had already started
+on the local chain with `9628aa62b` in its main arm and light origin and
+keeps that build to the end of the series; the results say which commit
+each run and window used.
 
 ### The node for conditions 1, 3 and 4
 
