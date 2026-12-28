@@ -561,7 +561,9 @@ func (db *DB) ReserveContains(addr swarm.Address, batchID, stampHash []byte) (ha
 
 	dur := captureDuration(time.Now())
 	defer func() {
-		db.metrics.MethodCallsDuration.WithLabelValues("reserve", "ReserveContains").Observe(dur())
+		// local only: Bee has no ReserveContains, so a status snapshot
+		// must not carry it (wasp #1075)
+		db.metrics.MethodCallsLocalDuration.WithLabelValues("reserve", "ReserveContains").Observe(dur())
 		if err == nil {
 			db.metrics.MethodCalls.WithLabelValues("reserve", "ReserveContains", "success").Inc()
 		} else {

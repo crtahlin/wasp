@@ -10,7 +10,7 @@ user agent match stock Bee. The status protocol still tells a wasp node
 apart.
 
 A peer that asks for a node's status receives a snapshot of three metric
-collectors: storer `bee_storer_method_calls_duration`, the storer
+collectors: storer `bee_localstore_method_calls_duration`, the storer
 transaction `MethodDuration`, and libp2p `HeadersExchangeDuration`
 (`pkg/node/node.go`, `statusMetricsRegistry`). `status.encodeMetrics`
 (`pkg/status/status.go`) sends each one in Prometheus text format, so the
@@ -57,8 +57,8 @@ a stock node by its labels, help text or buckets.
 
 ## Design
 
-- **New collector.** `bee_storer_method_calls_local_duration` is a histogram
-  with the same labels and buckets as `bee_storer_method_calls_duration`. It
+- **New collector.** `bee_localstore_method_calls_local_duration` is a histogram
+  with the same labels and buckets as `bee_localstore_method_calls_duration`. It
   is registered with the node's own `/metrics` (`Metrics()`), and **not**
   returned by `StatusMetrics()`.
 - **What moves to it.** `DB.ReserveContains` and the local ingest putter
@@ -101,8 +101,8 @@ stay green.
 
 It goes out with the next build the fleet installs, after #1066. Rollback is
 the previous binary. Local dashboards that read `ReserveContains` or
-`localingest` from `bee_storer_method_calls_duration` must read
-`bee_storer_method_calls_local_duration` instead.
+`localingest` from `bee_localstore_method_calls_duration` must read
+`bee_localstore_method_calls_local_duration` instead.
 
 ## Upstream portability
 

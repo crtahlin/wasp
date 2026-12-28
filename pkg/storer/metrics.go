@@ -58,11 +58,19 @@ type metrics struct {
 	EvictionPauseCapped             prometheus.Counter
 	EvictionRemaining               prometheus.Gauge
 	EvictionExpiredBatchesRemaining prometheus.Gauge
+
+	// MethodCallsLocalDuration is MethodCallsDuration for the methods and
+	// components only wasp has. It is not part of StatusMetrics, so a
+	// status snapshot carries only label values stock Bee also has (wasp
+	// #1075).
+	MethodCallsLocalDuration *prometheus.HistogramVec
 }
 
 // newMetrics is a convenient constructor for creating new metrics.
 func newMetrics() metrics {
 	const subsystem = localstoreSubsystem
+	// the labels of both duration histograms, which must stay the same
+	durationLabels := []string{"component", "method"}
 
 	return metrics{
 		MethodCalls: prometheus.NewCounterVec(
@@ -81,7 +89,16 @@ func newMetrics() metrics {
 				Name:      "method_calls_duration",
 				Help:      "Duration of method calls.",
 			},
-			[]string{"component", "method"},
+			durationLabels,
+		),
+		MethodCallsLocalDuration: prometheus.NewHistogramVec(
+			prometheus.HistogramOpts{
+				Namespace: m.Namespace,
+				Subsystem: subsystem,
+				Name:      "method_calls_local_duration",
+				Help:      "Duration of method calls of the components and methods that are not sent in a status snapshot (wasp #1075).",
+			},
+			durationLabels,
 		),
 		ReserveSize: prometheus.NewGauge(
 			prometheus.GaugeOpts{
@@ -445,7 +462,7 @@ type putterWithMetrics struct {
 func (m putterWithMetrics) Put(ctx context.Context, chunk swarm.Chunk) error {
 	dur := captureDuration(time.Now())
 	err := m.Putter.Put(ctx, chunk)
-	m.metrics.MethodCallsDuration.WithLabelValues(m.component, "Put").Observe(dur())
+	m.metrics.durationFor(m.component).WithLabelValues(m.component, "Put").Observe(dur())
 	if err == nil {
 		m.metrics.MethodCalls.WithLabelValues(m.component, "Put", "success").Inc()
 	} else {
@@ -467,13 +484,29 @@ type getterWithMetrics struct {
 func (m getterWithMetrics) Get(ctx context.Context, address swarm.Address) (swarm.Chunk, error) {
 	dur := captureDuration(time.Now())
 	chunk, err := m.Getter.Get(ctx, address)
-	m.metrics.MethodCallsDuration.WithLabelValues(m.component, "Get").Observe(dur())
+	m.metrics.durationFor(m.component).WithLabelValues(m.component, "Get").Observe(dur())
 	if err == nil || errors.Is(err, storage.ErrNotFound) {
 		m.metrics.MethodCalls.WithLabelValues(m.component, "Get", "success").Inc()
 	} else {
 		m.metrics.MethodCalls.WithLabelValues(m.component, "Get", "failure").Inc()
 	}
 	return chunk, err
+}
+
+// localComponents are the metric components only wasp has. Their durations
+// go to MethodCallsLocalDuration, which a status snapshot does not carry
+// (wasp #1075).
+var localComponents = map[string]bool{
+	"localingest": true,
+}
+
+// durationFor returns the duration histogram for component: the local one
+// for a component only wasp has, the shared one otherwise.
+func (m metrics) durationFor(component string) *prometheus.HistogramVec {
+	if localComponents[component] {
+		return m.MethodCallsLocalDuration
+	}
+	return m.MethodCallsDuration
 }
 
 // captureDuration returns a function that returns the duration since the given start.

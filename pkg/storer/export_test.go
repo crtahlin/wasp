@@ -328,3 +328,6 @@ func (s gatedStorage) StopAdmitting(func(int64)) { <-s.release }
 func BlockStoreWork(db *DB, release <-chan struct{}) {
 	db.storage = gatedStorage{release: release}
 }
+
+// LocalComponents is localComponents (wasp #1075).
+var LocalComponents = localComponents
