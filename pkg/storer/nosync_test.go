@@ -21,13 +21,16 @@ import (
 	"github.com/ethersphere/bee/v2/pkg/storer"
 	"github.com/ethersphere/bee/v2/pkg/storer/internal/cache"
 	"github.com/ethersphere/bee/v2/pkg/storer/internal/chunkstore"
+	"github.com/ethersphere/bee/v2/pkg/storer/internal/upload"
 	"github.com/ethersphere/bee/v2/pkg/swarm"
 )
 
 // copyIndexStore copies the open storer's index store directory to a fresh
 // directory and opens the copy read-only. That is what a start after a kill
 // finds: what the process handed to the operating system, nothing more.
-// Opening replays the WAL.
+// Opening replays the WAL. The LOCK file is left out: it holds no data, the
+// copy is opened with its own lock, and on Windows the open store's lock on
+// it makes it unreadable.
 func copyIndexStore(t *testing.T, dataDir string) *pebblestore.Store {
 	t.Helper()
 	src := filepath.Join(dataDir, "indexstore")
@@ -37,7 +40,7 @@ func copyIndexStore(t *testing.T, dataDir string) *pebblestore.Store {
 		t.Fatal(err)
 	}
 	for _, e := range entries {
-		if !e.Type().IsRegular() {
+		if !e.Type().IsRegular() || e.Name() == "LOCK" {
 			continue
 		}
 		in, err := os.Open(filepath.Join(src, e.Name()))
@@ -180,5 +183,43 @@ func TestUnsyncedCommitsAreNotWaitedFor(t *testing.T) {
 				t.Error("the last upload put's chunk entry is in the copy: the upload put was synced")
 			}
 		})
+	}
+}
+
+// A push report stays synced: it is not one of the kinds the spec lets
+// commit unsynced, and a lost report would make the pusher send the chunk
+// again or leave a tag's counters behind (wasp #1046). A report of a sent
+// chunk only updates the tag, so it releases no slot and the slot-release
+// fallback cannot hide an unsynced commit here.
+func TestReportStaysSynced(t *testing.T) {
+	st, dir := openQuietStorer(t)
+	ctx := context.Background()
+
+	tag, err := st.NewSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, err := st.Upload(ctx, false, tag.TagID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch := postagetesting.MustNewBatch()
+	ch := chunk.GenerateTestRandomChunk().WithStamp(postagetesting.MustNewBatchStamp(batch.ID))
+	if err := session.Put(ctx, ch); err != nil {
+		t.Fatal(err)
+	}
+	if err := session.Done(ch.Address()); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Report(ctx, ch, storage.ChunkSent); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := upload.TagInfo(copyIndexStore(t, dir), tag.TagID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Sent != 1 {
+		t.Fatalf("tag sent count in the copy = %d, want 1: the report was not synced", got.Sent)
 	}
 }

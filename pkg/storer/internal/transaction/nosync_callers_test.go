@@ -13,23 +13,36 @@ import (
 	"testing"
 )
 
-// allowedNoSyncCallers lists every non-test file under pkg and cmd that
-// calls CommitNoSync or takes it as a method value, with the number of
-// uses. A commit made with CommitNoSync can be lost to a
-// killed process, so each new caller needs a deliberate decision that losing
-// it is harmless (wasp #1046, spec "Design after the bench gate"), and a
-// change to this list.
-var allowedNoSyncCallers = map[string]int{
-	// The access-order update of a cached chunk, and adding a chunk to
-	// the cache.
-	"pkg/storer/internal/cache/cache.go": 2,
-	// The chunk puts of an upload session; its Done stays synced.
-	"pkg/storer/uploadstore.go": 1,
-	// transaction.CommitNoSync asks the batch.
-	"pkg/storer/internal/transaction/transaction.go": 1,
+// A commit made with CommitNoSync can be lost to a killed process, so each
+// new use needs a deliberate decision that losing it is harmless (wasp
+// #1046, spec "Design after the bench gate"), and a change to these lists.
+// They count, per non-test file under pkg and cmd, the uses of CommitNoSync
+// (calls and method values) and the calls of the storer's runNoSync helper,
+// which ends a transaction with CommitNoSync.
+var allowedNoSyncUses = map[string]map[string]int{
+	"CommitNoSync": {
+		// The access-order update of a cached chunk, and adding a chunk
+		// to the cache.
+		"pkg/storer/internal/cache/cache.go": 2,
+		// runNoSync.
+		"pkg/storer/uploadstore.go": 1,
+		// transaction.CommitNoSync asks the batch.
+		"pkg/storer/internal/transaction/transaction.go": 1,
+	},
+	"runNoSync": {
+		// The chunk puts of an upload session, upload store and pin
+		// store; its Done stays synced.
+		"pkg/storer/uploadstore.go": 2,
+	},
 }
 
-var noSyncCall = regexp.MustCompile(`\.CommitNoSync\b`)
+var noSyncPatterns = map[string]*regexp.Regexp{
+	"CommitNoSync": regexp.MustCompile(`\.CommitNoSync\b`),
+	// A call, not the definition.
+	"runNoSync": regexp.MustCompile(`(?m)(^|[^\w])runNoSync\(`),
+}
+
+var runNoSyncDefinition = regexp.MustCompile(`func runNoSync\(`)
 
 func TestCommitNoSyncCallers(t *testing.T) {
 	t.Parallel()
@@ -42,7 +55,7 @@ func TestCommitNoSyncCallers(t *testing.T) {
 		t.Fatalf("module root not found at %s: %v", root, err)
 	}
 
-	found := make(map[string]int)
+	found := map[string]map[string]int{"CommitNoSync": {}, "runNoSync": {}}
 	for _, dir := range []string{"pkg", "cmd"} {
 		err := filepath.WalkDir(filepath.Join(root, dir), func(path string, d fs.DirEntry, err error) error {
 			if err != nil {
@@ -55,12 +68,19 @@ func TestCommitNoSyncCallers(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			if n := len(noSyncCall.FindAll(b, -1)); n > 0 {
-				rel, err := filepath.Rel(root, path)
-				if err != nil {
-					return err
+			rel, err := filepath.Rel(root, path)
+			if err != nil {
+				return err
+			}
+			rel = filepath.ToSlash(rel)
+			for name, re := range noSyncPatterns {
+				n := len(re.FindAll(b, -1))
+				if name == "runNoSync" {
+					n -= len(runNoSyncDefinition.FindAll(b, -1))
 				}
-				found[filepath.ToSlash(rel)] = n
+				if n > 0 {
+					found[name][rel] = n
+				}
 			}
 			return nil
 		})
@@ -69,16 +89,18 @@ func TestCommitNoSyncCallers(t *testing.T) {
 		}
 	}
 
-	for file, n := range found {
-		if want, ok := allowedNoSyncCallers[file]; !ok {
-			t.Errorf("%s calls CommitNoSync %d times and is not in the allowed list", file, n)
-		} else if n != want {
-			t.Errorf("%s calls CommitNoSync %d times, the allowed list says %d", file, n, want)
+	for name, allowed := range allowedNoSyncUses {
+		for file, n := range found[name] {
+			if want, ok := allowed[file]; !ok {
+				t.Errorf("%s uses %s %d times and is not in the allowed list", file, name, n)
+			} else if n != want {
+				t.Errorf("%s uses %s %d times, the allowed list says %d", file, name, n, want)
+			}
 		}
-	}
-	for file, want := range allowedNoSyncCallers {
-		if _, ok := found[file]; !ok {
-			t.Errorf("%s is in the allowed list with %d calls but calls CommitNoSync none", file, want)
+		for file, want := range allowed {
+			if _, ok := found[name][file]; !ok {
+				t.Errorf("%s is in the allowed list with %d uses of %s but has none", file, want, name)
+			}
 		}
 	}
 }

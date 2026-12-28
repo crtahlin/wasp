@@ -147,11 +147,20 @@ func sigkillMixedChild(ctx context.Context, st *storer.DB) {
 // sigkillUploadChild makes one upload session of uploadChunks chunks and
 // ends it with Done. Nothing is written after Done.
 func sigkillUploadChild(ctx context.Context, st *storer.DB) {
+	sigkillUpload(ctx, st, false)
+}
+
+// sigkillPinnedUploadChild is sigkillUploadChild with a pinned upload.
+func sigkillPinnedUploadChild(ctx context.Context, st *storer.DB) {
+	sigkillUpload(ctx, st, true)
+}
+
+func sigkillUpload(ctx context.Context, st *storer.DB, pin bool) {
 	tag, err := st.NewSession()
 	if err != nil {
 		sigkillExit("new session", err)
 	}
-	session, err := st.Upload(ctx, false, tag.TagID)
+	session, err := st.Upload(ctx, pin, tag.TagID)
 	if err != nil {
 		sigkillExit("upload", err)
 	}
@@ -174,6 +183,7 @@ var sigkillChildren = map[string]func(context.Context, *storer.DB){
 	"TestReserveSurvivesSIGKILL":       sigkillReserveChild,
 	"TestMixedCommitsSurviveSIGKILL":   sigkillMixedChild,
 	"TestUploadSessionSurvivesSIGKILL": sigkillUploadChild,
+	"TestPinnedUploadSurvivesSIGKILL":  sigkillPinnedUploadChild,
 }
 
 // sigkillChild runs the child of test name in dir, prints a ready line and
@@ -345,8 +355,35 @@ func TestUploadSessionSurvivesSIGKILL(t *testing.T) {
 	if !parent {
 		return
 	}
+	checkUploadAfterKill(t, st, addrs[kindUpload])
+}
 
+// A pinned upload whose Done has returned must keep its pin collection
+// after a SIGKILL: Done closes the upload and the pin collection with two
+// synced commits, after the unsynced chunk puts of both stores (wasp
+// #1046).
+func TestPinnedUploadSurvivesSIGKILL(t *testing.T) {
+	addrs, st, parent := runSigkillChild(t)
+	if !parent {
+		return
+	}
 	uploaded := addrs[kindUpload]
+	checkUploadAfterKill(t, st, uploaded)
+	if len(uploaded) == 0 {
+		return
+	}
+	root := uploaded[len(uploaded)-1]
+	has, err := st.HasPin(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !has {
+		t.Error("pin collection of the upload is missing after SIGKILL")
+	}
+}
+
+func checkUploadAfterKill(t *testing.T, st *storer.DB, uploaded []swarm.Address) {
+	t.Helper()
 	if len(uploaded) != uploadChunks {
 		t.Fatalf("child reported %d upload chunks, want %d", len(uploaded), uploadChunks)
 	}

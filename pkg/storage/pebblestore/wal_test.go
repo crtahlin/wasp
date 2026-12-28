@@ -40,6 +40,9 @@ func (i *walItem) String() string           { return i.id }
 // the store that writes them is still open, which is what a later start
 // finds on the disk after the process was killed: what the process handed
 // to the operating system, nothing more.
+//
+// The LOCK file is left out: it holds no data, the copy is opened with its
+// own lock, and on Windows the open store's lock on it makes it unreadable.
 func copyDir(t *testing.T, src, dst string) {
 	t.Helper()
 	entries, err := os.ReadDir(src)
@@ -47,7 +50,7 @@ func copyDir(t *testing.T, src, dst string) {
 		t.Fatal(err)
 	}
 	for _, e := range entries {
-		if !e.Type().IsRegular() {
+		if !e.Type().IsRegular() || e.Name() == "LOCK" {
 			continue
 		}
 		in, err := os.Open(filepath.Join(src, e.Name()))
