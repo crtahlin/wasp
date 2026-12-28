@@ -6,6 +6,12 @@ Area: storage. Evidence: [measurement.md](measurement.md). Found by
 Affects upstream: no (Bee has no Pebble index store; see "Upstream
 portability").
 
+**Amended 2026-12-28.** The design below ("WAL-write": every commit waits
+for its log write) was implemented in PR #1057 and failed its bench gate.
+The design that replaces it is in "Design after the bench gate" at the end
+of this file; where the two differ, that section wins. The sections in
+between are kept as the record of the first design.
+
 ## Terms
 
 - **Index store**: the key-value database in `localstore/indexstore`. Its
@@ -354,5 +360,318 @@ commit on the paths listed under "Alternatives considered".
 
 `storage-engine: leveldb` is not an answer for running nodes: it applies
 only to a new data directory, and an existing Pebble directory stays Pebble.
+
+## Design after the bench gate
+
+Amended 2026-12-28. This section replaces "Design", "Tests, written first",
+"Cost" and "Measurement" above where they differ. Evidence:
+measurement.md, "Local evaluation after the bench gate" (this branch), and
+the bench cost run of the first design in measurement.md on branch
+`fix/1046-pebble-wal-write` at `b1bd826ef` (PR #1057).
+
+Terms added here:
+
+- **Synced commit**: a commit made with `pebble.Sync`. With the WAL wrapper
+  of the first design it waits until Pebble has written the record to the
+  WAL file with a `write` call, and makes no `fsync`. (Above, "synced
+  write" meant a write with an `fsync`; in this section it does not.)
+- **Unsynced commit**: a commit made with `pebble.NoSync`, as every commit
+  is on `main` today. It returns once the record is in Pebble's in-memory
+  WAL block.
+- **Prefix rule**: Pebble's WAL is one sequential stream, and a synced
+  commit returns only after its record and every record before it, synced
+  or not, are in the file. So after a kill the store always holds a prefix
+  of the commit history: everything up to some point, nothing after it.
+
+### What the gate showed
+
+The first design (every commit synced) failed its bench gate. Measured on
+the bench-1 host, 3 runs per build: `batch_commit` p50 while cached chunks
+were read rose from 3.3 to 3.7 us (stock) to 307 to 355 us, about 90 times,
+and p99 from 0.6 to 0.9 ms to 2.4 to 3.3 ms; the cached-read downloads took
+9 % longer on average and the uploads 9 % longer, both above the 105 %
+limit in 5 of 9 cases. Fill and upload commits stayed within their limits.
+The fill rate, the sample duration and the fill flushes missed only in one
+run (run 4), which is not explained.
+
+Why the cached reads (code, plus a hypothesis): every local read of a
+cached chunk commits a batch to move the chunk in the cache's access order
+(`Cache.Getter`, `pkg/storer/internal/cache/cache.go`), and a download makes
+many such reads at once. With every commit synced, each of those commits
+waits for Pebble's single WAL writer goroutine. That concurrent commits
+queue there is a hypothesis (no profile was taken on the bench). On this
+development machine (macOS) the same change made cached-read commits 6 to
+9 times slower at p50 (2.0 to 2.2 us against 12.8 to 18.9 us) and up to
+3.5 ms at p99 (measured, 6 runs each), which fits the hypothesis but is far
+smaller than on the bench host.
+
+### The design
+
+Commits stay synced by default. Three kinds of transaction commit unsynced,
+because losing them on a kill is harmless or is already covered by a later
+synced commit:
+
+1. **`Cache.Getter`**: the access-order update of a cached chunk on every
+   local read (delete the old order entry, put a new one, put the cache
+   entry).
+2. **`Cache.Putter`**: adding a chunk to the cache after a network fetch.
+3. **The chunk puts of an upload session** (`DB.Upload`, the session's
+   `Put`: the upload store's entries and, for a pinned upload, the pin
+   store's). The session's `Done`, which closes the upload and pin
+   collections, stays synced. By the prefix rule, `Done` returning means
+   every chunk put of the session before it is in the file. The API answers
+   an upload only after `Done` (code: `/bytes`, `/bzz`, `/chunks`, `/soc`,
+   `/feeds`; the chunk stream uses `DirectUpload`, which does not write the
+   upload store), so no upload that the client was told is stored can be
+   lost to a kill. The scratch build made only the upload store's puts
+   unsynced; the pin store's puts of a pinned upload were not measured and
+   follow the same reasoning.
+
+Everything else stays synced, as in the first design: reserve puts and
+evictions, the stamp index and chunk stamps (written inside those
+transactions), pins outside upload sessions, the cache eviction
+(`Cache.RemoveOldest`), the cache copy of evicted reserve chunks
+(`ShallowCopy`), push reports (`DB.Report`), upload session creation and
+deletion, migrations, and direct `Store.Put` and `Store.Delete`.
+
+How a transaction chooses (code, and a scratch build that does this,
+measured below):
+
+- `transaction.Transaction` gets a second commit method, `CommitNoSync()`.
+  It does what `Commit` does, except that it asks the index store's batch
+  for an unsynced commit, through an optional interface
+  (`interface{ CommitNoSync() error }`) that only the Pebble batch
+  implements. A batch without it (goleveldb, the in-memory store) gets
+  `Commit`, which for goleveldb already hands the record to the operating
+  system. `storage.Batch` itself does not change.
+- `pebblestore.Batch.Commit` commits with `pebble.Sync`, the new
+  `Batch.CommitNoSync` with `pebble.NoSync`. Both share one body.
+- `CommitNoSync` falls back to a synced commit when the transaction has
+  released a sharky slot (a chunk's data slot in the shard files). A
+  release takes effect after the commit returns, and a slot released by a
+  commit that a kill later loses could already hold another chunk's data.
+  None of the three kinds above releases a slot today (code: they only
+  write new slots or raise a chunk's reference count); the fallback keeps
+  that true if one of them changes.
+- `Cache.Getter` and `Cache.Putter` call `CommitNoSync` instead of
+  `Commit`. The upload session's `Put` uses a transaction ended with
+  `CommitNoSync` instead of `db.storage.Run`.
+- The `batch_commit` duration metric of the transaction package gets a
+  second label value, `batch_commit_nosync`, for unsynced commits, so the
+  two kinds can be told apart on a node and in the bench gate. This is a
+  metric an operator can see, so it goes into `docs/DIFFERENCES.md`.
+
+Considered and not chosen for selecting the write option:
+
+- A marker in the transaction's context, read by the Pebble batch (the
+  batch already holds the context). Fewer lines, but invisible in the types:
+  a marked context passed further down would silently turn other commits
+  unsynced, which is exactly the failure this issue is about.
+- Deciding by the key namespaces in the batch. A cache put also writes
+  chunk store entries, so the rule would need exceptions, and nothing at the
+  call site would show it.
+
+The WAL wrapper stays as amended on the PR branch: WAL syncs are no-ops,
+except that closing a WAL file syncs it (Pebble relies on that after a power
+loss) and `PutSync` gets a real sync through the counter in the wrapper.
+`Store.Put` and `Store.Delete` stay synced.
+
+### Ordering: what an unsynced commit can and cannot do to a synced one
+
+Code, Pebble v1.1.5 (`commit.go`, `record/log_writer.go`):
+
+- **A later synced commit writes out every earlier unsynced one.** Each
+  commit appends its record to the WAL under the commit pipeline's lock, in
+  sequence-number order (`commitPipeline.prepare`). The WAL writer, when
+  woken for a sync, writes everything appended so far, and its comment
+  states the guarantee: "when a sync is requested, any previously queued
+  flush work will be synced" (`flushLoop`). So a synced commit cannot leave
+  an earlier record, synced or not, in the buffer. Measured: in the scratch
+  build, reserve puts interleaved with unsynced cached reads lost no reserve
+  entry in 3 of 3 kills, and an upload's chunk puts survived because its
+  `Done` was synced, and were all lost (20 of 20, 3 of 3 runs) when `Done`
+  was made unsynced as a mutation.
+- **An unsynced commit after a synced one does not delay it.** The
+  unsynced commit adds no sync waiter. It takes the commit pipeline's lock
+  for its append, and if its record is appended before the WAL writer reads
+  the buffer, that write carries a few hundred more bytes. Publishing (making
+  a batch visible to reads) does not wait for a WAL write: a synced batch
+  marks itself applied before it waits for its sync, so later batches are
+  published without waiting for it (`commitPipeline.publish`). Measured on
+  macOS (the mixed phase in measurement.md, 3 runs each): with 64 readers
+  reading cached chunks during a reserve fill, the synced fill commits took
+  14.9 to 16.5 us at p50 and 62 to 70 us at p99, against 5.0 to 5.4 us and
+  14 to 19 us for the same commits with no readers, and against 17.3 to
+  17.8 us and 471 to 559 us when the readers' commits were synced too (the
+  first design). How much of the rise from 5 us comes from the unsynced
+  appends and how much from the readers competing for CPU and locks was not
+  separated; that a reader's unsynced commit never waits for a fill commit's
+  WAL write is from the code.
+- **What a kill can lose**: only unsynced commits made after the last
+  synced commit, at most one 32 KiB WAL block. By the prefix rule the store
+  after the restart is a state the node really had: every batch is applied
+  whole or not at all (measurement.md, point 2 of the results), so no
+  cache entry is separated from its order entry and no chunk store entry
+  from its cache entry.
+
+### What it protects, and what it does not
+
+Protected against a kill (no loss once the commit has returned):
+
+- the reserve: puts, evictions, the batch-radius and chunk-bin entries, bin
+  counters, chunk stamps and the stamp index, so the reserve sample after a
+  restart is the one the node had (the sample reads reserve entries only:
+  `reserve.ChunkBinItem` in `pkg/storer/sample.go`);
+- uploads, from the moment the session's `Done` returns; pins;
+- push reports, the cache eviction and everything else not listed below.
+
+Measured for the reserve with a scratch build of this design (selective
+mode, upload puts still synced) on the local chain, condition D, 3 runs:
+the scratch node lost no reserve entry (2786 before and after, at 60 s and
+240 s), while the stock node killed in the same second lost 23, 22 and 25.
+
+Not protected against a kill:
+
+- **The cache access order.** A lost access-order update leaves the chunk
+  with the access time of its previous read. The order only decides which
+  cached chunk is evicted first when the cache is full, so the chunk may be
+  evicted a little earlier than it would have been. No chunk data, reserve
+  entry or sample input depends on it, and every update is one whole batch,
+  so the cache index stays consistent. This is harmless.
+- **A chunk added to the cache just before the kill.** Its index entries are
+  lost, its data slot is marked free by the recovery at the next start
+  (code: the recovery rebuilds the free slots from the retrieval entries),
+  and the node fetches the chunk from the network again when it is next
+  asked for it. The cache is a best-effort store for bandwidth income, not
+  part of the reserve. Harmless for the stake; it can cost one extra fetch
+  per lost chunk.
+- **The chunk puts of an upload whose `Done` has not returned.** The client
+  has had no answer and must send the upload again, as it would if the node
+  had been killed while receiving it.
+- **Anything on a power loss.** Unchanged from the first design: WAL-write
+  protects against a killed process, as goleveldb and Bee do, not against a
+  power loss.
+
+### Alternatives measured locally
+
+Both measured on macOS with scratch builds (measurement.md), 3 runs per
+condition at least.
+
+- **Every commit unsynced, plus a timer that writes the WAL buffer out
+  every 100 ms when there were writes** (`DB.LogData(nil, pebble.Sync)`
+  with the WAL wrapper, so no `fsync`). Costs the same as today on every
+  path measured (commit p50 within 0.1 us of stock in every phase) and at
+  most ten extra `write` calls a second. But it keeps a loss window for
+  every kind of write, reserve puts included: killed right after its last
+  put, the scratch build lost 18 of 200 reserve entries in 3 of 3 runs,
+  exactly as stock does; killed 250 ms later it lost none (3 of 3). Any lost
+  reserve entry can change the sample, so this lowers the risk without
+  removing it. Not chosen.
+- **The same selection without the upload change** (uploads synced per
+  chunk). Upload put commits measured 4.1 to 5.0 us p50 against 1.4 to 1.7
+  us stock, and the upload phase took 14 to 15 % longer (means, 18 sessions
+  each). The upload duration limit is one the first design already missed
+  at +9 % on the bench, so this was not chosen either. With the upload
+  change, the upload phase took the same time as stock (100 % of the stock
+  mean).
+
+Not measured, considered:
+
+- **The cache access order kept in memory and written in batches or at
+  close.** Takes the commit off the read path entirely, which would make
+  cached reads cheaper than today, but changes how the cache behaves across
+  restarts and costs memory per cached chunk. With the cache commits
+  unsynced, the read path already costs what it costs on `main`, so this is
+  not needed for #1046. It could be its own issue as a cache read
+  optimization.
+- **`WALMinSyncInterval`** (a Pebble option that delays syncs so that more
+  commits share one): adds waiting to every synced commit instead of
+  removing it. Not useful here.
+
+### Tests, written first
+
+Added before the change; each must fail on `main` (or with the mutation
+named) and pass with the change.
+
+1. `pkg/storage/pebblestore`, kept from PR #1057: a returned `Put`, batch
+   `Commit` and `Delete` are in the file (`TestReturnedWriteIsInTheFile`),
+   the `PutSync`, power-loss and WAL wrapper tests.
+2. `pkg/storage/pebblestore`, new: **an unsynced commit is not waited for,
+   a later synced one writes it out.** In a fresh store: `CommitNoSync` of a
+   small batch, copy the open store's directory, open the copy: the batch
+   is not there (so `CommitNoSync` really is unsynced). Then a `Commit` of a
+   second batch, copy again: both are there (the prefix rule). Each step
+   writes well under 32 KiB.
+3. `pkg/storer/internal/transaction`, new: `CommitNoSync` calls the
+   batch's `CommitNoSync` when no slot was released, calls `Commit` when one
+   was, and calls `Commit` for a batch without the method; `Commit` never
+   calls `CommitNoSync`. With a recording fake batch store.
+4. `pkg/storer`, kept: `TestReserveSurvivesSIGKILL`.
+5. `pkg/storer`, new, Unix only, child process and SIGKILL as in 4:
+   - **mixed**: 100 cache puts, then 200 rounds of one reserve put and one
+     cached read, then a tail of 10 cached reads and 5 cache puts after the
+     last synced commit. After the kill: reserve size 200 and every reserve
+     chunk readable; the cache size the node counts at start equals the
+     number of cache chunks that can be read (the cache index is
+     consistent). The test must not require the tail to survive, and says
+     so. Measured with the scratch version: stock lost 15 or 16 reserve
+     entries in 3 of 3 runs, the design lost none in 3 of 3.
+   - **upload**: one upload session of 20 chunks and `Done`, nothing after
+     it. After the kill every chunk is readable and the 20 are pending
+     upload. Measured with the scratch version: stock lost all 20 in 3 of 3
+     runs, the design none in 3 of 3.
+6. `pkg/storer`, new: **cache commits do not wait for the log.** A disk
+   storer, a few cache puts and cached reads and nothing synced after them;
+   copy the open data directory and open the copy: the last cache put is
+   not there. This guards the cost, not the safety: it fails when a cache
+   commit is made synced again. Not written in the scratch build; the
+   scratch kill test of 5 shows the same effect, since it has such a tail:
+   with every commit synced the 5 tail cache puts survived the kill (5 of
+   5, 3 of 3 runs), with the design none did (0 of 5, 3 of 3).
+
+### Mutation plan
+
+Each mutation applied by a script that checks the file changed before the
+tests run and restores it after, as on PR #1057:
+
+| Mutation | Must be caught by |
+|---|---|
+| `pebblestore.Batch.Commit` with `pebble.NoSync` | test 1 (batch subtest), tests 4 and 5 |
+| `pebblestore.Batch.CommitNoSync` with `pebble.Sync` | test 2 (first copy), test 6 |
+| `transaction.CommitNoSync` calls `Commit` | test 3, test 6 |
+| `transaction.Commit` calls the batch's `CommitNoSync` | test 3, tests 4 and 5 |
+| slot-release fallback removed | test 3 |
+| `Cache.Getter` or `Cache.Putter` back to `Commit` | test 6 |
+| upload session `Put` back to a synced commit | a test 6 subtest with an upload session and no `Done` |
+| upload session `Done` unsynced | test 5, upload (measured on the scratch build: 20 of 20 lost in 3 of 3 runs) |
+| reserve put (`reserve.put`'s transaction) unsynced | tests 4 and 5 |
+| WAL wrapper mutations of PR #1057 | as recorded there |
+
+### Bench gate, to run again
+
+Spec measurement 1 (local chain, conditions A, C and D with the implemented
+build) and measurement 2 (the bench cost run) are repeated with the
+implemented build, with the same plan, the same phases and the same pass
+limits as in "Measurement" above. Two changes to how it is read:
+
+- Record `batch_commit` and `batch_commit_nosync` separately per phase.
+  The commit limits (p50 at most +0.1 ms, p99 at most +1 ms over the stock
+  mean) apply to the commits of each phase taken together, as before, and
+  each kind is reported as well.
+- The limits that failed last time, and that this design is meant to pass,
+  are the cached-read ones (commit p50 and p99, cached-read download
+  durations) and the upload durations. The fill rate, sample duration and
+  fill flush limits failed only in run 4 last time; if one fails again in a
+  single run, a fourth run of each build is made before the result is
+  read, and both readings are reported.
+
+A negative result is again any limit missed. If the cached-read limits fail
+with the cache commits unsynced, the cause is not the sync and the next step
+is a profile of that phase, not another design.
+
+What was measured locally, not on a server: the costs above are from one
+macOS machine, whose `write` call goes to the operating system's file cache.
+That the bench host will show cached-read and upload costs equal to stock,
+as here, is a hypothesis until the gate is run.
 
 Generated with help of AI.
