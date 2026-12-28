@@ -11,6 +11,12 @@ in the node's own memory when it is killed, and are lost. Two changes that
 hand each write to the operating system before it returns both stopped the
 loss. A fix is proposed in [spec.md](spec.md).
 
+The first fix (every commit waits for its log write) failed its bench gate
+on 2026-12-28 (PR #1057; the record is on branch `fix/1046-pebble-wal-write`
+at `b1bd826ef`). The designs considered after it were evaluated on the
+development machine the same day, see "Local evaluation after the bench
+gate"; the spec's "Design after the bench gate" chooses one of them.
+
 **How claims are labelled.** **Measured**: read from a run on 2026-12-24
 (node API answers, node logs, a read-only walk of the index store copied
 right after the stop, the shard files, a scratch benchmark). **Code**: read
@@ -364,6 +370,213 @@ point.
 reproduced). The upload store writes its entries through the same index
 store, so an upload answered as stored can lose them before it is pushed.
 
+## Local evaluation after the bench gate
+
+Measured on 2026-12-28 on the development machine (Apple M5 Pro, 15 cores,
+macOS, internal SSD), **not on a server**. Every figure in this section is
+a macOS figure. It evaluates the designs considered after the first design
+(WAL-write, PR #1057) failed its bench gate (measurement.md on branch
+`fix/1046-pebble-wal-write` at `b1bd826ef`, "Bench cost run"). No bench host
+was used.
+
+### Builds
+
+One scratch tree, not committed and not pushed: `origin/main` at
+`9628aa62b` with the Pebble store, WAL wrapper and tests of PR #1057
+(`892986b13`) copied in, plus a `CommitNoSync` path as in the spec
+("Design after the bench gate") and a switch, read from an environment
+variable, that selects one of five write modes in the same binary:
+
+| Mode | Commits |
+|---|---|
+| stock | every commit unsynced, no WAL wrapper (as on `main`) |
+| WAL-write | every commit synced, WAL wrapper (the first design, PR #1057) |
+| selective | synced, except `Cache.Getter` and `Cache.Putter`, which are unsynced |
+| selective + uploads | selective, and the chunk puts of an upload session unsynced, its `Done` synced (the design chosen in the spec) |
+| timer | every commit unsynced, WAL wrapper, and every 100 ms, if anything was written since the last tick, `DB.LogData(nil, pebble.Sync)`, which makes Pebble write its WAL buffer to the file |
+
+"Synced" here means `pebble.Sync` with the WAL wrapper: a `write` call, no
+`fsync`.
+
+### Kill tests
+
+Each run is one process killed with SIGKILL and its store opened again
+(test binary compiled once, run as a child process, as in
+`TestReserveSurvivesSIGKILL`). Three runs per mode and test.
+
+**`TestReserveSurvivesSIGKILL`** (200 reserve puts of one batch, killed
+right after the last one; from PR #1057):
+
+| Mode | Reserve entries lost per run |
+|---|---|
+| stock | 18, 18, 18 |
+| WAL-write | 0, 0, 0 |
+| selective | 0, 0, 0 |
+| selective + uploads | 0, 0, 0 |
+| timer | 18, 18, 18 |
+
+**Mixed** (scratch test): 100 cache puts; then 200 rounds of one reserve put
+and one cached read; then a tail of 10 cached reads and 5 cache puts; killed
+right after the tail. Checked after the restart: reserve size and readable
+reserve chunks, readable cache chunks, and the cache size the node counts at
+start (which must equal the readable cache chunks).
+
+| Mode | Reserve entries lost | First 100 cache chunks readable | Tail cache puts surviving | Cache size equals readable cache chunks |
+|---|---|---|---|---|
+| stock | 16, 15, 15 | 100 each | 0 of 5 each | yes, 3 of 3 |
+| WAL-write | 0, 0, 0 | 100 each | 5 of 5 each | yes, 3 of 3 |
+| selective | 0, 0, 0 | 100 each | 0 of 5 each | yes, 3 of 3 |
+| selective + uploads | 0, 0, 0 | 100 each | 0 of 5 each | yes, 3 of 3 |
+| timer, killed at once | 16, 15, 16 | 100 each | 0 of 5 each | yes, 3 of 3 |
+| timer, killed 250 ms later | 0, 0, 0 | 100 each | 5 of 5 each | yes, 3 of 3 |
+
+Reading it: in the selective modes the reserve puts survived although
+unsynced cached reads followed every one of them and an unsynced tail
+followed the last, so a later unsynced commit did not hold back an earlier
+synced one. The tail was lost, as designed, and the cache index stayed
+consistent with the chunks. In the timer mode the loss depends only on how
+long before the kill the last write was. In an earlier pair of runs with a
+longer tail (50 cached reads, 20 cache puts, 20 upload puts), stock lost no
+reserve entry, because the tail filled the WAL block and so wrote the
+reserve puts out; that is why the tail is short.
+
+**Upload only** (scratch test): one upload session of 20 chunks and its
+`Done`, nothing after it, killed at once.
+
+| Mode | Upload chunks readable after the kill |
+|---|---|
+| stock | 0 of 20, 3 of 3 runs |
+| selective | 20 of 20, 3 of 3 runs |
+| selective + uploads | 20 of 20, 3 of 3 runs |
+| selective + uploads, with `Done` made unsynced (mutation) | 0 of 20, 3 of 3 runs |
+| timer | 0 of 20, 3 of 3 runs |
+
+In "selective + uploads" all 20 chunk puts were unsynced, so the only thing
+that wrote them out was the synced `Done` (the mutation row confirms it).
+
+### Local chain, condition D
+
+Condition D of the method above, three runs, with the harness copied out of
+the repository and run from the copy (`LC_NODES=3`). `n1` ran the scratch
+build in its default mode, selective (cache commits unsynced, upload puts
+synced); `n2` and `n3` ran stock `origin/main` at `9628aa62b`. Both built
+with `make binary REACHABILITY_OVERRIDE_PUBLIC=true` (SHA-256 starting
+`c9d5ab9b8711` and `af886408cae1`). 90 s after the harness's upload, `n1`
+and `n2` got SIGKILL in the same second and were started again with
+`localchain.sh node start`. The loss is read from `reserveSize` in
+`/status`, not from a walk of a copied store as in the runs above;
+`reserveSize` equalled the walk in every earlier run.
+
+| Run | `n1` selective, before / 60 s / 240 s after the restart | `n2` stock, before / 60 s / 240 s | `n3` stock, never stopped |
+|---|---|---|---|
+| D1 | 2786 / 2786 / 2786 (0 lost) | 2786 / 2763 / 2763 (23 lost) | 2786 throughout |
+| D2 | 2786 / 2786 / 2786 (0 lost) | 2786 / 2764 / 2764 (22 lost) | 2786 throughout |
+| D3 | 2786 / 2786 / 2786 (0 lost) | 2786 / 2761 / 2761 (25 lost) | 2786 throughout |
+
+Both restarted nodes logged the dirty-exit line in every run. In this
+condition the nodes make no cached reads, and `n1`'s reserve puts commit
+synced as in WAL-write, so it checks that the reserve path survives a kill
+in this build, not the cache path; the cache path is covered by the mixed
+kill test above. Sample hashes were not compared in these runs.
+
+### Commit cost per transaction type
+
+A scratch test opens a disk storer on Pebble and runs, in this order:
+
+- **fill**: 16,000 reserve puts of one batch, one writer;
+- **cache put**: 16,000 cache puts, one writer (as after a network fetch);
+- **cached read**: three passes, each reading all 16,000 cached chunks once
+  with 64 concurrent readers through `DB.Lookup()` (one commit per read);
+- **mixed**: 16,000 more reserve puts by one writer while 64 readers keep
+  reading cached chunks (run in a separate series, below);
+- **upload**: three upload sessions of 8,000 chunks, put by 4 goroutines,
+  then `Done`.
+
+Every batch commit is timed inside the Pebble store (the time of
+`pebble.Batch.Commit` alone), and every operation from the caller. Chunks
+are generated before each phase. Two series of three runs per mode: the
+first in the order stock, WAL-write, selective, selective + uploads, timer,
+the second in the reverse order without the timer. The figures are ranges
+over all runs of a mode (6 runs, timer 3; the cached-read and upload rows
+count each pass or session, so 18 and 9). "Wall" is the duration of the
+whole phase; the percentage is the mode's mean over stock's mean.
+
+| Phase | Mode | Synced / unsynced commits | Commit p50 (us) | Commit p99 (us) | Operation p50 (us) | Wall (ms) | Wall, % of stock |
+|---|---|---|---|---|---|---|---|
+| fill | stock | 0 / 16000 | 2.0 to 2.1 | 4.5 to 5.9 | 45.7 to 46.6 | 798 to 824 | 100 |
+| fill | WAL-write | 16000 / 0 | 5.0 to 5.2 | 13.5 to 15.7 | 48.7 to 49.5 | 843 to 873 | 106 |
+| fill | selective | 16000 / 0 | 5.0 to 5.2 | 13.5 to 15.2 | 48.5 to 49.5 | 843 to 865 | 106 |
+| fill | selective + uploads | 16000 / 0 | 5.0 to 5.4 | 14.0 to 18.5 | 48.8 to 51.6 | 846 to 954 | 108 |
+| fill | timer | 0 / 16000 | 2.1 | 4.8 to 6.4 | 46.0 to 46.7 | 800 to 852 | 102 |
+| cache put | stock | 0 / 16000 | 0.8 to 0.9 | 2.5 to 3.7 | 9.3 to 9.8 | 162 to 174 | 100 |
+| cache put | WAL-write | 16000 / 0 | 3.8 to 4.0 | 9.0 to 9.8 | 13.2 to 13.6 | 223 to 231 | 136 |
+| cache put | selective | 0 / 16000 | 0.8 to 0.9 | 2.3 to 3.3 | 9.3 to 10.2 | 162 to 180 | 101 |
+| cache put | selective + uploads | 0 / 16000 | 0.8 to 0.9 | 2.5 to 2.8 | 9.3 to 9.8 | 163 to 170 | 99 |
+| cache put | timer | 0 / 16000 | 0.8 to 0.9 | 2.2 to 2.8 | 9.3 to 9.4 | 160 to 162 | 97 |
+| cached read | stock | 0 / 16000 | 2.0 to 2.2 | 28.0 to 38.5 | 238 to 309 | 77.6 to 97.9 | 100 |
+| cached read | WAL-write | 16000 / 0 | 12.8 to 18.9 | 58.8 to 3478 | 219 to 384 | 89.0 to 141.2 | 131 |
+| cached read | selective | 0 / 16000 | 2.0 to 2.5 | 27.8 to 39.7 | 251 to 359 | 76.0 to 104.6 | 105 |
+| cached read | selective + uploads | 0 / 16000 | 2.0 to 2.2 | 28.9 to 36.7 | 183 to 310 | 77.4 to 91.2 | 100 |
+| cached read | timer | 0 / 16000 | 1.9 to 2.1 | 27.8 to 39.1 | 272 to 316 | 80.3 to 94.5 | 102 |
+| upload | stock | 0 / 8001 | 1.4 to 1.7 | 3.8 to 6.2 | 11.8 to 13.1 | 100.8 to 112.4 | 100 |
+| upload | WAL-write | 8001 / 0 | 4.1 to 4.8 | 11.5 to 13.2 | 13.1 to 14.2 | 117.7 to 128.6 | 114 |
+| upload | selective | 8001 / 0 | 4.1 to 5.0 | 11.5 to 19.2 | 13.1 to 14.2 | 116.7 to 130.8 | 115 |
+| upload | selective + uploads | 1 / 8000 | 1.4 to 1.7 | 3.8 to 6.8 | 11.7 to 13.2 | 99.8 to 112.1 | 100 |
+| upload | timer | 0 / 8001 | 1.4 to 1.8 | 3.9 to 12.7 | 11.8 to 13.8 | 101.4 to 120.6 | 101 |
+
+The commit counts are per pass or session, and equal in every run.
+
+Reading it (calculated from the table):
+
+- **Cached reads**: with the cache commits unsynced, the commit p50 and
+  p99 are those of stock. WAL-write made them 6 to 9 times slower at p50
+  and up to 3.5 ms at p99, and the read phase 31 % longer. The selective
+  mode's 105 % is not a cost of the design: up to this phase it runs the
+  same code as "selective + uploads" (100 %), and in the second series,
+  run in the reverse order, it was 101 %. The phase lasts under 0.15 s, so
+  its wall time moves by about 10 % between runs of the same code.
+- **Uploads**: per-chunk synced commits (WAL-write and selective) made the
+  upload phase 14 to 15 % longer; with the chunk puts unsynced and only
+  `Done` synced, it took as long as stock. This test had no pusher and no
+  network, so it covers the session's chunk puts only. On a node the
+  pusher sends each chunk after `Done` and records it with `DB.Report`, a
+  synced commit made under the same `uploadsLock` that each chunk put takes,
+  and chunks in the node's own neighbourhood add synced reserve puts; that
+  cost is not in these figures (spec, "The design").
+- **Fill**: every mode with synced reserve puts paid about 3 us per commit
+  and about 6 % on the phase, as WAL-write did on the bench host, where the
+  fill limits passed. That cost is the protection itself.
+- **Timer**: costs nothing measurable here, but loses reserve entries as
+  stock does when the kill comes within the interval (kill tests above).
+
+**Mixed phase** (third series, 3 runs per mode, order stock, WAL-write,
+selective, selective + uploads in each round): 16,000 reserve puts by one
+writer while 64 readers read cached chunks for as long as the puts run. The
+commits of the two kinds are timed separately.
+
+| Mode | Synced commit p50 / p99 (us) | Unsynced commit p50 / p99 (us) | Reserve put p50 (us) | Fill wall (ms) | Cached reads per second |
+|---|---|---|---|---|---|
+| stock | none | 2.5 to 3.5 / 44.6 to 45.2 | 105 to 122 | 1985 to 2297 | 134,217 to 165,932 |
+| WAL-write | 17.3 to 17.8 / 471 to 559 | none | 126 to 129 | 2365 to 2434 | 135,773 to 140,511 |
+| selective | 15.8 to 16.5 / 62.5 to 70.4 | 2.5 / 43.2 to 45.4 | 116 to 119 | 2202 to 2233 | 161,821 to 163,854 |
+| selective + uploads | 14.9 to 16.2 / 62.4 to 66.2 | 2.5 / 43.6 to 44.0 | 113 to 118 | 2153 to 2230 | 163,221 to 165,633 |
+
+Reading it: with the cache commits unsynced, the readers ran as fast as on
+stock (stock's lowest run, 134,217, came with its slowest fill), and their
+commits cost what stock's do. The synced fill commits took about three
+times longer than with no readers (5.0 to 5.4 us, table above) but far less
+at p99 than in WAL-write, where every reader's commit also waited for the WAL
+writer. By the means of the fill wall time, the fill took 5 % (selective +
+uploads, 2198 ms) and 6 % (selective, 2219 ms) longer than stock's 2096 ms,
+and 14 % (WAL-write, 2396 ms) longer (calculated). Stock's own runs spread
+by 16 %. How much of the
+rise in the synced commits comes from the readers' unsynced appends, and how
+much from the readers competing for CPU and locks, was not separated.
+
+Not reproduced here: the size of the bench host's cached-read slowdown
+(about 90 times at p50 there, 6 to 9 times here). Why the two differ was
+not examined; the bench host is a Linux virtual machine with a shared disk.
+
 ## What was not done
 
 - No bench node was used; local chain only, as asked.
@@ -375,5 +588,11 @@ store, so an upload answered as stored can lose them before it is pushed.
 - The upload in the B and D runs took as long as in A and C (3 min 39 s to
   3 min 46 s from start to full reserves in every run), but that time is
   mostly waiting for the chain and says nothing about write cost.
+- The local evaluation after the bench gate used no bench host and no
+  credentials. Its cost figures are from one macOS machine; the bench gate
+  is still to be run for the chosen design. The pin store's puts in a pinned
+  upload, the cache eviction under load, the pusher's synced `Report`
+  commits during uploads, and a profile of the cached-read phase were not
+  measured.
 
 Generated with help of AI.
