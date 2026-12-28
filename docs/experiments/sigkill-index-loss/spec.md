@@ -414,16 +414,22 @@ synced commit:
 1. **`Cache.Getter`**: the access-order update of a cached chunk on every
    local read (delete the old order entry, put a new one, put the cache
    entry).
-2. **`Cache.Putter`**: adding a chunk to the cache after a network fetch.
+2. **`Cache.Putter`**: adding a chunk to the cache. This is not an
+   access-order update: it writes the chunk's data to a new slot and adds
+   its cache and chunk store entries. Its callers (code) are the netstore
+   after a network fetch (`pkg/storer/netstore.go`), retrieval when it
+   forwards a chunk for a peer (`pkg/retrieval/retrieval.go`, around line
+   823) and GSOC caching (`pkg/api/gsoc.go`, around line 274).
 3. **The chunk puts of an upload session** (`DB.Upload`, the session's
    `Put`: the upload store's entries and, for a pinned upload, the pin
    store's). The session's `Done`, which closes the upload and pin
    collections, stays synced. By the prefix rule, `Done` returning means
    every chunk put of the session before it is in the file. The API answers
    an upload only after `Done` (code: `/bytes`, `/bzz`, `/chunks`, `/soc`,
-   `/feeds`; the chunk stream uses `DirectUpload`, which does not write the
-   upload store), so no upload that the client was told is stored can be
-   lost to a kill. The scratch build made only the upload store's puts
+   `/feeds`, the access control endpoints in `pkg/api/accesscontrol.go` and
+   the `/tags` handler that closes a session; the chunk stream uses
+   `DirectUpload`, which does not write the upload store), so no upload that
+   the client was told is stored can be lost to a kill. The scratch build made only the upload store's puts
    unsynced; the pin store's puts of a pinned upload were not measured and
    follow the same reasoning.
 
@@ -432,7 +438,30 @@ evictions, the stamp index and chunk stamps (written inside those
 transactions), pins outside upload sessions, the cache eviction
 (`Cache.RemoveOldest`), the cache copy of evicted reserve chunks
 (`ShallowCopy`), push reports (`DB.Report`), upload session creation and
-deletion, migrations, and direct `Store.Put` and `Store.Delete`.
+deletion, migrations, and direct `Store.Put` and `Store.Delete`. The fork's
+own write paths stay synced too: local ingest (`pkg/storer/localingest.go`,
+the transactions from line 272 to 426) and held chunks
+(`pkg/storer/held.go`, lines 229 and 506).
+
+**A synced commit stays on the upload path.** An upload through the API
+uses the upload store by default (`defaultUploadMethod`, `pkg/api/api.go`
+around line 1187, used around line 1082). After `Done`, the pusher sends
+each chunk and then calls `DB.Report` (`pkg/pusher/pusher.go`, lines 290
+and 308), which commits synced (`pkg/storer/uploadstore.go`, line 28) while
+it holds `uploadsLock` (line 25). Every chunk put of an upload session takes
+the same lock (line 71). `Report` cannot be made unsynced: it deletes the
+chunk from the upload store and can release its slot
+(`pkg/storer/internal/upload/uploadstore.go`, lines 587 to 592). So an
+upload that follows another one can wait behind the earlier upload's synced
+`Report` commits, and chunks that fall in the node's own neighbourhood add
+synced reserve puts as well. The local cost test had no pusher and no
+network, so it did not measure this (measurement.md, "Commit cost per
+transaction type"). In the first design's bench run the stock upload means
+were 12.92, 15.33 and 15.33 s for the first, second and third upload of a
+run, and the implemented build's misses were mostly in the second and
+third position (counted from its per-run table: one in the first, two in
+the second, three in the third); that this comes from waiting behind the pusher's `Report`
+commits is a hypothesis, not checked.
 
 How a transaction chooses (code, and a scratch build that does this,
 measured below):
@@ -447,19 +476,28 @@ measured below):
 - `pebblestore.Batch.Commit` commits with `pebble.Sync`, the new
   `Batch.CommitNoSync` with `pebble.NoSync`. Both share one body.
 - `CommitNoSync` falls back to a synced commit when the transaction has
-  released a sharky slot (a chunk's data slot in the shard files). A
-  release takes effect after the commit returns, and a slot released by a
-  commit that a kill later loses could already hold another chunk's data.
-  None of the three kinds above releases a slot today (code: they only
+  released a sharky slot (a chunk's data slot in the shard files) or has
+  called `PutSync`. A release takes effect after the commit returns, and a
+  slot released by a commit that a kill later loses could already hold
+  another chunk's data. Inside a transaction `PutSync` only adds to the
+  batch (`pkg/storer/internal/transaction/transaction.go`, line 444), so
+  under `CommitNoSync` it would silently become unsynced. None of the three
+  kinds above releases a slot or calls `PutSync` today (code: they only
   write new slots or raise a chunk's reference count); the fallback keeps
   that true if one of them changes.
+- Every implementation of `Transaction` gets the method:
+  `closedTransaction` (`gate.go`, returns `ErrClosed` like its `Commit`),
+  `inmemTrx` (`pkg/storer/internal/internal.go`, returns nil like its
+  `Commit`), and the two test fakes in the cache and reserve tests.
 - `Cache.Getter` and `Cache.Putter` call `CommitNoSync` instead of
   `Commit`. The upload session's `Put` uses a transaction ended with
   `CommitNoSync` instead of `db.storage.Run`.
 - The `batch_commit` duration metric of the transaction package gets a
   second label value, `batch_commit_nosync`, for unsynced commits, so the
-  two kinds can be told apart on a node and in the bench gate. This is a
-  metric an operator can see, so it goes into `docs/DIFFERENCES.md`.
+  two kinds can be told apart on a node and in the bench gate, while the
+  sum of both still gives every commit (see "Bench gate, to run again").
+  This is a metric an operator can see, so it goes into
+  `docs/DIFFERENCES.md`.
 
 Considered and not chosen for selecting the write option:
 
@@ -478,7 +516,9 @@ loss) and `PutSync` gets a real sync through the counter in the wrapper.
 
 ### Ordering: what an unsynced commit can and cannot do to a synced one
 
-Code, Pebble v1.1.5 (`commit.go`, `record/log_writer.go`):
+Confirmed by the code of Pebble v1.1.5 (`commit.go`,
+`record/log_writer.go`) and supported by the measurements below; the
+measurements alone could not prove it:
 
 - **A later synced commit writes out every earlier unsynced one.** Each
   commit appends its record to the WAL under the commit pipeline's lock, in
@@ -508,7 +548,10 @@ Code, Pebble v1.1.5 (`commit.go`, `record/log_writer.go`):
   separated; that a reader's unsynced commit never waits for a fill commit's
   WAL write is from the code.
 - **What a kill can lose**: only unsynced commits made after the last
-  synced commit, at most one 32 KiB WAL block. By the prefix rule the store
+  synced commit, usually at most one 32 KiB WAL block. Full blocks that are
+  queued for the WAL writer but not yet written are lost with it
+  (`record/log_writer.go`, lines 573 to 588), so a burst of unsynced
+  commits after the last synced one can lose more than one block. By the prefix rule the store
   after the restart is a state the node really had: every batch is applied
   whole or not at all (measurement.md, point 2 of the results), so no
   cache entry is separated from its order entry and no chunk store entry
@@ -572,8 +615,9 @@ condition at least.
   us stock, and the upload phase took 14 to 15 % longer (means, 18 sessions
   each). The upload duration limit is one the first design already missed
   at +9 % on the bench, so this was not chosen either. With the upload
-  change, the upload phase took the same time as stock (100 % of the stock
-  mean).
+  change, the chunk puts took the same time as stock (100 % of the stock
+  mean) in a test without a pusher or network; the synced `Report` commits
+  of a real upload (see "The design") were not part of it.
 
 Not measured, considered:
 
@@ -601,11 +645,20 @@ named) and pass with the change.
    small batch, copy the open store's directory, open the copy: the batch
    is not there (so `CommitNoSync` really is unsynced). Then a `Commit` of a
    second batch, copy again: both are there (the prefix rule). Each step
-   writes well under 32 KiB.
+   writes well under 32 KiB. The "not there" half assumes that nothing
+   writes the WAL buffer out in between. Pebble's WAL writer goroutine
+   writes out every appended byte whenever it is awake
+   (`record/log_writer.go`, lines 420 to 426 and 458), so no other writer
+   may use the store during the test, and the test is run with `-count=50`
+   to check that it does not fail at random.
 3. `pkg/storer/internal/transaction`, new: `CommitNoSync` calls the
-   batch's `CommitNoSync` when no slot was released, calls `Commit` when one
-   was, and calls `Commit` for a batch without the method; `Commit` never
-   calls `CommitNoSync`. With a recording fake batch store.
+   batch's `CommitNoSync` when no slot was released and `PutSync` was not
+   called, calls `Commit` when a slot was released, calls `Commit` when
+   `PutSync` was called, and calls `Commit` for a batch without the method;
+   `Commit` never calls `CommitNoSync`. With a recording fake batch store.
+   Optionally, a test that lists the callers of `CommitNoSync` in the
+   repository and fails on one not in the list, so that a new unsynced path
+   needs a deliberate change to the test.
 4. `pkg/storer`, kept: `TestReserveSurvivesSIGKILL`.
 5. `pkg/storer`, new, Unix only, child process and SIGKILL as in 4:
    - **mixed**: 100 cache puts, then 200 rounds of one reserve put and one
@@ -619,12 +672,19 @@ named) and pass with the change.
    - **upload**: one upload session of 20 chunks and `Done`, nothing after
      it. After the kill every chunk is readable and the 20 are pending
      upload. Measured with the scratch version: stock lost all 20 in 3 of 3
-     runs, the design none in 3 of 3.
+     runs, the design none in 3 of 3. No pusher runs in this test, so it
+     checks the durability of the session, not the cost of a real upload.
 6. `pkg/storer`, new: **cache commits do not wait for the log.** A disk
-   storer, a few cache puts and cached reads and nothing synced after them;
-   copy the open data directory and open the copy: the last cache put is
-   not there. This guards the cost, not the safety: it fails when a cache
-   commit is made synced again. Not written in the scratch build; the
+   storer, a few cache puts, then a cached read of a chunk added before
+   the last cache put, and nothing synced after them; copy the open data
+   directory and open the copy: the last cache put and the access-order
+   update of that last read are not there. The read must come after the
+   last cache put: otherwise a synced `Cache.Getter` commit would write
+   nothing that the test looks at, and reverting `Cache.Getter` to `Commit`
+   would not be caught. As in test 2, no other writer may run (the reserve
+   worker and the cache eviction are not started, or are idle), and the
+   test is run with `-count=50`. This guards the cost, not the safety: it
+   fails when a cache commit is made synced again. Not written in the scratch build; the
    scratch kill test of 5 shows the same effect, since it has such a tail:
    with every commit synced the 5 tail cache puts survived the kill (5 of
    5, 3 of 3 runs), with the design none did (0 of 5, 3 of 3).
@@ -641,7 +701,9 @@ tests run and restores it after, as on PR #1057:
 | `transaction.CommitNoSync` calls `Commit` | test 3, test 6 |
 | `transaction.Commit` calls the batch's `CommitNoSync` | test 3, tests 4 and 5 |
 | slot-release fallback removed | test 3 |
-| `Cache.Getter` or `Cache.Putter` back to `Commit` | test 6 |
+| `PutSync` fallback removed | test 3 |
+| `Cache.Getter` back to `Commit` | test 6 (the read after the last cache put) |
+| `Cache.Putter` back to `Commit` | test 6 (the last cache put) |
 | upload session `Put` back to a synced commit | a test 6 subtest with an upload session and no `Done` |
 | upload session `Done` unsynced | test 5, upload (measured on the scratch build: 20 of 20 lost in 3 of 3 runs) |
 | reserve put (`reserve.put`'s transaction) unsynced | tests 4 and 5 |
@@ -655,23 +717,57 @@ implemented build, with the same plan, the same phases and the same pass
 limits as in "Measurement" above. Two changes to how it is read:
 
 - Record `batch_commit` and `batch_commit_nosync` separately per phase.
-  The commit limits (p50 at most +0.1 ms, p99 at most +1 ms over the stock
-  mean) apply to the commits of each phase taken together, as before, and
-  each kind is reported as well.
+  For the commit limits (p50 at most +0.1 ms, p99 at most +1 ms over the
+  stock mean), sum the histogram buckets of both label values for the
+  phase, then take p50 and p99 from the sum, so that every commit of the
+  phase counts, as before. Each kind is reported on its own as well.
+- Record the `Report` commits per phase (`DB.Report` calls and their
+  `batch_commit` share; with a stock build the count of `Report` calls from
+  the pusher's metrics), and the reserve puts during the upload phase, so
+  that an upload-limit failure can be read.
 - The limits that failed last time, and that this design is meant to pass,
   are the cached-read ones (commit p50 and p99, cached-read download
-  durations) and the upload durations. The fill rate, sample duration and
-  fill flush limits failed only in run 4 last time; if one fails again in a
-  single run, a fourth run of each build is made before the result is
-  read, and both readings are reported.
+  durations) and the upload durations.
+- **How the limits are read, decided now.** Every limit is checked as in
+  "Measurement" above: against the stock mean, and for the fill rate also
+  against the lowest stock run; each implemented run must meet each limit
+  (the limits apply per run, not to the implemented mean). Three runs of
+  each build are made. If exactly one implemented run misses a limit that
+  the other two meet, as run 4 did last time, a fourth run of each build is
+  made. The result is then read over all four runs of each build: the stock
+  mean and lowest run are taken over four, and three of the four
+  implemented runs must meet each limit. Both readings, over three and over
+  four runs, are reported. A miss by two or more of the first three runs is
+  a negative result without a fourth run.
+- **Measurement 3** (the busy-node run with a full reserve) is kept, under
+  the same condition as before (the operator agrees to run the build on
+  mainnet-canary). It is the only run with reserve eviction under load, and
+  eviction commits stay synced. It is not part of the pass or fail reading
+  above; its result is reported next to it.
 
-A negative result is again any limit missed. If the cached-read limits fail
-with the cache commits unsynced, the cause is not the sync and the next step
-is a profile of that phase, not another design.
+A negative result is again any limit missed, read as above. Planned
+readings of a failure:
+
+- **Cached-read limits.** With the cache commits unsynced, reasoning (not
+  measured) says the sync of the cache commits is no longer the cause, but
+  the synced fill and reserve commits running at the same time can still
+  slow the reads (the mixed phase in measurement.md shows them slower with
+  readers present). The next step is a goroutine and mutex profile of that
+  phase, not another design.
+- **Upload limits.** If the upload durations miss while the upload chunk
+  puts' unsynced commits match stock, compare the `Report` commits and the
+  reserve puts in the upload phase between the builds. If the synced
+  `Report` commits under `uploadsLock` account for the difference, the
+  upload limit cannot be met by this design without changing how `Report`
+  and the session puts share that lock, and the result goes back to the
+  operator with that finding, rather than to a further change of the write
+  options.
 
 What was measured locally, not on a server: the costs above are from one
 macOS machine, whose `write` call goes to the operating system's file cache.
-That the bench host will show cached-read and upload costs equal to stock,
-as here, is a hypothesis until the gate is run.
+That the bench host will show cached-read and upload costs equal to stock
+is a hypothesis until the gate is run; for uploads it is a weaker one,
+because the local test did not include the pusher's synced `Report`
+commits.
 
 Generated with help of AI.

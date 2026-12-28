@@ -537,7 +537,12 @@ Reading it (calculated from the table):
   its wall time moves by about 10 % between runs of the same code.
 - **Uploads**: per-chunk synced commits (WAL-write and selective) made the
   upload phase 14 to 15 % longer; with the chunk puts unsynced and only
-  `Done` synced, it took as long as stock.
+  `Done` synced, it took as long as stock. This test had no pusher and no
+  network, so it covers the session's chunk puts only. On a node the
+  pusher sends each chunk after `Done` and records it with `DB.Report`, a
+  synced commit made under the same `uploadsLock` that each chunk put takes,
+  and chunks in the node's own neighbourhood add synced reserve puts; that
+  cost is not in these figures (spec, "The design").
 - **Fill**: every mode with synced reserve puts paid about 3 us per commit
   and about 6 % on the phase, as WAL-write did on the bench host, where the
   fill limits passed. That cost is the protection itself.
@@ -586,7 +591,8 @@ not examined; the bench host is a Linux virtual machine with a shared disk.
 - The local evaluation after the bench gate used no bench host and no
   credentials. Its cost figures are from one macOS machine; the bench gate
   is still to be run for the chosen design. The pin store's puts in a pinned
-  upload, the cache eviction under load, and a profile of the cached-read
-  phase were not measured.
+  upload, the cache eviction under load, the pusher's synced `Report`
+  commits during uploads, and a profile of the cached-read phase were not
+  measured.
 
 Generated with help of AI.
