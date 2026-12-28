@@ -1007,6 +1007,46 @@ the WAL wrapper mutations of PR #1057, were caught:
 | `New` changes the caller's options | `TestNewLeavesOptionsUnchanged` |
 | no WAL wrapper | `TestNoWALSyncPerWrite` |
 
+### Changes after review
+
+The review of the pull request found three things, fixed on the branch:
+
+- The unsynced commits had a label value of their own,
+  `batch_commit_nosync`, on the transaction `method_duration` histogram,
+  which a node sends to peers that ask for its status. They now count as
+  `batch_commit`, as on stock Bee, and are also timed in
+  `bee_transaction_commit_nosync_duration`, which is not sent.
+  `TestCommitNoSyncStatusMetricsUnchanged` checks that the status metrics
+  after an unsynced commit have exactly the label sets of a synced one.
+- The tests that copy an open store failed on Windows, because the open
+  store's lock makes its `LOCK` file unreadable there. The copies now leave
+  `LOCK` out. That this is enough on Windows is checked by the Windows CI
+  run only; it was not tried here.
+- The list of allowed unsynced callers counted only `CommitNoSync`, so a
+  new call of the storer's `runNoSync` helper passed unseen. Making the
+  pin collection's close in `Done`, a push report, `DeleteSession` or the
+  upload session's opening transaction unsynced passed every test. The list
+  now counts `runNoSync` calls too, `TestPinnedUploadSurvivesSIGKILL`
+  checks that a pinned upload keeps its pin collection after a kill once
+  `Done` returned, and `TestReportStaysSynced` checks that a report of a
+  sent chunk is in a copy of the open store.
+
+All kill tests, the new one included, passed 3 of 3 runs on the branch.
+The two new storer tests were not run on `main`. The code mutations of
+the table above were run again, together with these:
+
+| Mutation | Caught by |
+|---|---|
+| unsynced commits get the `batch_commit_nosync` label again | `TestCommitNoSyncStatusMetricsUnchanged` |
+| the new histogram added to `StatusMetrics()` | `TestCommitNoSyncStatusMetricsUnchanged` |
+| the new histogram not observed | `TestCommitNoSyncStatusMetricsUnchanged` |
+| the pin collection's close in `Done` unsynced | `TestCommitNoSyncCallers`, `TestPinnedUploadSurvivesSIGKILL` |
+| push report unsynced | `TestCommitNoSyncCallers`, `TestReportStaysSynced` |
+| `DeleteSession` unsynced | `TestCommitNoSyncCallers` |
+| the upload session's opening transaction unsynced | `TestCommitNoSyncCallers` |
+
+Every mutation of the first table was caught again.
+
 Not measured here: the cost of the implemented build. The local cost
 figures above are from the scratch build of the same design; the bench
 gate decides.
