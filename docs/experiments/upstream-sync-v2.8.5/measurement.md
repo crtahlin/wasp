@@ -419,6 +419,25 @@ counted and reported. Known limit: the local chain has six nodes on one
 machine and none of mainnet's peer mix, so it tests the receipt rules
 between these builds, not mainnet's uneven neighbourhoods.
 
+**Amendment after the first series, before the second.** In the first
+series the four forwarders' overlays fell into only three of the four
+neighbourhoods at radius 2 (none started with `01`), and their reserves of
+4,096 chunks reached radius 2 after about nine uploads per origin, and
+radius 3 later. From then on a quarter or more of each upload's chunks had
+no node in their neighbourhood, so no build could give a valid receipt for
+them, and every upload in both arms ended at the 300 s client limit. That
+series compares nothing between the builds; it is reported as a stress
+case only. The second series changes two things and keeps the rest:
+
+- the four forwarders' overlays are mined into the four neighbourhoods at
+  radius 2 (`target-neighborhood` `00`, `01`, `10`, `11`);
+- each forwarder's reserve is 16,384 chunks (the harness fills it to half
+  with 36,000 KB first), so the radius stays at 2 or below for the whole
+  series. A run in which any forwarder's storage radius is above 2 is
+  invalid, not passed or failed.
+
+The pass rule is unchanged.
+
 ### The Sepolia part of condition 6
 
 It needs a batch purchase and a stake deposit through the bench-1 Sepolia
