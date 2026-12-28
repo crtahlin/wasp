@@ -57,6 +57,9 @@ var (
 type Store struct {
 	db   *pebble.DB
 	path string
+	// wal is the file system wrapper that makes the WAL syncs no-ops, or
+	// nil for the in-memory store. See walWriteFS.
+	wal *walWriteFS
 
 	// closeOnce makes Close idempotent.
 	//
@@ -112,19 +115,34 @@ func New(path string, opts *pebble.Options) (*Store, error) {
 	if opts == nil {
 		opts = DefaultOptions()
 	}
+	// A copy, so that the caller's options are not changed by the wrapper
+	// below and can be used again.
+	opts = opts.Clone()
+	var wal *walWriteFS
 	if path == "" {
 		// Pebble has no in-memory backend as such; it has an in-memory
 		// filesystem, which is the same thing from the caller's side and is
 		// what the leveldbstore equivalent is being compared against.
 		opts.FS = vfs.NewMem()
 		path = "mem"
+	} else {
+		// Every write commits with pebble.Sync, and this wrapper turns the
+		// WAL's syncs into no-ops: a write returns once it is with the
+		// operating system, so a killed process loses nothing, at the cost
+		// of a write call and no fsync (wasp #1046).
+		fs := opts.FS
+		if fs == nil {
+			fs = vfs.Default
+		}
+		wal = &walWriteFS{FS: fs}
+		opts.FS = wal
 	}
 
 	db, err := pebble.Open(path, opts)
 	if err != nil {
 		return nil, err
 	}
-	return &Store{db: db, path: path}, nil
+	return &Store{db: db, path: path, wal: wal}, nil
 }
 
 // DB exposes the underlying database.
@@ -185,15 +203,24 @@ func (s *Store) Put(item storage.Item) error {
 	if err != nil {
 		return fmt.Errorf("failed serializing: %w", err)
 	}
-	return s.db.Set(key(item), value, pebble.NoSync)
+	return s.db.Set(key(item), value, pebble.Sync)
 }
 
 // PutSync implements the storage.SyncWriter interface: the write is synced
 // to disk before it returns.
+//
+// pebble.Sync alone does not give that here, because the store's WAL syncs
+// are no-ops (walWriteFS). So PutSync tells the wrapper that a real sync is
+// wanted for as long as its write is in progress; the sync Pebble's WAL
+// writer makes for that write then reaches the disk.
 func (s *Store) PutSync(item storage.Item) error {
 	value, err := item.Marshal()
 	if err != nil {
 		return fmt.Errorf("failed serializing: %w", err)
+	}
+	if s.wal != nil {
+		s.wal.syncWanted.Add(1)
+		defer s.wal.syncWanted.Add(-1)
 	}
 	return s.db.Set(key(item), value, pebble.Sync)
 }
@@ -209,7 +236,7 @@ func (s *Store) Delete(item storage.Item) error {
 	} else {
 		k = key(item)
 	}
-	return s.db.Delete(k, pebble.NoSync)
+	return s.db.Delete(k, pebble.Sync)
 }
 
 func (s *Store) Count(k storage.Key) (int, error) {

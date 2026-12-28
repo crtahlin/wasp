@@ -11,6 +11,14 @@ in the node's own memory when it is killed, and are lost. Two changes that
 hand each write to the operating system before it returns both stopped the
 loss. A fix is proposed in [spec.md](spec.md).
 
+The implemented fix was checked on the local chain on the same day (3 runs
+of condition D with the implemented build, no lost entry; see
+"Implementation check"). The cost measurement on a bench host (spec,
+measurement 2) ran on 2026-12-27 and 2026-12-28, with three runs of each
+build. Its result is negative: commits during reads of cached chunks were
+about 90 times slower at the median, and several smaller limits were also
+missed (see "Bench cost run").
+
 The first fix (every commit waits for its log write) failed its bench gate
 on 2026-12-28 (PR #1057; the record is on branch `fix/1046-pebble-wal-write`
 at `b1bd826ef`). The designs considered after it were evaluated on the
@@ -370,6 +378,369 @@ point.
 reproduced). The upload store writes its entries through the same index
 store, so an upload answered as stored can lose them before it is pushed.
 
+## Implementation check
+
+Measured on 2026-12-24, after the fix was implemented on branch
+`fix/1046-pebble-wal-write` (spec, measurement 1). The spec asks for A, C
+and D again; only D was repeated, because D is the condition that compares
+the implemented build with a stock node killed in the same second. A and C
+use stock builds only and were not changed by the fix.
+
+Method: as above, condition D, three runs, the same harness copy, the same
+anchors and the same walk tool. Builds (`make binary
+REACHABILITY_OVERRIDE_PUBLIC=true`):
+
+- **implemented**: the branch (SHA-256 of the binary starts `cf800abc12614089`);
+- **stock**: `origin/main` at `ff128787b`, the branch's base (`a406bc3d7570b0b3`).
+
+`n1` is the implemented build, `n2` and `n3` are stock. `n1` and `n2` were
+killed with SIGKILL in the same second, 90 s after the last upload.
+
+| Run | Node | Entries after the stop (walk) | Lost | Reserve after restart (60 s, 240 s) | Final walk after SIGTERM |
+|---|---|---|---|---|---|
+| D1 | `n1` implemented | 2786 | 0 | 2786, 2786 | 2786 |
+| D2 | `n1` implemented | 2786 | 0 | 2786, 2786 | 2786 |
+| D3 | `n1` implemented | 2786 | 0 | 2786, 2786 | 2786 |
+| D1 | `n2` stock | 2762 | 24 | 2762, 2762 | 2762 |
+| D2 | `n2` stock | 2763 | 23 | 2763, 2763 | 2763 |
+| D3 | `n2` stock | 2765 | 21 | 2765, 2765 | 2765 |
+
+Measured in every run: before the stop all three nodes had `reserveSize`
+and `TotalIterated` 2786 and equal sample hashes; after the restart the
+implemented node's `reserveSize` and `TotalIterated` equalled `n3`'s (2786)
+at 60 s and at 240 s, and its sample hash equalled `n3`'s both times; `n3`
+had 2786 entries in its final walk. Every restarted node logged the dirty
+exit line ("localstore sharky .DIRTY file exists").
+
+The stock node's sample hash at 240 s differed from `n3`'s in D2 and D3,
+and equalled it in D1 (measured). At 60 s it equalled `n3`'s in all three
+runs. Why the hashes of all nodes changed between 60 s and 240 s for the
+same anchors was not examined.
+
+The spec's pass condition holds: no lost entry in any walk of the
+implemented build, its reserve size and `TotalIterated` equal to `n3`'s
+after the restart, and the stock node in the same run losing 21 to 24
+entries. The implemented build behaved as the scratch WAL-write build did
+in D1 to D3 above (0 lost against 24, 25 and 24).
+
+These runs used the first implementation (commit `1f6a3bc6f`). Review then
+changed two things, both outside the commit path that a kill tests (see
+"Changes after review" below): how `PutSync` gets its real sync, and a sync
+when a WAL file is closed. The local-chain runs were not repeated for them.
+
+### Changes after review
+
+Review of the first implementation found two defects, both reproduced by a
+test before the fix:
+
+- **`PutSync` panicked under concurrent writes.** It kept the WAL file
+  Pebble created last and synced it from its own goroutine. Pebble's
+  default options wrap the file system in a disk-health checker that allows
+  one operation at a time per file, so a `PutSync` running beside Pebble's
+  WAL writer ended in `panic: concurrent write operations detected on
+  file`, and a `PutSync` during a WAL change could sync a file Pebble had
+  closed. `TestConcurrentPutSyncAndPut` (8 goroutines, `PutSync` and `Put`
+  mixed, 64 KiB memtable) panicked in 3 of 3 runs on the first
+  implementation. Now `PutSync` raises a counter in the wrapper for as long
+  as its write runs, and while it is above zero the WAL file's syncs reach
+  the disk, so Pebble's own WAL writer makes the real sync.
+- **A power loss could lose writes from WAL files Pebble had closed, and
+  can leave a store that does not open.** Pebble syncs the previous WAL
+  file when it closes it on starting a new one (`rotateWAL`), and that sync
+  went to the wrapper, which dropped it. Pebble needs it: only the newest WAL
+  may end in a torn record, or `Open` reports the older one as corrupt.
+  `TestPowerLossKeepsClosedWALFiles` (strict in-memory file system, plain
+  writes past several WAL changes, then a reset to the synced state) lost
+  writes from closed WAL files in 3 of 3 runs on the first implementation
+  (for example item 91 of the 98 written before the newest WAL file). The
+  refusal to open was not reproduced; it was found by reading the code. A
+  WAL file is now synced when it is closed: one `fsync` per WAL file, once
+  per memtable, as Pebble does without the wrapper.
+
+### Tests and mutation checks
+
+Measured on the development machine with the test binaries:
+
+- `TestReturnedWriteIsInTheFile` (`pkg/storage/pebblestore`, a put, a batch
+  commit and a delete, each in its own directory, read from a copy of the
+  open store's directory) failed on `main` in 10 of 10 runs, every subtest,
+  and passes on the branch.
+- `TestReserveSurvivesSIGKILL` (`pkg/storer`, a child process with a disk
+  storer puts 200 reserve chunks and is killed with SIGKILL) lost 18 chunks
+  in 15 of 15 runs on `main` (reserve size 182) and passed 15 of 15 on the
+  branch (first implementation; it passes with the reviewed one too).
+- `TestPutSyncSurvivesResetToSyncedState` and
+  `TestPutSyncSurvivesNewWALFiles` (Pebble's strict in-memory file system,
+  which drops everything not synced) pass on `main` as well, as expected:
+  on `main` `PutSync` is a plain synced write. They guard `PutSync` against
+  the WAL wrapper.
+- `TestConcurrentPutSyncAndPut` and `TestPowerLossKeepsClosedWALFiles`:
+  see "Changes after review".
+- `TestNoWALSyncPerWrite` counts the syncs that reach each WAL file during
+  2000 plain writes (puts, batch commits, deletes) with a 64 KiB memtable,
+  so that Pebble also reuses recycled log files: an open WAL file must have
+  had none, a closed one at most the one at close. A `PutSync` must then
+  sync the open file.
+- `TestWALWriteFSMethods` calls the wrapper's methods directly, including
+  `Sync`, `SyncTo` and `OpenReadWrite`, which Pebble v1.1.5 does not use on
+  a WAL file.
+- `TestNewLeavesOptionsUnchanged`: `New` must not change the caller's
+  options.
+
+Each mutation was applied by a script, which checked that the file changed
+before running the tests and restored it after. Results for the reviewed
+implementation:
+
+| Mutation | Result |
+|---|---|
+| `Batch.Commit` with `pebble.NoSync` | caught: the batch commit subtest and the SIGKILL test (18 lost) |
+| `Store.Put` with `pebble.NoSync` | caught: the put subtest |
+| `Store.Delete` with `pebble.NoSync` | caught: the delete subtest |
+| WAL `SyncData` always real | caught: `TestWALWriteFSMethods` |
+| WAL `Sync` always real | caught: `TestWALWriteFSMethods` |
+| WAL `SyncTo` always real | caught: `TestWALWriteFSMethods` |
+| sync no-ops on every file, not only `.log` | caught: `TestPutSyncSurvivesResetToSyncedState` and `TestPowerLossKeepsClosedWALFiles` (the store does not open after the reset: malformed MANIFEST) |
+| `PutSync` does not ask for a real sync | caught: both `PutSync` tests and `TestNoWALSyncPerWrite` |
+| WAL file closed without a sync | caught: `TestPowerLossKeepsClosedWALFiles` and `TestWALWriteFSMethods` |
+| recycled WAL file (`ReuseForWrite`) not wrapped | caught: `TestNoWALSyncPerWrite` |
+| `OpenReadWrite` not wrapped | caught: `TestWALWriteFSMethods` |
+| `New` changes the caller's options | caught: `TestNewLeavesOptionsUnchanged` |
+| no WAL wrapper at all | caught: `TestNoWALSyncPerWrite` (11 or 12 syncs per WAL file); the kill tests still pass, as the spec predicts, and the cost check below shows the `fsync` again |
+
+The SIGKILL test does not catch the `Put` and `Delete` mutations, because a
+reserve put goes through `Batch.Commit` only.
+
+### Cost check
+
+A scratch test (not committed) committed 2000 batches of six entries,
+about 1,000 bytes of keys and values, to a fresh store, one writer, three
+runs per build, on the development machine. Other builds and tests may have
+run at the same time:
+
+| Build | Commits per second | p50 per commit | p99 per commit |
+|---|---|---|---|
+| `NoSync` commits (as on `main`) | 111,936 to 146,524 | 0.6 to 1.6 us | 3.4 to 7.2 us |
+| implemented | 58,824 to 65,892 | 6.9 to 8.3 us | 27 to 33 us |
+| implemented without the WAL wrapper | 286 to 291 | 3.0 to 3.1 ms | 5.2 to 6.1 ms |
+
+The implemented build is slower per commit than the scratch WAL-write
+build measured earlier (4.9 to 5.9 us p50 at 74,071 to 85,649 commits a
+second). The batches differ in shape between the two benchmarks, and the
+machine was not known to be idle, so the two sets are not directly
+comparable; whether the gap is real was not checked. The bench run below is
+the measurement that decides the cost.
+
+These numbers are for the first implementation. The reviewed one adds one
+`fsync` per WAL file, when Pebble closes it (once per memtable); that was
+not measured separately.
+
+## Bench cost run
+
+The spec's measurement 2, written out as steps. The results and the
+deviations from these steps follow them.
+
+1. On the bench-1 host, check that no other measurement runs, and pause
+   `com.wasp.rchash` for the whole run (`test-bench.md`).
+2. Prepare a separate, unstaked wasp instance: its own empty data directory
+   (a new directory gets Pebble), its own keys, API and p2p ports and
+   configuration, mainnet, with the same `reserve-capacity` as the bench
+   node. Check `/health`, `/readiness`, `/status`, `/peers` and the log, not
+   only the HTTP status (`test-bench.md`, "Validating a build").
+3. Builds: stock (`origin/main` at the fix's merge base) and implemented
+   (the merge of #1046), both `make binary`. Record the SHA-256 of each.
+4. Six runs, alternating stock and implemented, each from an empty data
+   directory:
+   - **Fill**: one hour of reserve fill under pull sync from empty. Record
+     the chunks stored per second, from `reserveSize` at the start and end.
+   - **Uploads**: buy one batch for the run, then three uploads of 200 MB of
+     random data through `POST /bytes`. Record each duration.
+   - **Cached reads**: download a 200 MB reference this node does not hold,
+     then download it three more times. Record the duration of the second to
+     fourth downloads.
+   - **Commits**: from `/metrics`, the transaction package's
+     `method_duration` histogram for the `batch_commit` label, p50 and p99
+     per phase; and the disk's write calls, write bytes and flushes per
+     second over each phase.
+   - **Sample**: one `/rchash` with fixed anchors at the end of the run
+     (anchor1 inside the node's neighbourhood); record the duration and
+     `TotalIterated`.
+5. Stop the instance, remove its data directory, resume `com.wasp.rchash`.
+
+Pass (each limit per phase, implemented against the stock runs):
+`batch_commit` p50 at most 0.1 ms and p99 at most 1 ms above the stock mean;
+fill rate at least 95 % of the stock mean and not below the lowest stock
+run; upload and cached-read durations at most 105 % of the stock mean;
+sample duration within the stock spread; device flushes per second within
+the stock spread. Any limit missed is a negative result, and then the timer
+alternative is measured the same way instead (spec, "Measurement").
+
+### Results, 2026-12-27 and 2026-12-28
+
+**Result: negative.** The implemented build missed several limits. The
+clearest miss is commit latency while cached chunks are read: `batch_commit`
+p50 rose from about 3.6 us to 307 to 355 us, against a limit of +0.1 ms.
+Under the spec, the change is therefore not accepted as designed, and the
+timer alternative is the next thing to measure. That was not done here.
+
+How claims in this section are labelled: **measured** means read from
+these runs (node API, `/metrics`, `/proc/diskstats`, `/proc/<pid>/io`, the
+node log). **Calculated** means arithmetic on measured values.
+**Hypothesis** means not checked.
+
+#### What ran
+
+- **Where**: the bench-1 host, which also runs the bench-1 mainnet node and
+  the bench-1 testnet node. A separate, unstaked wasp instance ran as the
+  login user. It had its own data directory, keys, configuration, API port
+  and p2p port. It ran on mainnet as a full node with swap off,
+  `reserve-capacity-doubling: 2` (as on the bench-1 mainnet node) and a
+  Pebble index store. The host's p2p port for the instance was not
+  forwarded, so all of its connections were outbound.
+- **Builds**: stock is `ff128787b`, the fix's merge base with `main`.
+  Implemented is `892986b13`, the head of the fix branch. Both were built
+  with `make binary` for linux/amd64, with go1.26.4 and
+  `GOEXPERIMENT=nogreenteagc`. Both carry the same one-line measurement
+  patch (see the deviations below). sha256: stock `1c230f5d...`,
+  implemented `b798d22e...`. The implemented binary contains the WAL
+  wrapper types, and the stock binary does not (checked in the binaries).
+- **Order and time**: stock, implemented, stock, implemented, stock,
+  implemented, back to back, from 2026-12-27 23:51 to 2026-12-28 08:03 CET.
+- **Each run**:
+  1. Stop the instance, delete everything in its data directory except
+     `keys/`, start the build.
+  2. Wait until the version matches, `/readiness` answers 200, warm-up is
+     over, the batch is usable and the node has at least 50 peers. This
+     took 732 to 841 s after the start (measured). Each run's version
+     string named its build's commit.
+  3. **Fill**: 3600 s of pull sync. The fill rate is the growth of
+     `reserveSize` divided by 3600 s.
+  4. **Cached reads**: one download of a 200 MB file that the fresh node
+     did not hold, from the network, with its checksum checked. Then three
+     more downloads of the same file. The phase figures cover only those
+     three.
+  5. **Uploads**: three `POST /bytes` of 200 MB of new random data each,
+     with `Swarm-Deferred-Upload: true`.
+  6. Wait until every upload chunk was pushed (210 to 241 s).
+  7. **Sample**: one `/rchash` at the node's `committedDepth`, which was 12
+     in every run. anchor1 is the node's overlay, which was the same in
+     every run, and anchor2 is a fixed random value.
+- **Snapshots**: `/metrics`, the disk's `/proc/diskstats` line and the
+  process's `/proc/<pid>/io` were read at each phase boundary. Percentiles
+  are interpolated within histogram buckets that are 25 % apart, so a
+  quoted p50 or p99 is good to about a quarter of its value.
+- **Matched state** (measured): every run had 50 to 53 peers at the start
+  of the fill and 80 to 84 at its end, storage radius 10 and committed
+  depth 12 at its end, and the same overlay. Every run's sample covered
+  635,354 to 635,688 chunks. Every download's checksum matched.
+- **Other load on the host**: `com.wasp.rchash` was paused for the whole
+  series. bench-2 made no sample in that time (its log). The bench-1
+  testnet node made one sample, from 04:10:15 to 04:12:37, in the first
+  four minutes of run 4's fill. Nothing else was measured on the host.
+  Its other nodes' disk traffic counts in the disk's figures.
+
+#### Deviations from the plan, and why
+
+- **Finer histogram buckets in both builds.** The transaction package's
+  `method_duration` histogram uses Prometheus' default buckets, whose
+  smallest is 5 ms. Every commit in the scratch benchmark took
+  microseconds, so a p50 or p99 read from the stock histogram would only
+  say "under 5 ms", and the 0.1 ms limit could not be checked. Both builds
+  set `Buckets: prometheus.ExponentialBuckets(1e-6, 1.25, 72)` on that
+  histogram and change nothing else. The histograms of the other packages
+  are unchanged.
+- **Storage incentives on.** The planned instance had them off. With them
+  off, `/rchash` dereferences a nil redistribution agent (code:
+  `pkg/api/rchash.go` has no guard, and `pkg/node/node.go` creates the
+  agent only when incentives are on). The instance is unstaked, so it
+  never plays (test-bench.md).
+- **A fixed `target-neighborhood`.** Without it, each fresh data directory
+  asks the suggester for a neighbourhood and can get a different one.
+  Overlay mining starts at nonce 0 (code: `pkg/util/nbhdutil/miner.go`), so
+  a fixed target gives the same overlay in every run.
+- **One batch for all runs**, not one per run. The funding was 0.1 xBZZ.
+  At the price on 2026-12-27, the 24 h minimum lifetime made one depth-18
+  batch cost about 0.08 xBZZ. The batch is mutable. Every run started
+  with an empty stamp issuer, so stamping work was the same in each run.
+- **The cached-read file is the previous run's third upload.** Run 1 read
+  a file uploaded before the series. Reusing the batch makes each run
+  restamp the indexes of earlier uploads, so a file is read before the
+  run's own uploads are pushed. Each file is 200 MB of random data.
+
+#### Per run
+
+Table: wasp #1046 bench cost run on the bench-1 host, mainnet, a fresh
+unstaked full node (swap off, doubling 2, Pebble). `batch_commit` p50 and
+p99 are in us, per phase. Measured, except the rate, which is calculated.
+
+| Run | Build | Fill rate (chunks/s) | Fill p50 / p99 | Cached-read p50 / p99 | Upload p50 / p99 | Uploads (s) | Cached reads (s) | Sample (s) |
+|---|---|---|---|---|---|---|---|---|
+| 1 | stock | 699.8 | 5.9 / 19.2 | 3.3 / 590 | 6.1 / 20.3 | 12.92, 15.27, 15.07 | 0.532, 0.611, 0.574 | 9.82 |
+| 2 | impl | 696.2 | 11.6 / 82.4 | 307 / 2367 | 14.2 / 130 | 13.55, 15.49, 16.22 | 0.578, 0.599, 0.685 | 10.42 |
+| 3 | stock | 678.7 | 5.9 / 19.2 | 3.7 / 904 | 5.9 / 20.3 | 12.63, 14.86, 15.17 | 0.645, 0.632, 0.600 | 11.90 |
+| 4 | impl | 665.0 | 12.2 / 198 | 313 / 2543 | 14.7 / 41.2 | 13.47, 16.45, 16.66 | 0.628, 0.645, 0.691 | 24.26 |
+| 5 | stock | 674.3 | 5.9 / 19.6 | 3.7 / 896 | 6.7 / 21.7 | 13.19, 15.85, 15.76 | 0.602, 0.656, 0.681 | 12.20 |
+| 6 | impl | 684.2 | 12.0 / 86.5 | 355 / 3331 | 15.9 / 184 | 13.71, 17.91, 18.93 | 0.692, 0.716, 0.780 | 12.33 |
+
+Each fill stored 2.39 to 2.52 million chunks. The first, uncached download
+took 196 to 221 s in every run (measured). Each phase made about 179,000
+commits in its three cached reads (calculated: 3 x about 53,000 chunks plus
+the tree), and 0.20 to 0.23 million commits in its uploads.
+
+#### Against the limits
+
+Table: the spec's pass limits, implemented runs (3) against stock runs (3),
+same conditions as above. Calculated from the table above.
+
+| Limit | Stock (range, mean) | Implemented (range) | Pass |
+|---|---|---|---|
+| Fill: p50 at most +0.1 ms | 5.9 to 5.9 us, mean 5.9 us | 11.6 to 12.2 us (+6.3 us at most) | pass |
+| Fill: p99 at most +1 ms | 19.2 to 19.6 us, mean 19.3 us | 82 to 198 us (+0.18 ms at most) | pass |
+| Cached reads: p50 at most +0.1 ms | 3.3 to 3.7 us, mean 3.6 us | 307 to 355 us (+0.35 ms at most) | **fail** |
+| Cached reads: p99 at most +1 ms | 590 to 904 us, mean 796 us | 2367 to 3331 us (+2.5 ms at most) | **fail** |
+| Uploads: p50 at most +0.1 ms | 5.9 to 6.7 us, mean 6.2 us | 14.2 to 15.9 us (+9.7 us at most) | pass |
+| Uploads: p99 at most +1 ms | 20.3 to 21.7 us, mean 20.8 us | 41 to 184 us (+0.16 ms at most) | pass |
+| Fill rate at least 95 % of the stock mean and not below the lowest stock run | 674.3 to 699.8, mean 684.2 (95 %: 650.0) | 665.0 to 696.2 | **fail** (run 4: 665.0, below 674.3) |
+| Upload durations at most 105 % of the stock mean | per upload position: means 12.92, 15.33, 15.33 s (105 %: 13.56, 16.09, 16.10 s) | 13.47 to 13.71, 15.49 to 17.91, 16.22 to 18.93 s | **fail** (5 of 9 above) |
+| Cached-read durations at most 105 % of the stock mean | per download position: means 0.593, 0.633, 0.618 s (105 %: 0.623, 0.664, 0.649 s) | 0.578 to 0.692, 0.599 to 0.716, 0.685 to 0.780 s | **fail** (5 of 9 above) |
+| Sample duration within the stock spread | 9.82 to 12.20 s | 10.42 to 24.26 s | **fail** (run 4) |
+| Device flushes per second within the stock spread: fill | 2.10 to 2.19 | 2.12 to 2.33 | **fail** (run 4: 2.33) |
+| Device flushes per second within the stock spread: cached reads | 18.7 to 36.4 | 31.8 to 36.2 | pass |
+| Device flushes per second within the stock spread: uploads | 9.52 to 11.02 | 9.55 to 10.31 | pass |
+
+How the misses differ (calculated):
+
+- **Cached-read commits are a large, consistent change.** The p50 is about
+  90 times the stock value in each of the three implemented runs, and the
+  ranges of the two builds are far apart. The process also made 48,000 to
+  55,000 write calls per second in that phase, against 18,000 to 23,000 for
+  stock (measured, `/proc/<pid>/io`). The downloads themselves slowed much
+  less: the mean of the nine cached reads was 0.668 s against 0.615 s, 9 %
+  slower.
+- **Uploads**: the mean of the nine implemented uploads was 15.82 s against
+  14.53 s for stock (+9 %). Run 6 was the slowest.
+- **The fill rate, the sample duration and the fill flushes each miss
+  because of run 4 alone.** The other two implemented runs are inside the
+  stock range on all three. Run 4's sample took 24.26 s for the same number
+  of chunks, twice the stock spread. The testnet node's sample overlapped
+  the start of run 4's fill but not its sample. Run 4's numbers are not
+  explained. Whether they come from the change or from the host cannot be
+  told from three runs.
+- **Fill and upload commits pass by a wide margin.** p50 roughly doubles
+  (about 6 us to about 12 to 16 us), and p99 grows by 0.06 to 0.18 ms.
+
+Hypothesis, not checked: during a download many reads of cached chunks
+commit at the same time. With `pebble.Sync`, each commit waits until
+Pebble's single WAL writer has written its record, so concurrent commits
+queue behind one another. With `pebble.NoSync` they return as soon as the
+record is in the memory buffer. During the fill, commits are fewer and
+mostly come one at a time (the batch lock in `reserve.put`), which would
+fit the much smaller difference there. A goroutine or mutex profile of the
+cached-read phase would test this.
+
+What the spec says follows from a negative result: the change is not
+implemented as designed, and the timer alternative is measured the same
+way, with the window it leaves stated (spec, "Measurement").
+
 ## Local evaluation after the bench gate
 
 Measured on 2026-12-28 on the development machine (Apple M5 Pro, 15 cores,
@@ -579,12 +950,15 @@ not examined; the bench host is a Linux virtual machine with a shared disk.
 
 ## What was not done
 
-- No bench node was used; local chain only, as asked.
+- The kill measurements used no bench node, only the local chain, as asked.
 - wasp on goleveldb (`storage-engine: leveldb`) was not killed. Its write
   path is the same as Bee's (code), and Bee lost nothing.
 - A power loss was not simulated.
-- The write cost was measured on the development machine only; see the
-  spec's measurement plan for a server disk.
+- The bench cost run measured one bench host only, a virtual machine with
+  a shared disk. The busy-node run (spec, measurement 3) and the timer
+  alternative were not run.
+- No profile was taken during the cached-read phase, so the cause of the
+  slower commits there is a hypothesis.
 - The upload in the B and D runs took as long as in A and C (3 min 39 s to
   3 min 46 s from start to full reserves in every run), but that time is
   mostly waiting for the chain and says nothing about write cost.

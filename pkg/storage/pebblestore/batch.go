@@ -68,7 +68,11 @@ func (b *Batch) Commit() error {
 		return storage.ErrBatchCommitted
 	}
 
-	if err := b.batch.Commit(pebble.NoSync); err != nil {
+	// pebble.Sync makes the commit wait until the record is written to the
+	// WAL file; the store's file system turns the sync that follows into a
+	// no-op (walWriteFS), so a killed process loses nothing and no fsync is
+	// paid (wasp #1046).
+	if err := b.batch.Commit(pebble.Sync); err != nil {
 		return fmt.Errorf("unable to commit batch: %w", err)
 	}
 	// A pebble batch holds a buffer that is only returned to the pool on Close.
