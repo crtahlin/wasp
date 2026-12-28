@@ -10,7 +10,7 @@ user agent match stock Bee. The status protocol still tells a wasp node
 apart.
 
 A peer that asks for a node's status receives a snapshot of three metric
-collectors: storer `bee_storer_method_calls_duration`, the storer
+collectors: storer `bee_localstore_method_calls_duration`, the storer
 transaction `MethodDuration`, and libp2p `HeadersExchangeDuration`
 (`pkg/node/node.go`, `statusMetricsRegistry`). `status.encodeMetrics`
 (`pkg/status/status.go`) sends each one in Prometheus text format, so the
@@ -57,16 +57,24 @@ a stock node by its labels, help text or buckets.
 
 ## Design
 
-- **New collector.** `bee_storer_method_calls_local_duration` is a histogram
-  with the same labels and buckets as `bee_storer_method_calls_duration`. It
+- **New collector.** `bee_localstore_method_calls_local_duration` is a histogram
+  with the same labels and buckets as `bee_localstore_method_calls_duration`. It
   is registered with the node's own `/metrics` (`Metrics()`), and **not**
   returned by `StatusMetrics()`.
 - **What moves to it.** `DB.ReserveContains` and the local ingest putter
   record their duration there. Their `method_calls` counters stay where they
   are: that counter is not part of the status snapshot.
-- **How the putter chooses.** `putterWithMetrics` gets a field that selects
-  the local histogram. Every putter Bee also has keeps the shared one.
-- **Test 1, a source scan.** A test reads the non-test Go files of
+- **How a recording chooses.** Changed in review: every storer duration,
+  literal calls and the metric wrappers alike, goes through one function,
+  `observeDuration`. It holds Bee v2.8.5's 16 (component, method) pairs and
+  sends any other pair to the local histogram. A leak then needs a direct use
+  of the shared histogram, which test 1 forbids.
+- **Test 1, a source scan.** Changed in review: the test fails on any line
+  of non-test code in `pkg/storer` that names the shared histogram, except
+  its field, its constructor, the pick in `observeDuration` and
+  `StatusMetrics`. The first version, described next, matched label
+  literals and missed one-line wrappers, components in variables and calls
+  through `With`. A test reads the non-test Go files of
   `pkg/storer` and its internal packages. It collects every literal label
   pair recorded in `MethodCallsDuration`, and every component name of a
   `putterWithMetrics` or `getterWithMetrics` that uses the shared histogram.
@@ -101,8 +109,8 @@ stay green.
 
 It goes out with the next build the fleet installs, after #1066. Rollback is
 the previous binary. Local dashboards that read `ReserveContains` or
-`localingest` from `bee_storer_method_calls_duration` must read
-`bee_storer_method_calls_local_duration` instead.
+`localingest` from `bee_localstore_method_calls_duration` must read
+`bee_localstore_method_calls_local_duration` instead.
 
 ## Upstream portability
 

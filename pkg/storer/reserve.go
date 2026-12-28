@@ -461,7 +461,7 @@ func (db *DB) evictBatch(
 	dur := captureDuration(time.Now())
 	defer func() {
 		db.metrics.ReserveSize.Set(float64(db.reserve.Size()))
-		db.metrics.MethodCallsDuration.WithLabelValues("reserve", "EvictBatch").Observe(dur())
+		db.metrics.observeDuration("reserve", "EvictBatch", dur())
 		if err == nil {
 			db.metrics.MethodCalls.WithLabelValues("reserve", "EvictBatch", "success").Inc()
 		} else {
@@ -502,7 +502,7 @@ func (db *DB) EvictBatch(ctx context.Context, batchID []byte) error {
 func (db *DB) ReserveGet(ctx context.Context, addr swarm.Address, batchID []byte, stampHash []byte) (ch swarm.Chunk, err error) {
 	dur := captureDuration(time.Now())
 	defer func() {
-		db.metrics.MethodCallsDuration.WithLabelValues("reserve", "ReserveGet").Observe(dur())
+		db.metrics.observeDuration("reserve", "ReserveGet", dur())
 		if err == nil || errors.Is(err, storage.ErrNotFound) {
 			db.metrics.MethodCalls.WithLabelValues("reserve", "ReserveGet", "success").Inc()
 		} else {
@@ -537,7 +537,7 @@ func (db *DB) ReserveHas(addr swarm.Address, batchID []byte, stampHash []byte) (
 
 	dur := captureDuration(time.Now())
 	defer func() {
-		db.metrics.MethodCallsDuration.WithLabelValues("reserve", "ReserveHas").Observe(dur())
+		db.metrics.observeDuration("reserve", "ReserveHas", dur())
 		if err == nil {
 			db.metrics.MethodCalls.WithLabelValues("reserve", "ReserveHas", "success").Inc()
 		} else {
@@ -561,7 +561,9 @@ func (db *DB) ReserveContains(addr swarm.Address, batchID, stampHash []byte) (ha
 
 	dur := captureDuration(time.Now())
 	defer func() {
-		db.metrics.MethodCallsDuration.WithLabelValues("reserve", "ReserveContains").Observe(dur())
+		// Bee has no ReserveContains: observeDuration keeps it out of the
+		// status snapshot (wasp #1075)
+		db.metrics.observeDuration("reserve", "ReserveContains", dur())
 		if err == nil {
 			db.metrics.MethodCalls.WithLabelValues("reserve", "ReserveContains", "success").Inc()
 		} else {
@@ -618,7 +620,7 @@ func (db *DB) reservePutter(chunkType swarm.ChunkType) storage.Putter {
 func (db *DB) unreserve(ctx context.Context) (err error) {
 	dur := captureDuration(time.Now())
 	defer func() {
-		db.metrics.MethodCallsDuration.WithLabelValues("reserve", "unreserve").Observe(dur())
+		db.metrics.observeDuration("reserve", "unreserve", dur())
 		if err == nil {
 			db.metrics.MethodCalls.WithLabelValues("reserve", "unreserve", "success").Inc()
 		} else {

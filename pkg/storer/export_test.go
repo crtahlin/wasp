@@ -328,3 +328,11 @@ func (s gatedStorage) StopAdmitting(func(int64)) { <-s.release }
 func BlockStoreWork(db *DB, release <-chan struct{}) {
 	db.storage = gatedStorage{release: release}
 }
+
+// StatusPairs is statusPairs (wasp #1075).
+var StatusPairs = statusPairs
+
+// ObserveDuration records a duration through observeDuration (wasp #1075).
+func (db *DB) ObserveDuration(component, method string) {
+	db.metrics.observeDuration(component, method, 0.001)
+}
