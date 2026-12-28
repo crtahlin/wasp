@@ -329,5 +329,10 @@ func BlockStoreWork(db *DB, release <-chan struct{}) {
 	db.storage = gatedStorage{release: release}
 }
 
-// LocalComponents is localComponents (wasp #1075).
-var LocalComponents = localComponents
+// StatusPairs is statusPairs (wasp #1075).
+var StatusPairs = statusPairs
+
+// ObserveDuration records a duration through observeDuration (wasp #1075).
+func (db *DB) ObserveDuration(component, method string) {
+	db.metrics.observeDuration(component, method, 0.001)
+}

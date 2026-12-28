@@ -220,3 +220,5 @@ busy node's many entries; sequentially it costs 0.35 to 0.37 us against
 The memory figures come from `TestMemoryFillAndChurn` and
 `TestMemoryPeerMap` (`pkg/repeatwatch/memory_test.go`), which fail above the
 gate.
+
+> Note added for [#1075](https://github.com/crtahlin/wasp/issues/1075): since then the `ReserveContains` duration is in `bee_localstore_method_calls_local_duration`, not `bee_localstore_method_calls_duration`. The queries above describe the build they were run on.

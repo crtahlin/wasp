@@ -462,7 +462,7 @@ type putterWithMetrics struct {
 func (m putterWithMetrics) Put(ctx context.Context, chunk swarm.Chunk) error {
 	dur := captureDuration(time.Now())
 	err := m.Putter.Put(ctx, chunk)
-	m.metrics.durationFor(m.component).WithLabelValues(m.component, "Put").Observe(dur())
+	m.metrics.observeDuration(m.component, "Put", dur())
 	if err == nil {
 		m.metrics.MethodCalls.WithLabelValues(m.component, "Put", "success").Inc()
 	} else {
@@ -484,7 +484,7 @@ type getterWithMetrics struct {
 func (m getterWithMetrics) Get(ctx context.Context, address swarm.Address) (swarm.Chunk, error) {
 	dur := captureDuration(time.Now())
 	chunk, err := m.Getter.Get(ctx, address)
-	m.metrics.durationFor(m.component).WithLabelValues(m.component, "Get").Observe(dur())
+	m.metrics.observeDuration(m.component, "Get", dur())
 	if err == nil || errors.Is(err, storage.ErrNotFound) {
 		m.metrics.MethodCalls.WithLabelValues(m.component, "Get", "success").Inc()
 	} else {
@@ -493,20 +493,42 @@ func (m getterWithMetrics) Get(ctx context.Context, address swarm.Address) (swar
 	return chunk, err
 }
 
-// localComponents are the metric components only wasp has. Their durations
-// go to MethodCallsLocalDuration, which a status snapshot does not carry
-// (wasp #1075).
-var localComponents = map[string]bool{
-	"localingest": true,
+// statusPairs are the (component, method) label values Bee v2.8.5 records in
+// MethodCallsDuration, read from pkg/storer at upstream/v2.8.5. A status
+// snapshot sends that histogram to every peer that asks, so any other pair
+// would tell a wasp node apart; observeDuration records those in
+// MethodCallsLocalDuration instead (wasp #1075). To refresh after an
+// upstream sync, read the WithLabelValues calls and the metric wrappers in
+// pkg/storer at the new tag.
+var statusPairs = map[string]bool{
+	"cachestore Get":          true,
+	"cachestore Put":          true,
+	"cachestore RemoveOldest": true,
+	"cachestore ShallowCopy":  true,
+	"netstore Get":            true,
+	"netstore Put":            true,
+	"pinstore DeletePin":      true,
+	"pinstore HasPin":         true,
+	"pinstore Pins":           true,
+	"pinstore Put":            true,
+	"reserve EvictBatch":      true,
+	"reserve Put":             true,
+	"reserve ReserveGet":      true,
+	"reserve ReserveHas":      true,
+	"reserve unreserve":       true,
+	"uploadstore Put":         true,
 }
 
-// durationFor returns the duration histogram for component: the local one
-// for a component only wasp has, the shared one otherwise.
-func (m metrics) durationFor(component string) *prometheus.HistogramVec {
-	if localComponents[component] {
-		return m.MethodCallsLocalDuration
+// observeDuration records the duration of a method call: in
+// MethodCallsDuration for a pair Bee also records, in
+// MethodCallsLocalDuration for any other. Every duration of the storer goes
+// through it.
+func (m metrics) observeDuration(component, method string, seconds float64) {
+	h := m.MethodCallsLocalDuration
+	if statusPairs[component+" "+method] {
+		h = m.MethodCallsDuration
 	}
-	return m.MethodCallsDuration
+	h.WithLabelValues(component, method).Observe(seconds)
 }
 
 // captureDuration returns a function that returns the duration since the given start.

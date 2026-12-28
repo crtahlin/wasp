@@ -64,9 +64,17 @@ a stock node by its labels, help text or buckets.
 - **What moves to it.** `DB.ReserveContains` and the local ingest putter
   record their duration there. Their `method_calls` counters stay where they
   are: that counter is not part of the status snapshot.
-- **How the putter chooses.** `putterWithMetrics` gets a field that selects
-  the local histogram. Every putter Bee also has keeps the shared one.
-- **Test 1, a source scan.** A test reads the non-test Go files of
+- **How a recording chooses.** Changed in review: every storer duration,
+  literal calls and the metric wrappers alike, goes through one function,
+  `observeDuration`. It holds Bee v2.8.5's 16 (component, method) pairs and
+  sends any other pair to the local histogram. A leak then needs a direct use
+  of the shared histogram, which test 1 forbids.
+- **Test 1, a source scan.** Changed in review: the test fails on any line
+  of non-test code in `pkg/storer` that names the shared histogram, except
+  its field, its constructor, the pick in `observeDuration` and
+  `StatusMetrics`. The first version, described next, matched label
+  literals and missed one-line wrappers, components in variables and calls
+  through `With`. A test reads the non-test Go files of
   `pkg/storer` and its internal packages. It collects every literal label
   pair recorded in `MethodCallsDuration`, and every component name of a
   `putterWithMetrics` or `getterWithMetrics` that uses the shared histogram.

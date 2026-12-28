@@ -66,7 +66,7 @@ func (db *DB) NewCollection(ctx context.Context) (PutterSession, error) {
 func (db *DB) DeletePin(ctx context.Context, root swarm.Address) (err error) {
 	dur := captureDuration(time.Now())
 	defer func() {
-		db.metrics.MethodCallsDuration.WithLabelValues("pinstore", "DeletePin").Observe(dur())
+		db.metrics.observeDuration("pinstore", "DeletePin", dur())
 		if err == nil {
 			db.metrics.MethodCalls.WithLabelValues("pinstore", "DeletePin", "success").Inc()
 		} else {
@@ -100,7 +100,7 @@ func (db *DB) DeletePin(ctx context.Context, root swarm.Address) (err error) {
 func (db *DB) Pins() (address []swarm.Address, err error) {
 	dur := captureDuration(time.Now())
 	defer func() {
-		db.metrics.MethodCallsDuration.WithLabelValues("pinstore", "Pins").Observe(dur())
+		db.metrics.observeDuration("pinstore", "Pins", dur())
 		if err == nil {
 			db.metrics.MethodCalls.WithLabelValues("pinstore", "Pins", "success").Inc()
 		} else {
@@ -115,7 +115,7 @@ func (db *DB) Pins() (address []swarm.Address, err error) {
 func (db *DB) HasPin(root swarm.Address) (has bool, err error) {
 	dur := captureDuration(time.Now())
 	defer func() {
-		db.metrics.MethodCallsDuration.WithLabelValues("pinstore", "HasPin").Observe(dur())
+		db.metrics.observeDuration("pinstore", "HasPin", dur())
 		if err == nil {
 			db.metrics.MethodCalls.WithLabelValues("pinstore", "HasPin", "success").Inc()
 		} else {

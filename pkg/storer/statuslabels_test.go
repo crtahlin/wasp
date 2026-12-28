@@ -19,51 +19,30 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 )
 
-// beeStatusPairs are the literal (component, method) label values Bee v2.8.5
-// records in bee_localstore_method_calls_duration, read from pkg/storer at
-// upstream/v2.8.5; beeComponents are the component names of its metric
-// wrappers, each recorded with Get or Put. A status snapshot sends that
-// histogram to every peer that asks, so a value outside these sets tells a
-// wasp node apart (wasp #1075). To refresh after an upstream sync:
-//
-//	git grep -hoE 'MethodCallsDuration\.WithLabelValues\("[^"]*", *"[^"]*"\)' upstream/<tag> -- pkg/storer ':!*_test.go'
-var (
-	beeStatusPairs = map[string]bool{
-		"cachestore RemoveOldest": true,
-		"cachestore ShallowCopy":  true,
-		"pinstore DeletePin":      true,
-		"pinstore HasPin":         true,
-		"pinstore Pins":           true,
-		"reserve EvictBatch":      true,
-		"reserve ReserveGet":      true,
-		"reserve ReserveHas":      true,
-		"reserve unreserve":       true,
-	}
-	beeComponents = map[string]bool{
-		"cachestore":  true,
-		"netstore":    true,
-		"pinstore":    true,
-		"reserve":     true,
-		"uploadstore": true,
-	}
-)
+// allowedSharedUses are the only lines of non-test code that may name
+// MethodCallsDuration, the histogram a status snapshot sends: its field, its
+// constructor, observeDuration's pick, and StatusMetrics. Every recording
+// then goes through observeDuration, which sends only the pairs Bee v2.8.5
+// records to it (wasp #1075).
+var allowedSharedUses = []*regexp.Regexp{
+	regexp.MustCompile(`^MethodCallsDuration\s+\*prometheus\.HistogramVec$`),
+	regexp.MustCompile(`^MethodCallsDuration: prometheus\.NewHistogramVec\($`),
+	regexp.MustCompile(`^h = m\.MethodCallsDuration$`),
+	regexp.MustCompile(`^db\.metrics\.MethodCallsDuration,$`),
+}
 
-// TestStatusLabelsAreBees scans pkg/storer for every label value recorded in
-// the histogram a status snapshot carries, and fails on one Bee v2.8.5 does
-// not have (wasp #1075). A wasp-only method or component records in
-// MethodCallsLocalDuration instead.
-func TestStatusLabelsAreBees(t *testing.T) {
+// TestStatusHistogramOnlyThroughObserveDuration fails on any use of the
+// shared histogram that bypasses observeDuration, whatever its form:
+// WithLabelValues, With, GetMetricWith or an alias (wasp #1075).
+func TestStatusHistogramOnlyThroughObserveDuration(t *testing.T) {
 	t.Parallel()
 
 	files, err := filepath.Glob("*.go")
 	if err != nil {
 		t.Fatal(err)
 	}
-	literal := regexp.MustCompile(`MethodCallsDuration\.WithLabelValues\(([^)]*)\)`)
-	pair := regexp.MustCompile(`^"([^"]*)", *"([^"]*)"$`)
-	wrapper := regexp.MustCompile(`(?s)(?:putterWithMetrics|getterWithMetrics)\{.*?\n\s*"([^"]+)",?\s*\n`)
-
-	var scanned int
+	name := regexp.MustCompile(`\bMethodCallsDuration\b`)
+	var uses int
 	for _, f := range files {
 		if strings.HasSuffix(f, "_test.go") {
 			continue
@@ -72,28 +51,88 @@ func TestStatusLabelsAreBees(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		src := string(b)
-		for _, m := range literal.FindAllStringSubmatch(src, -1) {
-			scanned++
-			p := pair.FindStringSubmatch(strings.TrimSpace(m[1]))
-			if p == nil {
-				t.Errorf("%s: MethodCallsDuration recorded with labels %q that are not literals; use durationFor or literals Bee has", f, m[1])
+		for i, line := range strings.Split(string(b), "\n") {
+			code := strings.TrimSpace(line)
+			if strings.HasPrefix(code, "//") || !name.MatchString(code) {
 				continue
 			}
-			if !beeStatusPairs[p[1]+" "+p[2]] {
-				t.Errorf("%s: MethodCallsDuration label (%s, %s) is not one Bee v2.8.5 records; record it in MethodCallsLocalDuration", f, p[1], p[2])
+			uses++
+			ok := false
+			for _, re := range allowedSharedUses {
+				ok = ok || re.MatchString(code)
 			}
-		}
-		for _, m := range wrapper.FindAllStringSubmatch(src, -1) {
-			scanned++
-			if !beeComponents[m[1]] && !storer.LocalComponents[m[1]] {
-				t.Errorf("%s: metric component %q is neither Bee's nor in localComponents", f, m[1])
+			if !ok {
+				t.Errorf("%s:%d: %q uses the status histogram directly; record through observeDuration", f, i+1, code)
 			}
 		}
 	}
-	// the scan itself must find what it looks for
-	if scanned < len(beeStatusPairs)+len(beeComponents) {
-		t.Fatalf("scanned %d label uses, fewer than Bee's %d: the patterns no longer match the code", scanned, len(beeStatusPairs)+len(beeComponents))
+	if uses != len(allowedSharedUses) {
+		t.Fatalf("found %d uses of MethodCallsDuration, want exactly the %d allowed ones", uses, len(allowedSharedUses))
+	}
+}
+
+// statusMethods returns "metric component method" for every series the
+// collectors hold.
+func statusMethods(t *testing.T, cs []prometheus.Collector) map[string]bool {
+	t.Helper()
+	reg := prometheus.NewRegistry()
+	reg.MustRegister(cs...)
+	fams, err := reg.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	for _, f := range fams {
+		for _, m := range f.GetMetric() {
+			var comp, meth string
+			for _, l := range m.GetLabel() {
+				switch l.GetName() {
+				case "component":
+					comp = l.GetValue()
+				case "method":
+					meth = l.GetValue()
+				}
+			}
+			if meth != "" {
+				seen[f.GetName()+" "+comp+" "+meth] = true
+			}
+		}
+	}
+	return seen
+}
+
+// observeDuration sends a pair Bee records to the status histogram and any
+// other pair, a wasp-only method or a Bee component with a method Bee does
+// not record for it, to the local one (wasp #1075).
+func TestObserveDurationRoutesByBeePairs(t *testing.T) {
+	t.Parallel()
+
+	st, err := diskStorer(t, dbTestOps(swarm.RandAddress(t), 1000, nil, nil, time.Second))()
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.ObserveDuration("reserve", "ReserveHas")
+	st.ObserveDuration("reserve", "Get")
+	st.ObserveDuration("localingest", "Put")
+
+	status := statusMethods(t, st.StatusMetrics())
+	const shared, local = "bee_localstore_method_calls_duration", "bee_localstore_method_calls_local_duration"
+	if !status[shared+" reserve ReserveHas"] {
+		t.Error("a pair Bee records is missing from the status histogram")
+	}
+	for _, p := range []string{"reserve Get", "localingest Put"} {
+		if status[shared+" "+p] {
+			t.Errorf("status histogram carries %q, which Bee does not record", p)
+		}
+	}
+	all := statusMethods(t, st.Metrics())
+	for _, p := range []string{"reserve Get", "localingest Put"} {
+		if !all[local+" "+p] {
+			t.Errorf("local histogram lost %q", p)
+		}
+	}
+	if len(storer.StatusPairs) != 16 {
+		t.Errorf("%d status pairs, want Bee v2.8.5's 16", len(storer.StatusPairs))
 	}
 }
 
@@ -103,8 +142,7 @@ func TestStatusLabelsAreBees(t *testing.T) {
 func TestStatusMetricsCarryNoWaspLabels(t *testing.T) {
 	t.Parallel()
 
-	opts := dbTestOps(swarm.RandAddress(t), 1000, nil, nil, time.Second)
-	st, err := diskStorer(t, opts)()
+	st, err := diskStorer(t, dbTestOps(swarm.RandAddress(t), 1000, nil, nil, time.Second))()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,34 +150,12 @@ func TestStatusMetricsCarryNoWaspLabels(t *testing.T) {
 	if _, err := st.ReserveContains(ch.Address(), postagetesting.MustNewID(), make([]byte, 32)); err != nil {
 		t.Fatal(err)
 	}
-
-	methods := func(cs []prometheus.Collector) map[string]bool {
-		t.Helper()
-		reg := prometheus.NewRegistry()
-		reg.MustRegister(cs...)
-		fams, err := reg.Gather()
-		if err != nil {
-			t.Fatal(err)
-		}
-		seen := map[string]bool{}
-		for _, f := range fams {
-			for _, m := range f.GetMetric() {
-				for _, l := range m.GetLabel() {
-					if l.GetName() == "method" {
-						seen[f.GetName()+" "+l.GetValue()] = true
-					}
-				}
-			}
-		}
-		return seen
-	}
-
-	for k := range methods(st.StatusMetrics()) {
+	for k := range statusMethods(t, st.StatusMetrics()) {
 		if strings.HasSuffix(k, " ReserveContains") {
 			t.Fatalf("status metrics carry %q", k)
 		}
 	}
-	if !methods(st.Metrics())["bee_localstore_method_calls_local_duration ReserveContains"] {
-		t.Fatalf("the node's own metrics lost the ReserveContains duration: %v", methods(st.Metrics()))
+	if !statusMethods(t, st.Metrics())["bee_localstore_method_calls_local_duration reserve ReserveContains"] {
+		t.Fatal("the node's own metrics lost the ReserveContains duration")
 	}
 }

@@ -44,7 +44,7 @@ func (db *DB) cacheWorker(ctx context.Context) {
 
 			dur := captureDuration(time.Now())
 			err := db.cacheObj.RemoveOldest(ctx, db.storage, evict)
-			db.metrics.MethodCallsDuration.WithLabelValues("cachestore", "RemoveOldest").Observe(dur())
+			db.metrics.observeDuration("cachestore", "RemoveOldest", dur())
 			if err != nil {
 				db.metrics.MethodCalls.WithLabelValues("cachestore", "RemoveOldest", "failure").Inc()
 				db.logger.Warning("cache eviction failure", "error", err)
@@ -102,7 +102,7 @@ func (db *DB) CacheShallowCopy(ctx context.Context, store transaction.Storage, a
 	defer db.triggerCacheEviction()
 	dur := captureDuration(time.Now())
 	err := db.cacheObj.ShallowCopy(ctx, store, addrs...)
-	db.metrics.MethodCallsDuration.WithLabelValues("cachestore", "ShallowCopy").Observe(dur())
+	db.metrics.observeDuration("cachestore", "ShallowCopy", dur())
 	if err != nil {
 		err = fmt.Errorf("cache shallow copy: %w", err)
 		db.metrics.MethodCalls.WithLabelValues("cachestore", "ShallowCopy", "failure").Inc()
