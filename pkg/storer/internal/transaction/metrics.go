@@ -9,6 +9,10 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 )
 
+// commitNoSyncStatusLabel is the label of CommitNoSyncDuration: success or
+// failure, as the status label of MethodDuration.
+const commitNoSyncStatusLabel = "status"
+
 type metrics struct {
 	MethodCalls    *prometheus.CounterVec
 	MethodDuration *prometheus.HistogramVec
@@ -49,7 +53,7 @@ func newMetrics() metrics {
 				Name:      "commit_nosync_duration",
 				Help:      "The duration of batch commits that do not wait for the WAL write.",
 			},
-			[]string{"status"},
+			[]string{commitNoSyncStatusLabel},
 		),
 	}
 }
