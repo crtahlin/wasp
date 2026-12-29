@@ -214,6 +214,240 @@ Pass rule: the full-sync check in `pkg/node/node.go` still reads
 sync build the Sepolia node reports `isFullySynced: true` and plays each
 round it is selected for (the same three rounds as condition 7).
 
+## Pass rules for conditions 1 to 4 as run under #1066
+
+Issue [#1066](https://github.com/crtahlin/wasp/issues/1066). Conditions 1
+to 4 did not run on 2026-12-27 (see "Not run, and how to cover it" below).
+The operator has since allowed host access for this gate through private
+wrapper scripts that use the bench credentials without printing them. This
+section fixes, before the first run, how conditions 1 to 4 run and where the
+rules above change. Where it says nothing, the rules above apply.
+
+### Builds for these runs
+
+| Role | Commit | sha256 prefix of the linux/amd64 binary |
+|---|---|---|
+| Build under test, first chosen: `origin/main`, which carries the sync (#1065) and the Bee version on the wire (#1070) | `9628aa62b` | `93bf1293018bf0ee` |
+| Build under test for the soak (see below): `origin/main` with #1075 | `af8c8adee` | `ed83548031211eea` |
+| Comparison: v0.1.6-rc.3 release asset | `a84719d7` | `92118f94359bb4a8` |
+
+The main build is built with `make binary` for linux/amd64 from a clean
+checkout and carries `GOEXPERIMENT=nogreenteagc` (`go version -m`). It
+replaces the sync branch build `c47dcdf83` of the runs above, because the
+fleet will get `main`, not the branch.
+
+**Change made during the rc.3 windows, before the soak started:** the fleet
+build must also carry #1075 (merged as `af8c8adee`, #1077), which changes
+only where the storer's duration metrics are recorded, so that the labels in
+the status protocol match Bee v2.8.5; `git diff 9628aa62b af8c8adee` touches
+`pkg/storer` metrics code and tests and documentation only. The soak and the
+reserve samples on main therefore run `af8c8adee` (linux/amd64 sha256
+prefix `ed83548031211eea`, built with `make binary` from a clean export of
+that commit, `GOEXPERIMENT=nogreenteagc`). Condition 2 had already started
+on the local chain with `9628aa62b` in its main arm and light origin and
+keeps that build to the end of the series; the results say which commit
+each run and window used.
+
+### The node for conditions 1, 3 and 4
+
+The bench-1 mainnet node: full node, `reserve-capacity-doubling: 2`
+(storage radius 8, committed depth 10 when this was written), unstaked, so it
+never plays, Pebble storage engine, about 160 connected peers. Its
+configuration sets neither `pushsync-wait-on-overdraft` nor
+`pushsync-widen-on-want-self` nor `p2p-inbound-stream-limits` (read from the
+file before the run), so one schedule covers conditions 1, 3 and 4 at once.
+Before the run it runs wasp 0.1.5 (`0.1.5-f74c558a`) through a systemd
+drop-in; that build and that drop-in are put back at the end.
+
+Schedule, on the same node, data directory and configuration:
+
+1. Switch to rc.3 (one restart). In the same restart the
+   `withdrawal-addresses-whitelist` line that the #1046 run left in the
+   configuration is removed; it does not affect pushsync or libp2p.
+2. Settle for 30 minutes, then three rc.3 windows of 3 hours each, back to
+   back (R1 to R3).
+3. Three reserve samples on rc.3 (below), then switch to the main build (one
+   restart), settle for 30 minutes and take three samples on main.
+4. The 24-hour soak on main, in eight windows of 3 hours each (M1 to M8).
+5. Put back the build the node had before (one restart).
+
+A read-only script reads the node every 15 minutes: the pushsync and libp2p
+metrics, `/status`, `/peers`, `/topology`, the process's resident memory,
+the unit's restart count, the load average, and counts of log lines since
+the previous reading. A window's value of a counter is the difference
+between its first and last reading; a restart inside a window makes that
+window invalid. No other load is put on the node; it works only for the
+network.
+
+Mainnet upload traffic changes over the day, and the rc.3 windows and the
+main windows fall at different times of day. So rates per hour can differ
+for reasons other than the build. The primary figure for each pushsync
+quantity is therefore its count **per delivery received**
+(`bee_pushsync_total_received`), the node's unit of work (rule 7); rates per
+hour are reported beside it. A window with fewer than 500 deliveries is
+reported but not used for a pass or fail.
+
+bench-1 and bench-2 share one host. Nothing else is measured on that host
+during the windows by this gate, and the workstation's `com.wasp.rchash`
+agent is unloaded from the first rc.3 window to the end of the soak. The
+bench-1 Sepolia node on the same host is not changed. The fee probe of
+another session may run and is left alone.
+
+### Condition 1, as run
+
+Counters, both builds where they exist: `receipts_signed_total`,
+`want_self_stored_total{depth}`, `want_self_out_of_radius_total`,
+`total_received`. On main only, because rc.3 does not have them:
+`chunk_forward_out` (`ErrFwdOut`), `out_of_depth_storing`.
+
+Pass rule:
+
+- **Receipts:** receipts signed per delivery received in the lowest main
+  window is not below the lowest rc.3 window by more than the spread
+  (highest minus lowest) of the three rc.3 windows.
+- **Reserve size:** `reserveSizeWithinRadius` on main, at the same storage
+  radius and committed depth, is not more than 1 % below the last rc.3
+  reading. If the radius or committed depth changes, the comparison is
+  recorded as not matched instead of passed or failed.
+- **Reserve sample:** `/rchash` at the committed depth with the node's
+  overlay as the first anchor and three fixed second anchors (A, B, C), run
+  once each on rc.3 right before the switch and on main right after the
+  settle. Anchor A is run twice on rc.3, about 10 minutes apart, as a
+  control: on a live node new chunks arrive all the time and can change the
+  sample without any change of build. If the control gives two different
+  hashes, equal hashes across builds cannot be expected, and the rule is
+  instead: each sample on main finishes without error, and its chunk count
+  in the sampled neighbourhood (`TotalIterated` in the log line `reserve
+  sampler finished`) is within 1 % of the rc.3 run with the same anchor.
+  The samples are started only in the commit or reveal phase of the Sepolia
+  node on the same host, never in its claim phase, when it may be sampling
+  itself.
+- **`ErrFwdOut`:** a share above 10 % of deliveries received is reported as
+  a Bee default to review, not as a failure (as above).
+
+### Condition 3, as run
+
+With both options unset, rc.3 stores a chunk here when no healthy peer is
+closer or closer peers are in overdraft, and main follows Bee v2.8.5: it
+widens the search to any closer peer and waits for the overdraft refresh
+without a cap. Read: `total_handler_time` by status, `want_self_widened_total`,
+`want_self_overdraft_wait_total`, `overdraft_refresh`, `inflight_rejected`
+(main only).
+
+Pass rule, in every main window:
+
+- the share of handler calls above 10 s, the largest finite bucket of
+  `total_handler_time`, is below 1 %, which puts the 99th percentile below
+  10 s and so below the 30 s delivery context (the histogram cannot resolve
+  a percentile above 10 s, so "below 30 s" is tested this way);
+- the 99th percentile, read as the upper bound of its bucket, is not more
+  than twice the highest rc.3 window's (one bucket step up is allowed when
+  the rc.3 value sits at a bucket boundary, since buckets are 2 to 2.5
+  times apart);
+- uncapped overdraft waits (`want_self_overdraft_wait_total`) are below 1 %
+  of deliveries received.
+
+`want_self_widened_total` counts widened searches that found a closer peer;
+with the option off it does not separate reachable from unreachable peers,
+so it is reported as an upper bound on widening to unreachable peers.
+`inflight_rejected` per delivery is reported; it has no rc.3 counterpart.
+
+### Condition 4, as run
+
+The soak is the 24 hours of M1 to M8. The per-peer limit of 512 inbound
+streams is enforced inside libp2p's resource manager, which wasp does not
+count when it refuses a stream, so the evidence is read from three places:
+`bee_libp2p_inbound_streams_per_peer_high_water` (the most inbound streams
+any one peer held; it shows how close a peer came to 512), the log lines
+with `resource limit` or `resource scope`, and the stream counters
+(`stream_reset_count`, `streams_refused_by_peer_total`,
+`stream_handler_error_reset_count`, `disconnect_count`).
+
+Pass rule:
+
+- the node does not restart during the soak (`NRestarts` unchanged, the
+  same process ID);
+- peers above zero and load above idle in every reading (load evidence, as
+  `test-bench.md` requires); a reading without it makes the soak invalid,
+  not passed;
+- the connected peer count in the last hour of the soak is not below 80 %
+  of the mean over the three rc.3 windows;
+- stream resets per hour and resource-limit log lines per hour, averaged
+  over the soak, are not more than twice the rc.3 average;
+- resident memory: at the uptime the rc.3 run ended (about 9.5 hours after
+  its start), main uses not more than 1.5 times rc.3's memory, and on main
+  it grows by less than 50 % from hour 12 to hour 24 of the soak (a larger
+  growth is reported as a possible leak).
+
+### Condition 2, as run
+
+On the local test chain on the workstation (not a bench host), with the
+harness of `scripts/localchain/` (copied outside the repository and
+extended so that chosen nodes start as light nodes and a stock Bee node
+gets no wasp-only setting), 2 s blocks, 152-block rounds:
+
+- forwarders and storers: four wasp full nodes, `n1` to `n4`, with the
+  harness's reserve of 4,096 chunks, so their storage radius rises above 0
+  as data arrives;
+- the stock origin: `n5`, stock Bee v2.8.5 built from the upstream tag, as
+  a light node. A stock full node is not used as an origin: stock Bee
+  refuses the `reserve-capacity` setting, so its reserve would be the
+  default 4 million chunks, it would stay at radius 0 and store many
+  uploaded chunks itself, and the strict receipt check would rarely run;
+- the light origin: `n6`, the main build as a light node.
+
+The wasp binaries are built for darwin/arm64 with
+`REACHABILITY_OVERRIDE_PUBLIC=true` (rc.3 from `a84719d7`, main from
+`9628aa62b`); the sha256 prefixes go into the results. Each origin buys its
+own batch.
+
+Arms: R, forwarders on rc.3; M, forwarders on main. Six runs on one chain,
+in the order R, M, R, M, R, M, switching the four forwarders' binary between
+runs (stop, start, wait for peers). In each run, 20 uploads per origin,
+alternating between the two origins: each 1 MB of fresh random data to
+`/bytes` with `Swarm-Deferred-Upload: false`, so the answer waits for the
+receipts, with a client limit of 300 s. Recorded per upload: HTTP status,
+body on a non-201 answer, time. Recorded per run: the origins'
+`shallow_receipt` counters, and the forwarders' want-self counters and
+storage radii.
+
+Pass rule: for each origin, the number of HTTP 500 `could not sync chunk`
+answers in an M run is not higher than in the R run before it by more than
+one in 20, and the median upload time over the three M runs is not more than
+1.5 times the median over the three R runs. Slow uploads (over 60 s) are
+counted and reported. Known limit: the local chain has six nodes on one
+machine and none of mainnet's peer mix, so it tests the receipt rules
+between these builds, not mainnet's uneven neighbourhoods.
+
+**Amendment after the first series, before the second.** In the first
+series the four forwarders' overlays fell into only three of the four
+neighbourhoods at radius 2 (none started with `01`), and their reserves of
+4,096 chunks reached radius 2 after about nine uploads per origin, and
+radius 3 later. From then on a quarter or more of each upload's chunks had
+no node in their neighbourhood, so no build could give a valid receipt for
+them, and every upload in both arms ended at the 300 s client limit. That
+series compares nothing between the builds; it is reported as a stress
+case only. The second series changes two things and keeps the rest:
+
+- the four forwarders' overlays are mined into the four neighbourhoods at
+  radius 2 (`target-neighborhood` `00`, `01`, `10`, `11`);
+- each forwarder's reserve is 16,384 chunks (the harness fills it to half
+  with 36,000 KB first), so the radius stays at 2 or below for the whole
+  series. A run in which any forwarder's storage radius is above 2 is
+  invalid, not passed or failed.
+
+The pass rule is unchanged.
+
+### The Sepolia part of condition 6
+
+It needs a batch purchase and a stake deposit through the bench-1 Sepolia
+node's API on a build that has the 120 s limit and the 504 answer. That node
+runs rc.3, which has neither (the rc.3 control in the local chain series
+above answered after more than 400 s), and its build is not to be changed
+for this gate. A call on rc.3 would therefore test nothing about the main
+build and would change a staked node's stake. It is not run; this file says
+so in the results.
+
 ## Results
 
 Run on 2026-12-27. The pass rules above were committed before the first run
@@ -223,10 +457,10 @@ Run on 2026-12-27. The pass rules above were committed before the first run
 
 | # | Condition | Where | Runs | Result |
 |---|---|---|---|---|
-| 1 | Pushsync with reserve capacity doubling | not run | 0 | not run: no allowed way to change or read the bench-1 mainnet node |
-| 2 | Uploads from stock and light origins | not run | 0 | not run: needs uploads through bench nodes and a stock origin |
-| 3 | Forwarders with both pushsync options unset | not run | 0 | not run: needs a busy mainnet forwarder |
-| 4 | 512 inbound streams, 24-hour soak | not run | 0 | not run: needs the bench-1 mainnet node |
+| 1 | Pushsync with reserve capacity doubling | not run on 2026-12-27 | 0 | run under #1066: see "Results of conditions 1 to 4 (#1066)" |
+| 2 | Uploads from stock and light origins | not run on 2026-12-27 | 0 | run under #1066: see below |
+| 3 | Forwarders with both pushsync options unset | not run on 2026-12-27 | 0 | run under #1066: see below |
+| 4 | 512 inbound streams, 24-hour soak | not run on 2026-12-27 | 0 | run under #1066: see below |
 | 5 | Private-address dial gater | local test chain, Sepolia node | 9 + 1 | pass, with a correction to the expected result (see below) |
 | 6 | 120 s limit and 504 answer | local test chain, public Sepolia data | 6 + 7 + 1 control | pass |
 | 7 | Lottery | Sepolia node, local test chain | 3 + 9 | pass |
@@ -572,3 +806,276 @@ node needs a withdrawal whitelist change, which this gate was not allowed
 to make; the alternative is the local test chain with a stock Bee v2.8.5
 binary as an extra node and a light wasp node, which covers the receipt
 rules but not mainnet's peer mix.
+
+## Results of conditions 1 to 4 (#1066)
+
+Run from 2026-12-28 08:29 to 2026-12-29 19:31 CET under the pass rules in
+"Pass rules for conditions 1 to 4 as run under #1066", committed before the
+first run (`037b32db5`). Two amendments were each committed before the
+part they concern: `70c4b9b2b` (the soak runs `af8c8adee`) and `7be18c846`
+(the second local chain series). Every figure below is measured unless it
+is marked as calculated (derived from measured figures) or as a hypothesis.
+
+### Summary
+
+| # | Condition | Where | Runs or windows | Result |
+|---|---|---|---|---|
+| 1 | Pushsync with reserve capacity doubling | bench-1 mainnet node | 3 rc.3 windows, 8 main windows, 4 + 3 reserve samples | pass; `ErrFwdOut` above 10 % of deliveries in 2 of 8 main windows, reported as a Bee default to review |
+| 2 | Uploads from a stock and a light origin | local test chain | 3 valid pairs of runs (240 uploads), plus invalid runs reported separately | pass |
+| 3 | Forwarders with both pushsync options unset | bench-1 mainnet node | 3 rc.3 windows, 8 main windows | pass |
+| 4 | 512 inbound streams, 24-hour soak | bench-1 mainnet node | 24 hours, 97 readings | every measured criterion met; the load clause is not met in 10 of 97 readings (load average 0.00), see below |
+| 6, Sepolia part | 504 through the Sepolia node's API | not run | 0 | not run: that node runs rc.3, which has no 120 s limit, and its build is not to be changed |
+
+No condition failed a pass rule. One Bee v2.8.5 default is reported for
+review, not as a failure: the `ErrFwdOut` refusal (condition 1).
+
+### Builds and set-up
+
+| Role | Commit | Where and when | sha256 prefix |
+|---|---|---|---|
+| rc.3, release asset | `a84719d7` | bench-1 mainnet node, 2026-12-28 08:29 to 18:37 | `92118f94359bb4a8` (linux/amd64) |
+| main with #1075 | `af8c8adee` | bench-1 mainnet node, 2026-12-28 18:37 to 2026-12-29 19:31 | `ed83548031211eea` (linux/amd64) |
+| rc.3, `REACHABILITY_OVERRIDE_PUBLIC=true` | `a84719d7` | local chain forwarders, arm R | `3572f56fe9318d8b` (darwin/arm64) |
+| main, `REACHABILITY_OVERRIDE_PUBLIC=true` | `037b32db5` (`9628aa62b` plus this file only) | local chain forwarders, arm M, and the light origin | `c0a5682e6354a5b3` (darwin/arm64) |
+| stock Bee v2.8.5, built from the upstream tag | `e7eff1854` | local chain stock origin | `f3a2e17ec8657f73` (darwin/arm64) |
+
+All wasp builds carry `GOEXPERIMENT=nogreenteagc`. The first main build
+chosen, `9628aa62b` (sha256 prefix `93bf1293018bf0ee`), was copied to the
+host but never ran there: the soak moved to `af8c8adee` before it started.
+
+The bench-1 mainnet node: full node, `reserve-capacity-doubling: 2`, storage
+radius 8 and committed depth 10 throughout, reserve about 16.77 million
+chunks, unstaked, Pebble storage engine. Before the run it ran wasp 0.1.5
+(`0.1.5-f74c558a`) through its existing systemd drop-in. The switch to rc.3
+also removed the `withdrawal-addresses-whitelist` line that the #1046 run
+had left in its configuration; that line is the only difference from the
+file before the run (checked with `diff` against a backup taken first). The
+first start of rc.3 ran the rogue-chunk migration over 2,522,378 reserve
+entries that are not content-addressed: it removed 0 and retyped 0, and the
+node was ready 14 minutes after the switch. The main build was ready 1
+minute after its switch. rc.3 windows R1 to R3: 2026-12-28 09:13 to 18:13.
+Main windows M1 to M8: 2026-12-28 19:28 to 2026-12-29 19:28. A read-only
+script read the node every 15 minutes; all 141 readings succeeded.
+
+The workstation's `com.wasp.rchash` agent was unloaded from 2026-12-28
+08:29 to the end of the run. Nothing else was measured on the shared host
+by this gate. The bench-1 Sepolia node, bench-2 and the stake-1 node were
+not changed. The reserve samples were started only while the Sepolia node
+was in its commit or reveal phase.
+
+### Condition 1
+
+Table: bench-1 mainnet node, Swarm mainnet, doubling 2, per 3-hour window;
+"per delivery" means per delivery received (`bee_pushsync_total_received`)
+
+| Window | Build | Deliveries | Receipts per delivery | Receipts per hour | Forwarded per delivery | Want-self stores below committed depth per delivery | `ErrFwdOut` per delivery |
+|---|---|---|---|---|---|---|---|
+| R1 | rc.3 | 934 | 1.000 | 311 | 0 | 0 | no counter |
+| R2 | rc.3 | 5,154 | 0.200 | 344 | 0.800 | 0.68 % | no counter |
+| R3 | rc.3 | 5,174 | 0.269 | 464 | 0.731 | 1.14 % | no counter |
+| M1 | main | 968 | 1.000 | 323 | 0 | 0 | 0 |
+| M2 | main | 484 | 0.969 | 156 | 0.031 | 0 | 0 |
+| M3 | main | 734 | 0.992 | 243 | 0.008 | 0 | 0 |
+| M4 | main | 891 | 1.000 | 297 | 0 | 0 | 0 |
+| M5 | main | 1,111 | 0.893 | 331 | 0.043 | 0 | 1.9 % |
+| M6 | main | 2,656 | 0.471 | 417 | 0.435 | 0 | 9.4 % |
+| M7 | main | 1,514 | 0.265 | 134 | 0.589 | 0 | 14.7 % |
+| M8 | main | 1,579 | 0.163 | 86 | 0.671 | 0 | 16.5 % |
+
+M2 had fewer than 500 deliveries and is reported but not used for a pass or
+fail. `out_of_depth_storing` (main only) was 0 in every window.
+
+- **Receipts: pass under the rule, but the rule cannot tell much here.**
+  The lowest counted main window (M8, 0.163) is not below the lowest rc.3
+  window (0.200) minus the rc.3 spread (1.000 minus 0.200, so 0.800)
+  (calculated). The ratio follows the traffic mix more than the build: on
+  rc.3 it went from 1.000 (R1, every delivery was for the node's own
+  neighbourhood) to 0.200 (R2, 80 % of deliveries forwarded), on main from
+  1.000 to 0.163. M8 is lower than every rc.3 window. In M6 to M8, forwarded
+  deliveries (44 % to 67 %) and `ErrFwdOut` refusals (9 % to 17 %) together
+  account for the drop (calculated from the counters). That the refusals,
+  and not lost receipts for the node's own chunks, explain it is a
+  hypothesis consistent with these counters; the windows cannot separate
+  the two.
+- **Reserve size: pass.** `reserveSizeWithinRadius` was 10,184,514 on rc.3
+  right before the switch, 10,185,417 on main after the settle, and
+  10,200,533 at the end of the soak, all at radius 8 and committed depth 10.
+- **Reserve sample: pass.** `/rchash` at depth 10 with the node's overlay as
+  first anchor. The same-build control on rc.3 (anchor A twice, 18 minutes
+  apart) gave the same hash, so a comparison across builds is valid. All
+  seven samples gave the same hash: rc.3 A, A, B, C and main A, B, C. Chunks
+  iterated: rc.3 2,546,727 to 2,546,939; main 2,547,050 to 2,547,185, within
+  0.02 % (calculated). Sample time 68 s to 126 s. The second anchor did not
+  change the hash in any run.
+- **Want-self stores:** rc.3 stored and receipted chunks below its committed
+  depth in R2 and R3 (0.68 % and 1.14 % of deliveries); those receipts are
+  the ones a strict uploader rejects as shallow. Main stored none in 24
+  hours.
+- **`ErrFwdOut`: reported as a Bee default to review.** Over the soak, main
+  refused 7.6 % of deliveries with `ErrFwdOut` (calculated): above 10 % in
+  M7 (14.7 %) and M8 (16.5 %). rc.3 has no such refusal. See "Bee default to
+  review" below.
+
+### Condition 2
+
+Local test chain on the workstation, 2 s blocks, 152-block rounds. Four
+wasp full nodes as forwarders, `n5` stock Bee v2.8.5 as a light origin,
+`n6` main as a light origin, each origin with its own batch. Per run, 20
+direct uploads (`Swarm-Deferred-Upload: false`) of 1 MB of fresh random data
+per origin, alternating between the origins, client limit 300 s.
+
+**Series 1, invalid, reported as a stress case.** The forwarders were not
+mined into the neighbourhoods, and their reserve was 4,096 chunks. Run 1 (R)
+had 19 uploads of 40 answer 201. Then the radius reached 2, with one of the
+four neighbourhoods empty, and from that point every upload from either
+origin ended at the 300 s limit: in the rest of run 1, in runs 2 (M) and 3
+(R), and at the start of run 4 (M), when the series was stopped. The rc.3
+forwarders stored 7,083 chunks outside their radius, and the origins counted
+about 6,300 shallow receipts; the main forwarders refused such chunks
+(`out_of_depth_storing`). No upload answered HTTP 500.
+
+**Series 2 and 3, the measured runs.** The forwarders were mined into the
+four radius-2 neighbourhoods, with a reserve of 16,384 chunks.
+
+Table: local test chain, one chain per series, 20 uploads per origin per
+run; radius is the four forwarders' storage radius before and after the run
+
+| Series, run | Arm | Radius | Stock origin: 201 / at limit / 500, median s, over 60 s | Light origin: 201 / at limit / 500, median s, over 60 s | Origins' shallow receipts | Forwarders' stores outside radius | Forwarders' widened searches |
+|---|---|---|---|---|---|---|---|
+| 2, 1 | R | 0 to 1 | 20 / 0 / 0, 57.9, 3 | 20 / 0 / 0, 56.4, 4 | 474 | 906 | 0 |
+| 2, 2 | M | 1 to 2 | 20 / 0 / 0, 56.7, 0 | 20 / 0 / 0, 57.3, 0 | 0 | 0 | 5,115 |
+| 2, 3 | R | 1 to 2 | 20 / 0 / 0, 57.0, 4 | 20 / 0 / 0, 56.4, 2 | 425 | 1,290 | 0 |
+| 2, 4 | M | 2 | 20 / 0 / 0, 54.0, 2 | 20 / 0 / 0, 55.5, 0 | 0 | 0 | 1,823 |
+| 3, 1 | R | 0 to 1 | 20 / 0 / 0, 57.8, 3 | 20 / 0 / 0, 57.9, 3 | 491 | 931 | 0 |
+| 3, 2 | M | 1 to 2 | 20 / 0 / 0, 57.9, 2 | 20 / 0 / 0, 58.2, 2 | 0 | 0 | 5,427 |
+
+Runs 5 (R) and 6 (M) of series 2 are invalid under the amended rule. The
+forwarders' radius rose to 3 during run 5, which leaves half the
+neighbourhoods without a forwarder. In run 5 (rc.3) 31 of 40 uploads
+answered 201 and 9 reached the limit; in run 6 (main) all 40 reached the
+limit, with 40,955 refusals as `out_of_depth_storing` on the forwarders.
+Series 3 (a fresh chain, one R run and one M run) was added in their place,
+so that there are three valid pairs.
+
+Pass: no upload answered HTTP 500 in any run, so the 500 count with main
+forwarders was never higher than with rc.3 forwarders. Median upload time
+over the three valid runs per arm: stock origin 57.8 s (R) and 56.4 s (M);
+light origin 56.7 s (R) and 56.7 s (M); ratios 0.98 and 1.00 (calculated),
+well inside 1.5. Uploads over 60 s: 19 of 120 on R, 6 of 120 on M.
+
+What this shows, and what it does not. With every neighbourhood populated,
+rc.3 forwarders store chunks outside their radius and so produce shallow
+receipts; the strict origins retry them and still finish. Main forwarders
+widen the search instead and produce no shallow receipts. With an empty
+neighbourhood (series 1, and run 6 of series 2), uploads into it cannot
+finish on either build, and both the stock and the wasp light origin wait
+until the client gives up instead of answering 500. On main this happens
+sooner, because its forwarders refuse such chunks instead of storing them.
+A mainnet neighbourhood with no node is not expected, so this is recorded
+as a property of the local chain set-up, not as a finding about mainnet.
+Mainnet's uneven neighbourhood radii are not reproduced here.
+
+### Condition 3
+
+Table: bench-1 mainnet node, pushsync handler time (both statuses), per
+3-hour window
+
+| Window | Build | 99th percentile, upper bound of its bucket | Calls above 10 s | Uncapped overdraft waits | Widened searches per delivery | `inflight_rejected` per delivery |
+|---|---|---|---|---|---|---|
+| R1 | rc.3 | 0.1 s | 0 | 0 | 0 | no counter |
+| R2 | rc.3 | 0.25 s | 0 | 0 | 0 | no counter |
+| R3 | rc.3 | 0.25 s | 0 | 0 | 0 | no counter |
+| M1 | main | 0.1 s | 0 | 0 | 0 | 0 |
+| M2 | main | 0.5 s | 0 | 0 | 0 | 0 |
+| M3 | main | 0.1 s | 0 | 0 | 0 | 0 |
+| M4 | main | 0.05 s | 0 | 0 | 0 | 0 |
+| M5 | main | 0.5 s | 0 | 0 | 0 | 4.5 % |
+| M6 | main | 0.25 s | 0 | 0 | 1.36 % | 0 |
+| M7 | main | 0.25 s | 0 | 0 | 1.06 % | 0 |
+| M8 | main | 0.25 s | 0 | 0 | 0 | 0 |
+
+Pass. No handler call took more than 10 s in any window, so the 99th
+percentile is below 30 s. The highest main 99th percentile bucket, 0.5 s, is
+twice the highest rc.3 bucket (0.25 s), which the rule allows. There was no
+uncapped overdraft wait at all (`want_self_overdraft_wait_total` 0,
+`overdraft_refresh` 0). Over the soak, widened searches were 0.52 % of
+deliveries (an upper bound on widening to unreachable peers) and
+`inflight_rejected` 0.50 % (calculated).
+
+### Condition 4
+
+Table: bench-1 mainnet node, `p2p-inbound-stream-limits` off on both builds
+
+| Quantity | rc.3, R1 to R3 (9 h) | main soak, M1 to M8 (24 h, libp2p v0.52) |
+|---|---|---|
+| Process restarts | 0, one process | 0, one process, `NRestarts` 0 |
+| Connected peers | 137 to 159, mean 147.8 | 147 to 161, mean 153.8; 156 to 159 in the last hour |
+| Most inbound streams held by one peer (`inbound_streams_per_peer_high_water`) | 27 | 27 |
+| Stream resets per hour (`stream_reset_count`) | 50,914 | 43,256 (0.85 times rc.3, calculated) |
+| Log lines with `resource limit` or `resource scope` | 0 | 0 |
+| `streams_refused_by_peer_total` | 0 | 0 |
+| Resident memory | 614 to 747 MB; 737 MB at 9.7 h uptime | 534 to 688 MB; 557 to 639 MB at 9.4 to 9.9 h uptime; 606 MB at soak hour 12, 544 MB at hour 24 |
+| Load average (1 min) | 0.05 to 1.67 | 0.00 to 7.45 |
+| 15-minute intervals with pushsync deliveries | 36 of 36 | 96 of 96 |
+
+Every measured criterion is met. There was no restart. Peers in the last
+hour were at or above 105 % of the rc.3 mean (calculated; the rule asks for
+80 %). Stream resets per hour were below rc.3, and there were no
+resource-limit lines (the rule allows twice rc.3). Memory at matched uptime
+was below rc.3 (the rule allows 1.5 times), and lower at hour 24 than at
+hour 12 (the rule allows growth below 50 %). No peer came near the per-peer
+limit of 512 inbound streams: the most any peer held at once was 27, on both
+builds.
+
+**The load clause is not met in full.** In 10 of the 97 readings the
+1-minute load average was 0.00 (28 readings below 0.05), against none on
+rc.3. Under the rule as written, those readings make the soak invalid
+rather than passed. By the other measures the node was working throughout:
+it never had fewer than 147 peers, and it received pushsync deliveries in
+every one of the 96 intervals between readings. Why main shows more idle
+readings is not explained; that main does less background work than rc.3 is
+a hypothesis and was not checked.
+
+### Bee default to review: the `ErrFwdOut` refusal
+
+Bee v2.8.5 refuses a pushed chunk with `ErrFwdOut` when the sending peer is a
+full node closer to the chunk than this node, that is, when the sender
+forwarded the chunk away from its neighbourhood (`pkg/pushsync/pushsync.go`,
+the `FwdOut` counter). rc.3 has no such check and handles the delivery like
+any other. Evidence: over the 24-hour soak, the main build refused 753 of
+9,937 deliveries this way (7.6 %, calculated): none in M1 to M4, then
+1.9 %, 9.4 %, 14.7 % and 16.5 % in M5 to M8, above the 10 % reporting line
+in two windows. These refusals make up most of the rise of
+`total_handler_errors`, which was 8.4 % of deliveries over the soak against
+0.5 % on rc.3 (calculated).
+
+Assessment: the refusal is not shown to be harmful. The refused sender tries
+another peer, the refusal stops a chunk from being carried away from its
+neighbourhood, and it gives a strict uploader no shallow receipt. What this
+gate cannot see is whether the refused deliveries then reach a storer.
+Proposed: keep the Bee default, and review it again if a mainnet node shows
+a rising `ErrFwdOut` share together with failed uploads. If a revert is
+wanted, it is to remove the `closer` check from the handler, as in rc.3, so
+that wasp again accepts deliveries that Bee refuses.
+
+### Host state before and after
+
+Before (2026-12-28 08:20 CET): the bench-1 mainnet node on `wasp-evict-old`
+(`0.1.5-f74c558a`, sha256 prefix `fc3a6b3dcdd9593d`) through the drop-in
+`evict-baseline.conf`, up since 2026-12-27 22:28 with no restarts, 159
+peers, radius 8, committed depth 10. Its configuration still had the #1046
+`withdrawal-addresses-whitelist` line. Host load 0.07, disk 78 % used. The
+Sepolia node on rc.3.
+
+During the run: one added drop-in pointed the unit first at rc.3 and then at
+main; the main binaries were copied to the host. The mainnet node was
+restarted three times in all: to rc.3 (with the whitelist line removed), to
+main, and back.
+
+After (2026-12-29 19:31 CET): the added drop-in and the main binaries are
+removed, so the unit again runs `wasp-evict-old` through
+`evict-baseline.conf`. It was ready after 2 minutes, with 149 peers at
+19:33, and has not restarted since. Its configuration is the one from
+before the run, less the whitelist line. A backup of the configuration
+taken before the run stays on the host. The workstation's
+`com.wasp.rchash` agent is loaded again.
