@@ -450,21 +450,28 @@ func (t *transactionService) replaceWithin(ctx context.Context, txHash common.Ha
 	gasFeeCap, gasTipCap := price.feeCap, price.tipCap
 	var aboveMax error
 	limit := bigMax(new(big.Int).Mul(origFeeCap, big.NewInt(maxFeeRaise)), price.atBaseFee)
-	if t.maxFeeCap != nil && gasFeeCap.Cmp(t.maxFeeCap) > 0 && belowBaseFee {
+	maxFeeCap := t.maxFeeCap
+	if t.exemptFromMaxFeeCap(stored) {
+		maxFeeCap = nil
+	}
+	if maxFeeCap != nil && gasFeeCap.Cmp(maxFeeCap) > 0 && belowBaseFee {
 		// wait for the base fee to fall; replace once up to the maximum
 		// when that is still a valid replacement
 		aboveMax = errAboveMaxFeeCap
-		if t.maxFeeCap.Cmp(bumped(stored.GasFeeCap)) < 0 || t.maxFeeCap.Cmp(bumped(stored.GasTipCap)) < 0 {
+		// the tip test is implied by the fee cap test while the stored tip
+		// is at most the stored fee cap, as for every transaction the
+		// node signs; it is kept for a record that breaks that
+		if maxFeeCap.Cmp(bumped(stored.GasFeeCap)) < 0 || maxFeeCap.Cmp(bumped(stored.GasTipCap)) < 0 {
 			t.lock.Unlock()
 			return replaced{}, aboveMax
 		}
-		gasFeeCap = new(big.Int).Set(t.maxFeeCap)
+		gasFeeCap = new(big.Int).Set(maxFeeCap)
 		if gasTipCap.Cmp(gasFeeCap) > 0 {
 			gasTipCap = new(big.Int).Set(gasFeeCap)
 		}
 	} else {
-		if t.maxFeeCap != nil && limit.Cmp(t.maxFeeCap) > 0 {
-			limit = new(big.Int).Set(t.maxFeeCap)
+		if maxFeeCap != nil && limit.Cmp(maxFeeCap) > 0 {
+			limit = new(big.Int).Set(maxFeeCap)
 		}
 		if gasFeeCap.Cmp(limit) > 0 {
 			t.lock.Unlock()

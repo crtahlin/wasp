@@ -8,8 +8,10 @@ import (
 	"context"
 	"errors"
 	"math/big"
+	"sync"
 	"testing"
 
+	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethersphere/bee/v2/pkg/transaction"
 	"github.com/ethersphere/bee/v2/pkg/transaction/backendsimulation"
@@ -475,5 +477,306 @@ func TestMaxFeeCapDoesNotLimitALotteryTransaction(t *testing.T) {
 	}
 	if got, want := h.stored(replacement).GasFeeCap, floorOf(4, gwei(20), h.stored(replacement).GasTipCap); got.Cmp(want) < 0 {
 		t.Fatalf("lottery replacement fee cap %s, want at least %s, not limited to the maximum", got, want)
+	}
+}
+
+// restartWithFeeCapBounds restarts the service on the same store with
+// transaction-min-fee-cap and transaction-max-fee-cap.
+func (h *harness) restartWithFeeCapBounds(minFeeCap, maxFeeCap uint64) {
+	h.t.Helper()
+	h.opts = append(h.opts, transaction.WithFeeCapBounds(minFeeCap, maxFeeCap))
+	h.restart()
+}
+
+// A transaction sent before transaction-min-fee-cap was set, priced out by
+// the base fee, is replaced at the minimum and not blocked: the raise limit
+// is never below the minimum it signs (review of #1091).
+func TestMinFeeCapReplacementBelowBaseFeeIsNotBlocked(t *testing.T) {
+	t.Parallel()
+
+	h, _ := newRefusing(t, errors.New("connection refused"))
+	original, _ := h.send(context.Background(), "withdraw", 1)
+	if got := h.stored(original).GasFeeCap; got.Cmp(gwei(5)) != 0 {
+		t.Fatalf("send fee cap %s, want 5 gwei", got)
+	}
+	h.restartWithFeeCapBounds(gwei(100).Uint64(), 0)
+	h.chain.SetBaseFee(new(big.Int).Add(gwei(5), big.NewInt(1)))
+	h.overdueCheck()
+
+	replacement := h.replacementOf(original)
+	if replacement == (common.Hash{}) {
+		state, _ := h.svc.PendingState(original)
+		t.Fatalf("no replacement; state %+v", state)
+	}
+	if got := h.stored(replacement).GasFeeCap; got.Cmp(gwei(100)) < 0 {
+		t.Fatalf("replacement fee cap %s, want at least the minimum, 100 gwei", got)
+	}
+	h.notBlocked(replacement)
+}
+
+// The same for an underpriced refusal: the first raise goes to the minimum
+// instead of ending the run blocked.
+func TestMinFeeCapFeeTooLowRaiseIsNotBlocked(t *testing.T) {
+	t.Parallel()
+
+	h, _ := newRefusing(t, backendsimulation.RPCError{Msg: "transaction underpriced"})
+	original, _ := h.send(context.Background(), "withdraw", 1)
+	h.restartWithFeeCapBounds(gwei(100).Uint64(), 0)
+	h.overdueCheck()
+
+	replacement := h.replacementOf(original)
+	if replacement == (common.Hash{}) {
+		state, _ := h.svc.PendingState(original)
+		t.Fatalf("no replacement; state %+v", state)
+	}
+	if got := h.stored(replacement).GasFeeCap; got.Cmp(gwei(100)) < 0 {
+		t.Fatalf("replacement fee cap %s, want at least the minimum, 100 gwei", got)
+	}
+	h.notBlocked(replacement)
+}
+
+// A cancellation that protects a reveal is not limited by
+// transaction-max-fee-cap: a missed reveal freezes the stake.
+func TestMaxFeeCapDoesNotLimitARevealCancellation(t *testing.T) {
+	t.Parallel()
+
+	maxFeeCap := gwei(10)
+	h := withMaxFeeCap(t, maxFeeCap)
+	original, err := h.send(context.Background(), "withdraw", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancellation, err := h.svc.CancelForReveal(context.Background(), original, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseFee := gwei(40)
+	h.chain.SetBaseFee(baseFee)
+	h.overdueCheck()
+	replacement := h.replacementOf(cancellation)
+	if replacement == (common.Hash{}) {
+		t.Fatal("the reveal-protecting cancellation was not replaced")
+	}
+	if got := h.stored(replacement).GasFeeCap; got.Cmp(baseFee) < 0 {
+		t.Fatalf("replacement fee cap %s, want above the base fee %s, not limited to the maximum %s", got, baseFee, maxFeeCap)
+	}
+	if n := h.logs.count(waitingLine); n != 0 {
+		t.Fatalf("%d waiting lines for a reveal-protecting cancellation, want 0", n)
+	}
+}
+
+// A late cancellation, whose phase is over, is limited by
+// transaction-max-fee-cap like any other transaction.
+func TestMaxFeeCapLimitsALateCancellation(t *testing.T) {
+	t.Parallel()
+
+	maxFeeCap := gwei(10)
+	h := withMaxFeeCap(t, maxFeeCap)
+	original, err := h.send(context.Background(), "withdraw", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancellation, err := h.svc.CancelLateLottery(context.Background(), original, 7, "commit")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.chain.SetBaseFee(gwei(40))
+	h.overdueCheck()
+	replacement := h.replacementOf(cancellation)
+	if replacement == (common.Hash{}) {
+		t.Fatal("no replacement of the late cancellation up to the maximum")
+	}
+	if got := h.stored(replacement).GasFeeCap; got.Cmp(maxFeeCap) != 0 {
+		t.Fatalf("replacement fee cap %s, want the maximum %s", got, maxFeeCap)
+	}
+	h.notBlocked(replacement)
+	if n := h.logs.count(waitingLine); n != 1 {
+		t.Fatalf("%d waiting lines, want 1", n)
+	}
+}
+
+// A lottery transaction stored without the SelfReplacing mark, as an older
+// build stored it, is not limited by transaction-max-fee-cap, whether it is
+// known by its description or by its recipient, a listed lottery contract.
+func TestMaxFeeCapDoesNotLimitALotteryTransactionWithoutTheMark(t *testing.T) {
+	t.Parallel()
+
+	contract := common.HexToAddress("0x5678")
+	other := common.HexToAddress("0x1234")
+	for _, tc := range []struct {
+		name        string
+		to          common.Address
+		description string
+	}{
+		{"by description", other, "commit transaction"},
+		{"by recipient", contract, "a transaction"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			maxFeeCap := gwei(2)
+			h := withMaxFeeCap(t, maxFeeCap)
+			h.svc.SetLotteryContracts(contract)
+			to := tc.to
+			txHash, err := h.svc.Send(context.Background(), &transaction.TxRequest{
+				To: &to, Value: big.NewInt(0), GasLimit: 21_000, Description: tc.description,
+			}, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := h.stored(txHash).GasFeeCap; got.Cmp(gwei(5)) != 0 {
+				t.Fatalf("send fee cap %s, want 5 gwei, not limited to the maximum", got)
+			}
+			baseFee := gwei(40)
+			h.chain.SetBaseFee(baseFee)
+			h.overdueCheck()
+			replacement := h.replacementOf(txHash)
+			if replacement == (common.Hash{}) {
+				t.Fatal("no replacement")
+			}
+			if got, want := h.stored(replacement).GasFeeCap, floorOf(transaction.DefaultBaseFeeMultiple, baseFee, h.stored(replacement).GasTipCap); got.Cmp(want) < 0 {
+				t.Fatalf("replacement fee cap %s, want at least %s, not limited to the maximum", got, want)
+			}
+		})
+	}
+}
+
+// The maximum at exactly the stored fee cap plus 12 % still allows one
+// replacement, at the maximum.
+func TestMaxFeeCapAtExactlyTheBump(t *testing.T) {
+	t.Parallel()
+
+	maxFeeCap := transaction.Bumped(gwei(5))
+	h := withMaxFeeCap(t, maxFeeCap)
+	original, err := h.send(context.Background(), "withdraw", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.chain.SetBaseFee(gwei(40))
+	h.overdueCheck()
+	replacement := h.replacementOf(original)
+	if replacement == (common.Hash{}) {
+		t.Fatal("no replacement at a maximum of exactly the stored fee cap plus 12 %")
+	}
+	if got := h.stored(replacement).GasFeeCap; got.Cmp(maxFeeCap) != 0 {
+		t.Fatalf("replacement fee cap %s, want the maximum %s", got, maxFeeCap)
+	}
+}
+
+// A transaction first sent with a Gas-Price header, whose tip equals its
+// fee cap, is limited by the maximum in its watchdog replacement. The tip
+// bump is the binding one: one wei below the stored values plus 12 % no
+// replacement is signed; at exactly that value the replacement has fee cap
+// and tip both equal to the maximum. (The stored tip is never above the
+// stored fee cap, so a maximum that allows the fee cap bump and not the tip
+// bump cannot occur; this is the closest reachable case.)
+func TestMaxFeeCapWithTheTipEqualToTheFeeCap(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name    string
+		offset  int64
+		replace bool
+	}{
+		{"one wei below the bump", -1, false},
+		{"exactly the bump", 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			maxFeeCap := new(big.Int).Add(transaction.Bumped(gwei(3)), big.NewInt(tc.offset))
+			h := withMaxFeeCap(t, maxFeeCap)
+			recipient := common.HexToAddress("0x1234")
+			original, err := h.svc.Send(context.Background(), &transaction.TxRequest{
+				To: &recipient, Value: big.NewInt(1), GasLimit: 21_000, GasPrice: gwei(3), Description: "withdraw",
+			}, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			st := h.stored(original)
+			if st.GasTipCap.Cmp(st.GasFeeCap) != 0 {
+				t.Fatalf("tip %s and fee cap %s, want equal", st.GasTipCap, st.GasFeeCap)
+			}
+			h.chain.SetBaseFee(gwei(40))
+			h.overdueCheck()
+			replacement := h.replacementOf(original)
+			if !tc.replace {
+				if replacement != (common.Hash{}) {
+					t.Fatalf("replacement %s signed above the maximum", replacement)
+				}
+				h.notBlocked(original)
+				return
+			}
+			if replacement == (common.Hash{}) {
+				t.Fatal("no replacement at exactly the bump")
+			}
+			repl := h.stored(replacement)
+			if repl.GasFeeCap.Cmp(maxFeeCap) != 0 || repl.GasTipCap.Cmp(maxFeeCap) != 0 {
+				t.Fatalf("replacement fee cap %s and tip %s, want both %s", repl.GasFeeCap, repl.GasTipCap, maxFeeCap)
+			}
+		})
+	}
+}
+
+// historyEndpoint is a chain endpoint that answers eth_feeHistory with a
+// 10th-percentile tip the test sets, the same for every block.
+type historyEndpoint struct {
+	transaction.Backend
+	mu     sync.Mutex
+	reward *big.Int
+}
+
+func (e *historyEndpoint) setReward(v *big.Int) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.reward = v
+}
+
+func (e *historyEndpoint) FeeHistory(context.Context, uint64, *big.Int, []float64) (*ethereum.FeeHistory, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	h := &ethereum.FeeHistory{OldestBlock: big.NewInt(1)}
+	for range 20 {
+		h.Reward = append(h.Reward, []*big.Int{new(big.Int).Set(e.reward)})
+	}
+	return h, nil
+}
+
+// A replacement at the maximum whose priced tip, from a fee history that
+// rose since the send, is above the maximum is signed with the tip lowered
+// to the maximum, so the tip is never above the fee cap.
+func TestMaxFeeCapLowersAPricedTipAboveIt(t *testing.T) {
+	t.Parallel()
+
+	var endpoint *historyEndpoint
+	maxFeeCap := gwei(70)
+	h := newHarness(t, harnessConfig{
+		backend: func(c *backendsimulation.Chain) transaction.Backend {
+			endpoint = &historyEndpoint{Backend: c.Endpoint("only"), reward: gwei(50)}
+			return endpoint
+		},
+		opts: []transaction.Option{transaction.WithFeeCapBounds(0, maxFeeCap.Uint64())},
+	})
+	original, err := h.send(context.Background(), "withdraw", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := h.stored(original)
+	if st.GasTipCap.Cmp(gwei(55)) != 0 {
+		t.Fatalf("send tip %s, want the history tip, 55 gwei", st.GasTipCap)
+	}
+	if transaction.Bumped(st.GasFeeCap).Cmp(maxFeeCap) > 0 {
+		t.Fatalf("stored fee cap %s plus 12 %% is above the maximum %s; the test needs room for one replacement", st.GasFeeCap, maxFeeCap)
+	}
+
+	endpoint.setReward(gwei(200)) // the history tip is then capped at 100 gwei
+	h.chain.SetBaseFee(gwei(80))
+	h.chain.Mine() // a new block, so the fee history is read again
+	h.overdueCheck()
+	replacement := h.replacementOf(original)
+	if replacement == (common.Hash{}) {
+		t.Fatal("no replacement up to the maximum")
+	}
+	repl := h.stored(replacement)
+	if repl.GasFeeCap.Cmp(maxFeeCap) != 0 || repl.GasTipCap.Cmp(maxFeeCap) != 0 {
+		t.Fatalf("replacement fee cap %s and tip %s, want both the maximum %s", repl.GasFeeCap, repl.GasTipCap, maxFeeCap)
 	}
 }

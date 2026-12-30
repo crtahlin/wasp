@@ -1033,7 +1033,7 @@ func (t *transactionService) prepareTransaction(ctx context.Context, request *Tx
 		gasFeeCap = t.raiseFeeCap(ctx, gasFeeCap, gasTipCap, request.MinBaseFeeMultiple)
 		gasFeeCap = t.raiseToMinFeeCap(gasFeeCap)
 	}
-	if request.GasPrice == nil && !request.SelfReplacing {
+	if request.GasPrice == nil && !t.isLottery(request.To, request.SelfReplacing, request.Description) {
 		gasFeeCap = t.limitFloorToMaxFeeCap(gasFeeCap, suggestedFeeCap)
 	}
 	// above a replacement transfer of transaction-reset-nonce-floor at
@@ -1269,8 +1269,9 @@ type replacementPrice struct {
 	feeCap, tipCap *big.Int
 	// atBaseFee is the fee cap the replacement would have from the latest
 	// base fee alone, before the bump of the stored values: the
-	// suggestion, raised by the history tip and to the floor where they
-	// apply. The watchdog's raise limit is never below it (#936).
+	// suggestion, raised by the history tip, to the floor and to the
+	// minimum fee cap where they apply. The watchdog's raise limit is never
+	// below it (#936).
 	atBaseFee *big.Int
 	// baseFee is the latest base fee read for the floor, or nil.
 	baseFee *big.Int
@@ -1314,6 +1315,8 @@ func (t *transactionService) priceReplacement(ctx context.Context, stored *Store
 			t.logger.Debug("base fee unavailable; keeping the suggested fee cap", "error", err)
 		}
 		gasFeeCap = t.raiseToMinFeeCap(gasFeeCap)
+		// the limit of the watchdog is never below the minimum it signs
+		atBaseFee = t.raiseToMinFeeCap(atBaseFee)
 	}
 	gasFeeCap = bigMax(gasFeeCap, gasTipCap)
 	return replacementPrice{feeCap: gasFeeCap, tipCap: gasTipCap, atBaseFee: atBaseFee, baseFee: baseFee}, nil
