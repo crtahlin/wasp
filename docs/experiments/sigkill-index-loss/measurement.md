@@ -25,6 +25,15 @@ at `b1bd826ef`). The designs considered after it were evaluated on the
 development machine the same day, see "Local evaluation after the bench
 gate"; the spec's "Design after the bench gate" chooses one of them.
 
+The chosen design (selective sync, PR #1073) was run through the bench
+gate again on 2026-12-29 and 2026-12-30, four runs of each build. Its
+result is also negative under the reading decided in the spec, but
+narrower: every commit latency limit is met, including the cached-read
+commits that failed before, and the limits missed are the upload
+durations (3 of 4 implemented runs, mean +3.9 %) and the cached-read
+download durations (2 of 4 runs). See "Bench gate of the selective
+design".
+
 **How claims are labelled.** **Measured**: read from a run on 2026-12-24
 (node API answers, node logs, a read-only walk of the index store copied
 right after the stop, the shard files, a scratch benchmark). **Code**: read
@@ -1051,6 +1060,252 @@ Not measured here: the cost of the implemented build. The local cost
 figures above are from the scratch build of the same design; the bench
 gate decides.
 
+## Bench gate of the selective design
+
+The spec's "Bench gate, to run again" (section "Design after the bench
+gate"), run on 2026-12-29 and 2026-12-30 on the bench-1 host with the same
+plan, phases, harness and limits as "Bench cost run" above. Measurement 1
+(the local chain) was not repeated here; it is recorded in "Local
+evaluation after the bench gate" and "Implementation of the selective
+design". Labels as above: **measured**, **calculated**, **hypothesis**.
+
+**Result: negative under the reading decided in the spec, over three runs
+and over four.** All six commit latency limits are met over four runs,
+including the cached-read commits that failed by a factor of about 90 in
+the first design. Two limits are missed: the upload durations (3 of 4
+implemented runs above the limit, a miss by two or more of the first
+three runs) and the cached-read download durations (2 of 4). By the
+spec's planned readings, the next step for the upload limit is to check
+whether the synced `Report` commits under `uploadsLock` account for the
+difference, which this run could not settle (see "Upload phase"), and for
+the cached-read limit a goroutine and mutex profile of that phase.
+
+### What ran
+
+- **Where**: the bench-1 host, as before. A separate, unstaked wasp
+  instance on API port 1933 and p2p port 1934, run as the login user, with
+  its own data directory, emptied except `keys/` before every run (the
+  keys of the first run, so the same Ethereum address and, with the fixed
+  `target-neighborhood`, the same overlay in every run). Mainnet, full node,
+  swap off, `reserve-capacity-doubling: 2`, storage incentives on so that
+  `/rchash` works, never staked, Pebble index store. The p2p port was not
+  forwarded, so all connections were outbound.
+- **Builds**: stock is `945b6d535`, the PR's merge base with `main`
+  (already on Bee v2.8.5; current `origin/main` at `cae1eca74` differs from
+  it in `pkg` only by #1077, which changes how status labels are chosen).
+  Implemented is `adc6988e3`, the head of `fix/1046-selective-sync`. Both
+  built with `make binary` for linux/amd64 with go1.27.4 and
+  `GOEXPERIMENT=nogreenteagc` (checked with `go version -m`). Both carry
+  the bucket patch of the first run,
+  `Buckets: prometheus.ExponentialBuckets(1e-6, 1.25, 72)`, on the
+  transaction `method_duration` histogram, and the implemented build also
+  on `bee_transaction_commit_nosync_duration`. Nothing else changed.
+  sha256: stock `75b7c88d07c4...`, implemented `75efd2ac15d4...`. The
+  implemented binary contains the name `commit_nosync_duration` and the
+  stock binary does not (checked in the binaries); each run's `/health`
+  version named its build's commit.
+- **Funding**: the first run's batch had expired. The instance was funded
+  from the bench-1 mainnet node's wallet as before (about 0.01 xDAI and
+  0.1 xBZZ) and bought one mutable depth-18 batch for all runs (amount
+  3.6e9, a lifetime of about 29.5 h at the price that day).
+- **Order and time**: stock, implemented, alternating, eight runs back to
+  back from 2026-12-29 19:56 to 2026-12-30 07:03 CET. Runs 7 and 8 are the
+  fourth run of each build (see "How the result is read").
+- **Each run**: as in "What ran" of the first run: start, wait for the
+  version, readiness, warm-up, a usable batch and 50 peers (750 to 920 s
+  after the start, measured); 3600 s of fill; one uncached download of the
+  previous run's third upload (checksum checked) and three cached
+  downloads of it; three `POST /bytes` of 200 MB of new random data with
+  `Swarm-Deferred-Upload: true`; wait until pushed; one `/rchash` at the
+  committed depth with anchor1 the node's overlay and the same fixed
+  anchor2 as in the first run. Run 1 read a file uploaded just before the
+  series.
+- **Matched state** (measured): 50 to 52 peers at the start of every fill
+  and 75 to 86 at its end; storage radius 10 and committed depth 12 at the
+  end of every fill; the same overlay; every sample at depth 12 covered
+  637,111 to 637,939 chunks; every download's checksum matched; every
+  upload answered 201.
+- **Other load on the host** (measured from the logs):
+  `com.wasp.rchash` was paused for the whole series. bench-2 made no
+  sample between 2026-12-29 19:50 and 2026-12-30 07:10. The bench-1
+  testnet node finished a sample in runs 1, 2, 4, 5, 6 and 8, each during
+  that run's fill or, in run 2, about half a minute after it, during the
+  uncached download; none during the cached reads, the uploads or the
+  sample. Its other nodes' disk traffic counts in the disk figures, as in
+  the first run.
+- **New figures in this run**: the unsynced commits from
+  `bee_transaction_commit_nosync_duration`; the synced commits as the
+  difference of the two histograms' buckets; `Report` calls as the sum of
+  the pusher's `total_synced` and `total_could_not_sync` (each such count
+  follows exactly one `DB.Report`, code: `pkg/pusher/pusher.go`); reserve
+  puts from the storer's `method_calls` for the reserve's `Put`. All per
+  phase, from the same `/metrics` snapshots as the other figures. The
+  `Report` calls cannot be separated from the other commits in
+  `batch_commit`, so their share is given as their count over all commits
+  of the phase (calculated).
+
+### Per run
+
+Table: wasp #1046 selective design, bench gate on the bench-1 host,
+mainnet, a fresh unstaked full node (swap off, doubling 2, Pebble).
+`batch_commit` p50 and p99 in us over all commits of the phase, synced and
+unsynced. Measured, except the fill rate, which is calculated.
+
+| Run | Build | Fill rate (chunks/s) | Fill p50 / p99 | Cached-read p50 / p99 | Upload p50 / p99 | Uploads (s) | Cached reads (s) | Sample (s) |
+|---|---|---|---|---|---|---|---|---|
+| 1 | stock | 633.8 | 5.9 / 19 | 3.5 / 901 | 6.4 / 21 | 12.50, 15.09, 15.37 | 0.629, 0.637, 0.628 | 10.52 |
+| 2 | impl | 677.0 | 12.3 / 104 | 4.3 / 2250 | 7.3 / 126 | 12.83, 16.18, 14.64 | 0.865, 0.781, 0.697 | 13.13 |
+| 3 | stock | 666.9 | 6.0 / 19 | 3.7 / 765 | 6.5 / 21 | 12.93, 14.71, 15.03 | 0.541, 0.677, 0.582 | 11.80 |
+| 4 | impl | 642.7 | 12.9 / 149 | 3.6 / 1021 | 7.9 / 176 | 12.81, 17.34, 16.28 | 0.645, 0.641, 0.602 | 11.01 |
+| 5 | stock | 635.0 | 6.2 / 20 | 3.4 / 767 | 6.8 / 23 | 12.82, 16.11, 15.27 | 0.581, 0.641, 0.680 | 13.51 |
+| 6 | impl | 632.5 | 13.4 / 167 | 3.4 / 842 | 8.4 / 121 | 13.08, 15.93, 16.46 | 0.561, 0.639, 0.657 | 14.39 |
+| 7 | stock | 651.7 | 6.2 / 21 | 3.3 / 920 | 6.9 / 23 | 12.88, 15.36, 15.41 | 0.529, 0.617, 0.655 | 10.10 |
+| 8 | impl | 639.4 | 13.0 / 174 | 3.2 / 576 | 8.1 / 39 | 12.87, 15.80, 15.94 | 0.530, 0.624, 0.652 | 12.65 |
+
+Device flushes per second (measured, `/proc/diskstats`): fill 2.01 to
+2.11 (stock) and 2.03 to 2.12 (implemented); cached reads 37.9 to 57.4
+and 36.2 to 59.4; uploads 9.5 to 12.1 and 9.3 to 10.8.
+
+In the cached-read phase of the implemented runs, all but at most two of
+the 177,187 to 178,953 commits were unsynced (measured), with
+`commit_nosync_duration` p50 3.5 to 4.7 us and p99 576 to 2252 us, the
+same as the `batch_commit` figures above. The cache commits therefore no
+longer wait for the WAL write, as designed. The fill commits, all synced,
+cost what they cost in the first design (p50 about 6 us to 12 to 13 us,
+p99 +0.08 to +0.15 ms), within their limits.
+
+### How the result is read
+
+As decided in the spec: each implemented run must meet each limit,
+checked against the stock mean (the fill rate also against the lowest
+stock run). The upload and cached-read durations are checked per
+position (first, second, third upload or cached download of a run), as in
+the first run, and a run meets the limit when all three of its values do.
+
+**Over the first three runs of each build** (runs 1 to 6), calculated:
+
+| Limit | Stock (range, mean) | Implemented (range) | Runs meeting it | Reading |
+|---|---|---|---|---|
+| Fill: p50 at most +0.1 ms | 5.9 to 6.2 us, mean 6.0 us | 12.3 to 13.4 us | 3 of 3 | pass |
+| Fill: p99 at most +1 ms | 19.1 to 19.8 us, mean 19.3 us | 104 to 167 us | 3 of 3 | pass |
+| Cached reads: p50 at most +0.1 ms | 3.4 to 3.7 us, mean 3.5 us | 3.4 to 4.3 us | 3 of 3 | pass |
+| Cached reads: p99 at most +1 ms | 765 to 901 us, mean 811 us | 842 to 2250 us | 2 of 3 (run 2 missed) | one miss |
+| Uploads: p50 at most +0.1 ms | 6.4 to 6.8 us, mean 6.6 us | 7.3 to 8.4 us | 3 of 3 | pass |
+| Uploads: p99 at most +1 ms | 20.9 to 22.6 us, mean 21.4 us | 121 to 176 us | 3 of 3 | pass |
+| Fill rate at least 95 % of the stock mean and not below the lowest stock run | 633.8 to 666.9, mean 645.2 | 632.5 to 677.0 | 2 of 3 (run 6: 632.5, below 633.8) | one miss |
+| Upload durations at most 105 % of the stock mean | means 12.75, 15.30, 15.22 s (105 %: 13.39, 16.07, 15.98 s) | 12.81 to 13.08, 15.93 to 17.34, 14.64 to 16.46 s | 0 of 3 | **fail** |
+| Cached-read durations at most 105 % of the stock mean | means 0.584, 0.652, 0.630 s (105 %: 0.613, 0.684, 0.661 s) | 0.561 to 0.865, 0.639 to 0.781, 0.602 to 0.697 s | 1 of 3 (runs 2 and 4 missed) | **fail** |
+| Sample duration within the stock spread | 10.52 to 13.51 s | 11.01 to 14.39 s | 2 of 3 (run 6) | one miss |
+| Device flushes per second within the stock spread: fill | 2.01 to 2.11 | 2.06 to 2.12 | 2 of 3 (run 2) | one miss |
+| Device flushes per second within the stock spread: cached reads | 37.9 to 48.7 | 36.2 to 52.4 | 2 of 3 (run 6) | one miss |
+| Device flushes per second within the stock spread: uploads | 9.51 to 12.10 | 9.31 to 10.78 | 3 of 3 | pass |
+
+Two limits were missed by two or more of the first three runs, which the
+spec reads as a negative result without a fourth run. Five other limits
+were missed by exactly one run each, which the spec answers with a fourth
+run of each build. The fourth runs (7 and 8) were made so that the
+reading over four runs, which the spec also asks for, says which limits
+the design misses and which only one run missed.
+
+**Over four runs of each build** (runs 1 to 8; stock mean and lowest run
+over four; three of four implemented runs must meet each limit),
+calculated:
+
+| Limit | Stock (range, mean) | Implemented (range) | Runs meeting it | Reading |
+|---|---|---|---|---|
+| Fill: p50 at most +0.1 ms | 5.9 to 6.2 us, mean 6.1 us | 12.3 to 13.4 us | 4 of 4 | pass |
+| Fill: p99 at most +1 ms | 19.1 to 20.5 us, mean 19.6 us | 104 to 174 us | 4 of 4 | pass |
+| Cached reads: p50 at most +0.1 ms | 3.3 to 3.7 us, mean 3.5 us | 3.2 to 4.3 us | 4 of 4 | pass |
+| Cached reads: p99 at most +1 ms | 765 to 920 us, mean 838 us | 576 to 2250 us | 3 of 4 (run 2) | pass |
+| Uploads: p50 at most +0.1 ms | 6.4 to 6.9 us, mean 6.7 us | 7.3 to 8.4 us | 4 of 4 | pass |
+| Uploads: p99 at most +1 ms | 20.9 to 22.6 us, mean 21.7 us | 39 to 176 us | 4 of 4 | pass |
+| Fill rate at least 95 % of the stock mean and not below the lowest stock run | 633.8 to 666.9, mean 646.8 | 632.5 to 677.0 | 3 of 4 (run 6) | pass |
+| Upload durations at most 105 % of the stock mean | means 12.78, 15.32, 15.27 s (105 %: 13.42, 16.08, 16.03 s) | 12.81 to 13.08, 15.80 to 17.34, 14.64 to 16.46 s | 1 of 4 (runs 2, 4 and 6 missed) | **fail** |
+| Cached-read durations at most 105 % of the stock mean | means 0.570, 0.643, 0.636 s (105 %: 0.598, 0.675, 0.668 s) | 0.530 to 0.865, 0.624 to 0.781, 0.602 to 0.697 s | 2 of 4 (runs 2 and 4) | **fail** |
+| Sample duration within the stock spread | 10.10 to 13.51 s | 11.01 to 14.39 s | 3 of 4 (run 6) | pass |
+| Device flushes per second within the stock spread: fill | 2.01 to 2.11 | 2.03 to 2.12 | 3 of 4 (run 2) | pass |
+| Device flushes per second within the stock spread: cached reads | 37.9 to 57.4 | 36.2 to 59.4 | 3 of 4 (run 8) | pass |
+| Device flushes per second within the stock spread: uploads | 9.51 to 12.10 | 9.31 to 10.78 | 4 of 4 | pass |
+
+How large the two misses are (calculated): the mean of the implemented
+uploads was 15.01 s against 14.46 s for stock over four runs (+3.9 %;
++4.4 % over three), against +9 % in the first design. The first upload of
+each run met the limit in every run; the misses are in the second and
+third position (run 2: second; run 4: second and third; run 6: third).
+The mean cached-read download was 0.658 s against 0.616 s (+6.7 %; +8.8 %
+over three). Run 2 alone is slower in all three positions (0.865, 0.781,
+0.697 s) and also has the highest cached-read commit p99 (2250 us); run 4
+misses only in its first position (0.645 s against 0.598 s); runs 6 and 8
+meet the limit.
+
+How tight the two duration limits are on this bench (calculated): 5 % of
+a cached download is about 30 ms, and the stock runs themselves spread
+over 0.529 to 0.629 s in the first position. Stock run 1 (0.629 s) is
+above the four-run limit of 0.598 s for that position, and stock run 5's
+second upload (16.11 s) is above the four-run limit of 16.08 s. So a stock
+build checked against its own mean would miss both limits in one run of
+four. This does not change the reading, which was decided before the run;
+it is reported so that the size of the misses can be weighed.
+
+### Upload phase: `Report` commits and reserve puts
+
+Table: the upload phase (three uploads, deferred) and the push phase that
+follows it (until every upload chunk was pushed), per run. Counts and
+latencies measured; the commit time total is calculated as count times
+the histogram mean, and it is a sum over concurrent commits, not a wall
+time.
+
+| Run | Build | Uploads together (s) | Commits | `Report` calls | Reserve puts | Unsynced commits, p50 / p99 (us) | Synced commits, p50 / p99 (us), mean | Commit time total (s) | Push phase: `Report` calls | Push phase: synced p50 / p99 (us) |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | stock | 42.95 | 230,773 | 32,265 | 48 | 0 | 230,773, 6.4 / 21, mean 7.3 | 1.68 | 126,675 | 5.6 / 22 |
+| 2 | impl | 43.65 | 213,273 | 24,535 | 80 | 158,940, 6.8 / 21.2 | 54,333, 18.2 / 186, mean 30.2 | 2.93 | 134,405 | 18.0 / 48 |
+| 3 | stock | 42.67 | 202,147 | 19,584 | 66 | 0 | 202,147, 6.5 / 21, mean 7.5 | 1.52 | 139,356 | 5.8 / 24 |
+| 4 | impl | 46.42 | 228,086 | 31,080 | 66 | 158,940, 7.1 / 21.9 | 69,146, 19.3 / 297, mean 48.4 | 4.67 | 127,860 | 20.0 / 50 |
+| 5 | stock | 44.20 | 220,247 | 27,780 | 70 | 0 | 220,247, 6.8 / 23, mean 7.9 | 1.75 | 131,160 | 5.8 / 22 |
+| 6 | impl | 45.47 | 220,883 | 28,032 | 53 | 158,940, 7.5 / 23.5 | 61,943, 20.0 / 207, mean 31.1 | 3.32 | 130,908 | 20.4 / 236 |
+| 7 | stock | 43.64 | 215,526 | 25,672 | 79 | 0 | 215,526, 6.9 / 23, mean 8.2 | 1.76 | 133,268 | 5.8 / 25 |
+| 8 | impl | 44.61 | 233,392 | 33,895 | 55 | 158,940, 7.1 / 22.4 | 74,452, 18.2 / 49, mean 18.7 | 2.75 | 125,045 | 19.6 / 48 |
+
+What this shows (measured unless marked):
+
+- The unsynced commits of the upload phase are exactly the session's
+  chunk puts: 158,940 in every implemented run, three times the 52,980
+  chunks of a 200 MB upload. Their p50 (6.8 to 7.5 us) and p99 (21 to
+  24 us) are close to the stock commits of the same phase (p50 6.4 to
+  6.9 us, p99 21 to 23 us). So the chunk puts cost about what they cost
+  on stock, as the local test found.
+- The `Report` calls during the uploads are about as many in both builds
+  (stock 19,584 to 32,265, implemented 24,535 to 33,895; 10 to 15 % of the
+  phase's commits in both), and so are the reserve puts (48 to 80). The
+  difference is in what each synced commit costs: the synced commits of
+  the implemented upload phase (the `Report` commits, the session's
+  `Done`, and other synced commits not identified here) took p50 18 to
+  20 us against 6.4 to 6.9 us for stock commits. In the push phase,
+  where `Report` calls are 46 to 47 % of the commits and every commit of
+  the implemented build is synced, the commits took p50 18 to 20 us
+  against 5.6 to 5.8 us.
+- Calculated: the commit time summed over the upload phase was 2.75 to
+  4.67 s in the implemented runs against 1.52 to 1.76 s for stock, 1.0 to
+  2.9 s more. The implemented runs' three uploads together took 43.65 to
+  46.42 s against a stock mean of 43.37 s, 0.3 to 3.1 s more. Run 4 has
+  the largest value of both.
+- Hypothesis, not checked: the uploads are slower because the session's
+  chunk puts wait for `uploadsLock` while the pusher's synced `Report`
+  commits hold it. The two sums above are of the same size, which fits,
+  but a sum of concurrent commit times is not a lock wait, and no profile
+  was taken. The spec's planned reading asks whether the synced `Report`
+  commits under `uploadsLock` account for the difference; a mutex profile
+  of the upload phase would answer it. Until then this run does not show
+  it.
+
+### Correction to the first bench run
+
+"Against the limits" of the first run says that the sample duration
+missed because of run 4 alone. Run 6 of that series took 12.33 s, also
+above the stock spread of 9.82 to 12.20 s, so two implemented runs of
+three missed that limit (calculated from its per-run table). This does
+not change that run's result, which was negative on other limits.
+
 ## What was not done
 
 - The kill measurements used no bench node, only the local chain, as asked.
@@ -1071,5 +1326,11 @@ gate decides.
   upload, the cache eviction under load, the pusher's synced `Report`
   commits during uploads, and a profile of the cached-read phase were not
   measured.
+- The bench gate of the selective design measured the pusher's `Report`
+  commits and their cost, but took no goroutine or mutex profile, so
+  whether they slow the uploads through `uploadsLock`, and why the cached
+  downloads of runs 2 and 4 were slower, are not known. The busy-node run
+  (spec, measurement 3) was not run; it needs the operator's agreement to
+  run the build on mainnet-canary.
 
 Generated with help of AI.
