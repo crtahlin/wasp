@@ -74,13 +74,17 @@ What a shorter timeout costs: see the next section.
   start.** On bench-1, with about 142 GB of reserve, a full recovery took
   2 h 17 min (measured); the node serves nothing and misses every lottery
   round meanwhile. This holds on every index store engine.
-- **Until [#1046](https://github.com/crtahlin/wasp/issues/1046) is fixed, a
-  kill on the Pebble index store also loses index entries.** Pebble is the
-  default for data directories created by v0.1.4 or later. A lost entry can
-  change the reserve sample and freeze an honest neighbour's stake (measured
-  in #1046: 22 to 25 entries lost in each of 6 SIGKILL runs, none in 6
-  SIGTERM runs). The full recovery does not detect a lost entry. This
-  paragraph is removed when #1046's fix ships.
+- **On builds before the fix for
+  [#1046](https://github.com/crtahlin/wasp/issues/1046), a kill on the Pebble
+  index store also loses index entries.** Pebble is the default for data
+  directories created by v0.1.4 or later. A lost entry can change the reserve
+  sample and freeze an honest neighbour's stake (measured in #1046: 22 to 25
+  entries lost in each of 6 SIGKILL runs, none in 6 SIGTERM runs). The full
+  recovery does not detect a lost entry. The fix is on `main` from `e85f55408`
+  (#1073) and is not yet in a release; a build that contains it loses no
+  reserve, upload or pin entry on a kill (measured locally in #1073). Entries
+  an earlier build already lost are not repaired. A kill still costs a full
+  recovery at the next start, and power loss is not covered.
 - **A kill during the reveal wait loses the reveal,** which freezes the
   node's own stake for about 9 days at depth 9 (code, #725).
 
