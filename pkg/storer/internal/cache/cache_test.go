@@ -625,6 +625,7 @@ func (t *inmemStorage) ChunkStore() storage.ReadOnlyChunkStore { return t.chunkS
 func (t *inmemTrx) IndexStore() storage.IndexStore { return t.indexStore }
 func (t *inmemTrx) ChunkStore() storage.ChunkStore { return t.chunkStore }
 func (t *inmemTrx) Commit() error                  { return nil }
+func (t *inmemTrx) CommitNoSync() error            { return nil }
 
 func (t *inmemStorage) Close() error { return nil }
 func (t *inmemStorage) Run(ctx context.Context, f func(s transaction.Store) error) error {

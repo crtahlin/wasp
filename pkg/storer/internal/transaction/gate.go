@@ -96,6 +96,7 @@ type closedTransaction struct{}
 func (closedTransaction) ChunkStore() storage.ChunkStore { return closedChunkStore{} }
 func (closedTransaction) IndexStore() storage.IndexStore { return closedIndexStore{} }
 func (closedTransaction) Commit() error                  { return ErrClosed }
+func (closedTransaction) CommitNoSync() error            { return ErrClosed }
 
 type closedIndexStore struct{}
 

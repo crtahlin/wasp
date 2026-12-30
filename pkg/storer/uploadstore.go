@@ -35,6 +35,19 @@ func (db *DB) Report(ctx context.Context, chunk swarm.Chunk, state storage.Chunk
 	return nil
 }
 
+// runNoSync is transaction.Storage.Run, ended with CommitNoSync instead of
+// Commit: a killed process can lose the transaction until a later synced
+// commit writes it out (wasp #1046).
+func runNoSync(ctx context.Context, st transaction.Storage, f func(transaction.Store) error) error {
+	trx, done := st.NewTransaction(ctx)
+	defer done()
+
+	if err := f(trx); err != nil {
+		return err
+	}
+	return trx.CommitNoSync()
+}
+
 // Upload is the implementation of UploadStore.Upload method.
 func (db *DB) Upload(ctx context.Context, pin bool, tagID uint64) (PutterSession, error) {
 	if tagID == 0 {
@@ -70,13 +83,18 @@ func (db *DB) Upload(ctx context.Context, pin bool, tagID uint64) (PutterSession
 			storage.PutterFunc(func(ctx context.Context, chunk swarm.Chunk) error {
 				unlock := db.Lock(uploadsLock)
 				defer unlock()
+				// The chunk puts commit unsynced. Done commits synced,
+				// and a synced commit writes out every commit before it,
+				// so once Done returns no put of the session can be lost
+				// to a kill. Before Done the client has had no answer
+				// (wasp #1046).
 				return errors.Join(
-					db.storage.Run(ctx, func(s transaction.Store) error {
+					runNoSync(ctx, db.storage, func(s transaction.Store) error {
 						return uploadPutter.Put(ctx, s, chunk)
 					}),
 					func() error {
 						if pinningPutter != nil {
-							return db.storage.Run(ctx, func(s transaction.Store) error {
+							return runNoSync(ctx, db.storage, func(s transaction.Store) error {
 								return pinningPutter.Put(ctx, s, chunk)
 							})
 						}

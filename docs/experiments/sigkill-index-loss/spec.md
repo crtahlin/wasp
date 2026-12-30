@@ -80,13 +80,24 @@ times more per commit (measured: below).
    files (names ending in `.log`) and passes every other call and every
    other file through unchanged. Pebble's own syncs of its table files, its
    MANIFEST and its directories are untouched. The in-memory store (empty
-   path) is not wrapped.
+   path) is not wrapped. Closing a WAL file still syncs it: Pebble closes
+   the previous WAL when it starts a new one (once per memtable) and
+   relies on that file being synced, so that after a power loss only the
+   newest WAL can end in a torn record; otherwise the store can refuse to
+   open (Pebble v1.1.5 `rotateWAL` in `db.go`, and the strict WAL tail
+   check in `open.go`). That is one `fsync` per WAL file, as before.
+   (Amended during implementation, after review.)
 3. `Store.PutSync` keeps its meaning, a write that survives a power loss.
-   It must still `fsync` the WAL: for example by keeping a handle to the
-   current WAL file in the wrapper and calling its real `Sync` after the
-   write returns. No index store caller uses `PutSync` today (code: its
-   callers are on the state store, which is goleveldb), so this is about
-   not breaking the interface, not about a current path.
+   It must still `fsync` the WAL. The wrapper keeps a count of `PutSync`
+   calls in progress, and while it is above zero the WAL file's syncs reach
+   the disk, so the sync that Pebble's WAL writer makes for that write is a
+   real one, made by the only goroutine that touches the file. (The first
+   implementation kept a handle to the current WAL file and synced it from
+   `PutSync`; review found that this panics in Pebble's disk-health
+   checker under concurrent writes and can sync a file Pebble has closed.)
+   No index store caller uses `PutSync` today (code: its callers are on the
+   state store, which is goleveldb), so this is about not breaking the
+   interface, not about a current path.
 
 So each commit costs one `write` call, shared by concurrent commits, and
 no `fsync`. This is the protection goleveldb gives, and so what Bee gives:
@@ -492,12 +503,19 @@ measured below):
 - `Cache.Getter` and `Cache.Putter` call `CommitNoSync` instead of
   `Commit`. The upload session's `Put` uses a transaction ended with
   `CommitNoSync` instead of `db.storage.Run`.
-- The `batch_commit` duration metric of the transaction package gets a
-  second label value, `batch_commit_nosync`, for unsynced commits, so the
-  two kinds can be told apart on a node and in the bench gate, while the
-  sum of both still gives every commit (see "Bench gate, to run again").
-  This is a metric an operator can see, so it goes into
-  `docs/DIFFERENCES.md`.
+- Unsynced commits are timed in a histogram of their own,
+  `bee_transaction_commit_nosync_duration`, so that the bench gate can read
+  their latency. Both kinds of commit still count as `batch_commit` in the
+  transaction package's `method_duration` and `method_calls`, exactly as
+  on stock Bee. That histogram is one of the metrics a node sends to a
+  peer that asks for its status (the status protocol: `StatusMetrics` in
+  the storer, `encodeMetrics` in `pkg/status`), and a label value of its
+  own would let peers tell a wasp node from a stock one, which the operator
+  decided must not happen. The new histogram is collected by `Metrics()`
+  and not by `StatusMetrics()`. It is a metric an operator can see, so it
+  goes into `docs/DIFFERENCES.md`. (Amended during implementation, after
+  review. The first version of this section added a label value
+  `batch_commit_nosync` to `method_duration`.)
 
 Considered and not chosen for selecting the write option:
 
@@ -716,11 +734,12 @@ build) and measurement 2 (the bench cost run) are repeated with the
 implemented build, with the same plan, the same phases and the same pass
 limits as in "Measurement" above. Two changes to how it is read:
 
-- Record `batch_commit` and `batch_commit_nosync` separately per phase.
-  For the commit limits (p50 at most +0.1 ms, p99 at most +1 ms over the
-  stock mean), sum the histogram buckets of both label values for the
-  phase, then take p50 and p99 from the sum, so that every commit of the
-  phase counts, as before. Each kind is reported on its own as well.
+- Read the commit limits (p50 at most +0.1 ms, p99 at most +1 ms over
+  the stock mean) from `batch_commit` as before. It counts every commit of
+  the phase, synced and unsynced, as on a stock build. Report the
+  unsynced commits on their own from
+  `bee_transaction_commit_nosync_duration`; the synced ones are the
+  difference of the two histograms' buckets.
 - Record the `Report` commits per phase (`DB.Report` calls and their
   `batch_commit` share; with a stock build the count of `Report` calls from
   the pusher's metrics), and the reserve puts during the upload phase, so

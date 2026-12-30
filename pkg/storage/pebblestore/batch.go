@@ -56,7 +56,25 @@ func (b *Batch) Delete(item storage.Item) error {
 	return b.batch.Delete(key(item), nil)
 }
 
+// Commit commits the batch with pebble.Sync, which makes the commit wait
+// until the record, and every record before it, is written to the WAL file.
+// The store's file system turns the sync that follows into a no-op
+// (walWriteFS), so a killed process loses nothing and no fsync is paid
+// (wasp #1046).
 func (b *Batch) Commit() error {
+	return b.commit(pebble.Sync)
+}
+
+// CommitNoSync commits the batch with pebble.NoSync: it returns once the
+// record is in Pebble's in-memory WAL block, and a killed process loses it
+// unless a later Commit, or a full block, has written it out. Only commits
+// whose loss is harmless use it, through the CommitNoSync method of the
+// storer's transactions (wasp #1046).
+func (b *Batch) CommitNoSync() error {
+	return b.commit(pebble.NoSync)
+}
+
+func (b *Batch) commit(opts *pebble.WriteOptions) error {
 	if err := b.ctx.Err(); err != nil {
 		return err
 	}
@@ -68,7 +86,7 @@ func (b *Batch) Commit() error {
 		return storage.ErrBatchCommitted
 	}
 
-	if err := b.batch.Commit(pebble.NoSync); err != nil {
+	if err := b.batch.Commit(opts); err != nil {
 		return fmt.Errorf("unable to commit batch: %w", err)
 	}
 	// A pebble batch holds a buffer that is only returned to the pool on Close.
