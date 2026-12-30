@@ -587,12 +587,19 @@ logic) have no such switch.
 Part 5 is off by default. An operator turns it on with
 `transaction-min-fee-cap` and `transaction-max-fee-cap` in `bee.yaml` (the
 operator's Gnosis nodes: 100000000 and 2000000000) and turns it off by
-setting them back to 0 or removing them; a restart applies the change. On a
-downgrade, an older build does not know the settings. No check for unknown
-`bee.yaml` keys was found in `cmd/bee/cmd` (read, not run), so in `bee.yaml`
-they are expected to be ignored, and the node falls back to today's pricing;
-given as command-line flags they would fail to parse. The implementation
-confirms which, and the release notes say it.
+setting them back to 0 or removing them; a restart applies the change.
+
+**Correction made during implementation.** An earlier version of this
+section said that an older build was expected to ignore the two keys in
+`bee.yaml`. That is wrong. The start command checks every configuration
+key against its flags (`CheckUnknownParams`, `cmd/bee/cmd/cmd.go:728`), so
+an older build refuses to start with `unknown parameters` when
+`transaction-min-fee-cap` or `transaction-max-fee-cap` is in `bee.yaml`,
+and as command-line flags they fail to parse. Before rolling back to a
+release without them, an operator must remove both keys from `bee.yaml`,
+or unset the flags. An older build does not read
+`BEE_TRANSACTION_MIN_FEE_CAP` or `BEE_TRANSACTION_MAX_FEE_CAP`; whether it
+refuses them was not checked, so remove those too.
 
 Rollback is the previous release. The state store keeps `StoredTransaction`
 as JSON; `MinBaseFeeMultiple` and `TipFromHistory` already exist in the
