@@ -99,3 +99,12 @@ func NonceBelowFloorMetric(s Service) prometheus.Counter {
 // ResetTransfersKey is the state store key of the remembered reset
 // transfers (#985).
 const ResetTransfersKey = resetTransfersKey
+
+// WaitingNonces is the number of nonces the watchdog records as waiting
+// above transaction-max-fee-cap (#936).
+func WaitingNonces(s Service) int {
+	w := &s.(*transactionService).watchdog
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return len(w.waiting)
+}

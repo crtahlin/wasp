@@ -13,6 +13,7 @@ import (
 
 	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethersphere/bee/v2/pkg/transaction"
 	"github.com/ethersphere/bee/v2/pkg/transaction/backendsimulation"
 )
@@ -778,5 +779,43 @@ func TestMaxFeeCapLowersAPricedTipAboveIt(t *testing.T) {
 	repl := h.stored(replacement)
 	if repl.GasFeeCap.Cmp(maxFeeCap) != 0 || repl.GasTipCap.Cmp(maxFeeCap) != 0 {
 		t.Fatalf("replacement fee cap %s and tip %s, want both the maximum %s", repl.GasFeeCap, repl.GasTipCap, maxFeeCap)
+	}
+}
+
+// The waiting record of a nonce is removed once the chain uses the nonce,
+// here by a transaction the node did not sign, so no record outlives its
+// nonce.
+func TestMaxFeeCapWaitingRecordGoesWhenTheNonceIsUsed(t *testing.T) {
+	t.Parallel()
+
+	h := withMaxFeeCap(t, big.NewInt(5_500_000_000))
+	original, err := h.send(context.Background(), "withdraw", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.chain.SetBaseFee(gwei(20))
+	h.overdueCheck()
+	if n := transaction.WaitingNonces(h.svc); n != 1 {
+		t.Fatalf("%d waiting nonces, want 1", n)
+	}
+
+	to := common.HexToAddress("0x9999")
+	other, err := types.SignTx(types.NewTx(&types.DynamicFeeTx{
+		ChainID: everywhereChainID, Nonce: h.stored(original).Nonce, To: &to, Value: big.NewInt(5), Gas: 21_000,
+		GasTipCap: gwei(5), GasFeeCap: gwei(50),
+	}), types.LatestSignerForChainID(everywhereChainID), h.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.chain.Endpoint("direct").SendTransaction(context.Background(), other); err != nil {
+		t.Fatal(err)
+	}
+	h.chain.Mine()
+	if h.chain.MinedAt(h.sender, h.stored(original).Nonce) == nil {
+		t.Fatal("the other transaction was not mined")
+	}
+	h.overdueCheck()
+	if n := transaction.WaitingNonces(h.svc); n != 0 {
+		t.Fatalf("%d waiting nonces after the nonce was used, want 0", n)
 	}
 }
