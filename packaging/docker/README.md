@@ -70,7 +70,12 @@ or a shorter `docker stop -t`. See
 [stopping a node](../../docs/operators/stopping-a-node.md).
 
 The compose file runs `ghcr.io/crtahlin/wasp` at a release tag. Change the
-tag to the release you want; there is no `stable` tag. The image is built
+tag to the release you want; there is no `stable` tag. It is set to
+`0.1.6-rc.4`, a release candidate (a build not yet declared a release),
+because that is the build to use for new installs. The latest release that
+is not a release candidate is `0.1.5`, based on Bee v2.8.2; the `latest`
+tag points at it, since a release candidate never gets `latest`. See
+"Which release to install" in the [README](../../README.md#install). The image is built
 for linux/amd64 only, so an arm64 host cannot run it; install the arm64
 package there instead.
 

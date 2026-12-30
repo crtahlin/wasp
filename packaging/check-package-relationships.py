@@ -42,7 +42,9 @@ MIN_STOP = 600
 # than half-parsed. Tests: packaging/test_check_package_relationships.py.
 UNITS = {"": 1, "s": 1, "sec": 1, "m": 60, "min": 60, "h": 3600}
 DURATION = re.compile(r"(?:\d+ ?(?:sec|min|s|m|h)? ?)+")
-IMAGE = r"ghcr\.io/crtahlin/wasp:v?\d+\.\d+\.\d+"
+# A release tag, optionally with a release candidate's suffix (0.1.6-rc.4):
+# a prerelease publishes its own version tag, never latest or a rolling tag.
+IMAGE = r"ghcr\.io/crtahlin/wasp:v?\d+\.\d+\.\d+(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?"
 
 
 def seconds(value):

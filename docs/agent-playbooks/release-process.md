@@ -5,12 +5,16 @@ built by goreleaser into the same shape of artifacts upstream ships.
 
 ## Version identity
 
-This fork does **not** mirror upstream's version numbers. It has its own line
-starting at `v0.1.0`, and reports the upstream base separately:
+This fork does **not** mirror upstream's version numbers for its tags and
+packages. It has its own line starting at `v0.1.0`. On the wire and in the API
+a node reports the Bee release it is built on plus the commit, the form stock
+Bee uses ([#1058](https://github.com/crtahlin/wasp/issues/1058)). `bee version`
+prints both, the Bee form first:
 
 ```
 $ bee version
-wasp 0.2.0-a1b2c3d4 (upstream bee v2.8.1)
+bee 2.8.5-a1b2c3d4
+wasp build 0.2.0-a1b2c3d4 of bee v2.8.5
 ```
 
 The reasoning: a tag like `v2.8.1-exp.1` would sort *below* `v2.8.1` in semver,
@@ -19,7 +23,10 @@ publish, and `apt` would refuse the upgrade. It would also read like an official
 Ethersphere release candidate, which it must not.
 
 The upstream base travels in `.upstream-base` -> the `upstreamBase` ldflag ->
-`bee version` and the libp2p user agent.
+the version in the libp2p user agent, `/health`, `/readiness` and the
+`bee_info` metric, and both lines of `bee version`. `release.yaml` refuses to
+build when `.upstream-base` is missing or is not a version, because the node
+would then report the fork's own number on the wire.
 
 ## Why the changelog is git-cliff and not release-please
 
@@ -59,11 +66,35 @@ load-bearing, git-cliff takes the first match.
    subjects in there, stop**: the merge-commit discipline has been broken
    somewhere and the changelog is lying.
 
+   Run the preview where `refs/tags/` holds only this repository's tags. A
+   checkout that once fetched upstream with `--tags` has Bee's tags there
+   too (see `upstream-sync.md`), and git-cliff then takes a Bee tag such as
+   `v2.9.0-rc1` as a release of ours: the preview splits at it and the
+   bumped version comes out as `v2.9.0`. The workflow's checkout is not
+   affected. A clean place to preview is a clone made with `--no-tags` that
+   fetches only `origin`'s tags.
+
+   An upstream sync can also show under *Other* without a pull request
+   number, next to its `chore(upstream)` entry. In v0.1.6-rc.4 that was
+   `sync bee v2.8.5`, the sync branch's own merge of the Bee tag, which
+   `cliff.toml`'s last group rule takes because its body names an issue in
+   the `(#N)` form. In v0.1.6-rc.1 it was `merge main into the v2.8.3 sync
+   branch`. Both are fork commits, not upstream subjects.
+
 3. Run the **Prepare release** workflow (`workflow_dispatch`). Leave
    `dry_run` on first: it prints the computed version and the exact changelog
-   without committing anything. Re-run with `dry_run` off to commit
-   `CHANGELOG.md`, tag, and push, pushing the tag is what triggers the
-   goreleaser build in `release.yaml`.
+   without committing anything. Re-run with `dry_run` off: it opens a release
+   pull request (`release/<tag>`) that adds the `CHANGELOG.md` section. Its
+   checks are held for approval because a bot opened it (see below). Merge it
+   with the subject `chore(release): <tag> (#<n>)`. The merge triggers
+   `tag-release.yml`, which tags the merge commit and starts the goreleaser
+   build in `release.yaml`.
+
+   For a release candidate, pass the tag in the `version` input, for example
+   `v0.1.6-rc.4`. A tag with a `-` suffix is published as a GitHub
+   pre-release, and its Docker images get only the version tags
+   (`0.1.6-rc.4`, `0.1.6-rc.4-slim` and the `-amd64` forms), never `latest`,
+   `latest-slim`, `0`, `0.1` or their `-slim` forms.
 
    The workflow carries a tripwire for the one failure mode that silently
    corrupts a release: if any entry starts with `Merge ` or
@@ -76,7 +107,13 @@ load-bearing, git-cliff takes the first match.
    `ghcr.io/crtahlin/wasp:0.1.6` (no `v`), in a pull request of its own. The
    tag does not exist before publishing, so this cannot be done earlier.
    `packaging/check-package-relationships.py` requires a version tag there
-   ([#1053](https://github.com/crtahlin/wasp/issues/1053)).
+   ([#1053](https://github.com/crtahlin/wasp/issues/1053)); a release
+   candidate's tag, such as `0.1.6-rc.4`, is accepted. Point it at a release
+   candidate only when that is the release new installs should use.
+
+5. Update **Which release to install** in the README's Install section, so a
+   new install is led to the right release, and so a release candidate is
+   named as one.
 
 ## What gets built
 

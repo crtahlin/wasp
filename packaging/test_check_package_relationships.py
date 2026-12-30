@@ -109,6 +109,22 @@ class Problems(unittest.TestCase):
                 COMPOSE_OK.replace("ghcr.io/crtahlin/wasp:0.1.5", image))
             self.assertTrue(any("image is" in p for p in out), (image, out))
 
+    def test_image_release_candidate(self):
+        # A release candidate publishes its own version tag, so the compose
+        # file may point at one when new installs should use it.
+        for image in ["ghcr.io/crtahlin/wasp:0.1.6-rc.4",
+                      "ghcr.io/crtahlin/wasp:0.1.6"]:
+            out = check.stop_timeout_problems(
+                unit("TimeoutStopSec=600"),
+                COMPOSE_OK.replace("ghcr.io/crtahlin/wasp:0.1.5", image))
+            self.assertFalse(any("image is" in p for p in out), (image, out))
+        for image in ["ghcr.io/crtahlin/wasp:0.1.6-", "ghcr.io/crtahlin/wasp:0.1.6-rc.4-slim-",
+                      "ghcr.io/crtahlin/wasp:0.1-rc.4"]:
+            out = check.stop_timeout_problems(
+                unit("TimeoutStopSec=600"),
+                COMPOSE_OK.replace("ghcr.io/crtahlin/wasp:0.1.5", image))
+            self.assertTrue(any("image is" in p for p in out), (image, out))
+
 
 if __name__ == "__main__":
     unittest.main()

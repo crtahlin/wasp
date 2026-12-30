@@ -85,6 +85,15 @@ rolling back means reinstalling upstream's package.
 
 Releases: <https://github.com/crtahlin/wasp/releases>
 
+**Which release to install.** For a new install use v0.1.6-rc.4. It is a
+release candidate, a build that is not yet declared a release, and GitHub
+marks it as a pre-release, so the releases page shows v0.1.5 as "Latest".
+v0.1.6-rc.4 is based on Bee v2.8.5 and carries every change merged since
+v0.1.5. v0.1.5 is the latest release that is not a release candidate; it is
+based on Bee v2.8.2. The Docker image of the release candidate is
+`ghcr.io/crtahlin/wasp:0.1.6-rc.4`. A release candidate gets no `latest`,
+`0` or `0.1` image tag, so those still point at v0.1.5.
+
 <!-- highlights:start -->
 ## What wasp changes
 
@@ -114,7 +123,11 @@ uploads, and a malformed index-document header, answer 400. `GET /chunks` and
 **Storage and shutdown.** A new data directory uses Pebble, with its compaction
 and write-slowdown triggers exposed as settings. The index store is closed after
 the reserve worker stops, rather than racing it, which is what caused a shutdown
-segfault and a write-ahead log replay on the next start. Optional SIMD hashing.
+segfault and a write-ahead log replay on the next start. A node with a Pebble
+index store that is killed with SIGKILL or by the out-of-memory killer no
+longer loses its last reserve index entries. The cost, measured on the
+bench, is uploads about 4 % and cached reads about 7 % slower ([#1046](https://github.com/crtahlin/wasp/issues/1046),
+[#1084](https://github.com/crtahlin/wasp/issues/1084)). Optional SIMD hashing.
 
 **Stopping a node.** The packaged stop timeouts are 600 s (systemd) and 10
 minutes (Docker Compose), so a stop that waits for a storage-lottery reveal is
@@ -146,9 +159,13 @@ transaction can still be mined, so check before trying again, or a second
 batch or deposit can follow. The full list is in the
 [sync notes](docs/experiments/upstream-sync-v2.8.5/notes.md).
 
-**Identity.** The libp2p user agent leads with `wasp/<version>` and keeps
-`bee/<upstream base>`, so a crawler reads a wasp node as its own client. Version
-numbers are this fork's own line and `bee version` reports both.
+**Identity.** Other nodes and API readers see the Bee release wasp is built
+on plus the commit, for example `2.8.5-<commit>`, in the libp2p user agent,
+`/health`, `/readiness` and the `bee_info` metric. The user agent has the
+stock Bee form, so crawlers count a wasp node as a Bee node of that release.
+`bee version` prints that version first and then the fork's own release, for
+example `wasp build 0.1.6-rc.4-<commit> of bee v2.8.5`. An install check that
+matches the version string must use the Bee form or the commit.
 <!-- highlights:end -->
 
 ## What is in it

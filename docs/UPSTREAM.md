@@ -61,6 +61,14 @@ numbers can collide with upstream Bee pull-request numbers in the shared
 history, so the commits here were resolved from fork-only merges, not by issue
 number alone.
 
+Compared with the issue labels on 2026-12-30, for the v0.1.6-rc.4 release.
+Eleven issues carried the label and had no row: #398, #469, #834, #835,
+#836, #837, #839, #855, #887, #892 and #893. Their rows are added. #398
+and #855 are closed with a merged fix (#398's outcome is from the ledger);
+the other nine are open. These rows record status only: each issue holds
+its own check against Bee, and that check was not repeated here against
+v2.8.5. #282 no longer carries the label, so its row is removed.
+
 **#430 keeps its label although wasp landed no behaviour change, and the reason is worth
 stating**, because "not planned" would otherwise read as "not a real problem".
 `MigratePeer` is byte for byte the same upstream, and a failure between its
@@ -122,7 +130,6 @@ whether upstream has the problem. See
 | [#167](https://github.com/crtahlin/wasp/issues/167) | kademlia's bounded dial wait ignores shutdown | done | `fix/167-shutdown-aware-connector-wait` | [`c5feed0b`](https://github.com/crtahlin/wasp/commit/c5feed0b) |
 | [#173](https://github.com/crtahlin/wasp/issues/173) | The store read benchmarks charge harness overhead to the engine | done | `fix/173-store-read-benchmark-overhead` | [`fcb110f0`](https://github.com/crtahlin/wasp/commit/fcb110f0) |
 | [#176](https://github.com/crtahlin/wasp/issues/176) | A write-stalled index store has no in-process recovery | done | `fix/176-write-pause-log-line` | [`150d644c`](https://github.com/crtahlin/wasp/commit/150d644c) |
-| [#282](https://github.com/crtahlin/wasp/issues/282) | Research: can a light node serve its cache to offload retrieval bandwidth from full nodes? | open | - | - |
 | [#291](https://github.com/crtahlin/wasp/issues/291) | Kademlia pruning can disconnect a static peer it is meant to protect | done | `fix/291-static-peer-pruning` | [`c2294a19`](https://github.com/crtahlin/wasp/commit/c2294a19) |
 | [#300](https://github.com/crtahlin/wasp/issues/300) | swap: three chain calls per received cheque cap how fast one peer can serve another | open | - | - |
 | [#301](https://github.com/crtahlin/wasp/issues/301) | chequebook: read the chequebook issuer once instead of on every cheque | done, neutral | `fix/301-cheque-acceptance-cost` | [`a89a3a83`](https://github.com/crtahlin/wasp/commit/a89a3a83) |
@@ -134,6 +141,7 @@ whether upstream has the problem. See
 | [#366](https://github.com/crtahlin/wasp/issues/366) | api: a malformed Swarm-Index-Document header returns 500 instead of 400 | done | `fix/366-index-document-status` | [`7d072d97`](https://github.com/crtahlin/wasp/commit/7d072d97) |
 | [#382](https://github.com/crtahlin/wasp/issues/382) | p2p: already-connected is decided per address, so a connect over an open connection runs a second handshake and reports as a dial | done (via #522), validated | `fix/522-connect-already-connected` | [`1063b2bf`](https://github.com/crtahlin/wasp/commit/1063b2bf) |
 | [#387](https://github.com/crtahlin/wasp/issues/387) | postage: TestCrashRecovery assumes two random addresses land in different buckets, so it fails about 1 run in 256 | done | `fix/387-crash-recovery-buckets` | [`3a83199c`](https://github.com/crtahlin/wasp/commit/3a83199c) |
+| [#398](https://github.com/crtahlin/wasp/issues/398) | Retrieval waits for the network storage radius, so every download truncates after a restart | done, validated | `spec/398-radius-wait`, `fix/398-radius-wait` | [`6c41c66e`](https://github.com/crtahlin/wasp/commit/6c41c66e) |
 | [#399](https://github.com/crtahlin/wasp/issues/399) | Shutdown race: reserve worker iterates the store while it is being closed, SIGSEGV under pebble | done | `fix/399-shutdown-race` | [`dc9f69c6`](https://github.com/crtahlin/wasp/commit/dc9f69c6) |
 | [#407](https://github.com/crtahlin/wasp/issues/407) | Reserve worker's evict and unreserve store operations are not interrupted on shutdown | done | `fix/407-shutdown-interrupt` | [`735f8613`](https://github.com/crtahlin/wasp/commit/735f8613) |
 | [#409](https://github.com/crtahlin/wasp/issues/409) | api: a directory upload with a non-tar body returns 500 instead of 400 | done | `fix/409-non-tar-body-status` | [`167a8d7a`](https://github.com/crtahlin/wasp/commit/167a8d7a) |
@@ -143,6 +151,7 @@ whether upstream has the problem. See
 | [#440](https://github.com/crtahlin/wasp/issues/440) | api: GET /chunks answers 500 when the peer walk is exhausted, where /bzz answers 404 | done | `fix/440-chunk-notfound` | [`15a2d874`](https://github.com/crtahlin/wasp/commit/15a2d874) |
 | [#449](https://github.com/crtahlin/wasp/issues/449) | api: POST /pins answers 500 when the peer walk is exhausted, the same defect as #440 on a second endpoint | done | `fix/449-pin-notfound` | [`726c5b35`](https://github.com/crtahlin/wasp/commit/726c5b35) |
 | [#430](https://github.com/crtahlin/wasp/issues/430) | swap: MigratePeer is not atomic, so a failed delete leaves two peers sharing one beneficiary | not planned | `fix/430-migratepeer` | [`b0fb7d82`](https://github.com/crtahlin/wasp/commit/b0fb7d82) |
+| [#469](https://github.com/crtahlin/wasp/issues/469) | retrieval: a flight loops until the request context ends when every peer refuses credit | open | - | - |
 | [#511](https://github.com/crtahlin/wasp/issues/511) | A peer behind NAT waits 10 s for its addresses before the handshake | done, validated | `fix/511-identify-wait` | [`a20f4812`](https://github.com/crtahlin/wasp/commit/a20f4812) |
 | [#522](https://github.com/crtahlin/wasp/issues/522) | api: POST /connect to an already connected peer answers 500, and on the reverse direction disconnects the peer | done, validated | `spec/522-connect-already-connected`, `fix/522-connect-already-connected` | [`1063b2bf`](https://github.com/crtahlin/wasp/commit/1063b2bf) |
 | [#541](https://github.com/crtahlin/wasp/issues/541) | swap: fixed gas limits fail under Glamsterdam's state-gas costs; chequebook deploy breaks on Sepolia on 2026-10-06 | done, validated for the deployment, first deposit and withdrawal; the cashout is calculated only, a measured run is pending; Bee v2.8.3 estimates these calls too, with no minimum | `spec/541-swap-gas-estimation`, `fix/541-swap-gas-estimation` | [`97442a76`](https://github.com/crtahlin/wasp/commit/97442a76) |
@@ -165,7 +174,16 @@ whether upstream has the problem. See
 | [#819](https://github.com/crtahlin/wasp/issues/819) | transaction: a non-lottery send goes to one RPC endpoint only; if it is never propagated, the node's later transactions (lottery commits included) are blocked | open | - | - |
 | [#821](https://github.com/crtahlin/wasp/issues/821) | transaction: CancelTransaction sends before it stores, so a crash can leave an untracked transaction at a nonce | open | - | - |
 | [#822](https://github.com/crtahlin/wasp/issues/822) | storer: a node with reserve-capacity doubling lowers its radius below its neighbourhood's depth, then flaps back | open | - | - |
+| [#834](https://github.com/crtahlin/wasp/issues/834) | swap: each issued cheque makes two chain calls under the chequebook lock, so a slow RPC endpoint halves uploads | open | - | - |
+| [#835](https://github.com/crtahlin/wasp/issues/835) | pushsync: each peer that refuses credit costs a full kademlia walk with a linear skip-list check, so routing CPU rises as uploads slow | open | - | - |
+| [#836](https://github.com/crtahlin/wasp/issues/836) | storage incentives: a lost round is logged as a failed claim phase when the winner has already claimed | open | - | - |
+| [#837](https://github.com/crtahlin/wasp/issues/837) | storer: db validate counts SOC and invalid chunks from 8 goroutines without synchronisation, so its summary can be wrong | open | - | - |
+| [#839](https://github.com/crtahlin/wasp/issues/839) | storage incentives: a winner spends its claim phase expiring other operators' batches and never claims; bound the expiry and send the claim anyway | open | - | - |
+| [#855](https://github.com/crtahlin/wasp/issues/855) | storage incentives: a won claim is lost when isWinner runs one block early and reverts with NotClaimPhase | done | `fix/855-iswinner-retry` | [`95587677`](https://github.com/crtahlin/wasp/commit/95587677) |
 | [#879](https://github.com/crtahlin/wasp/issues/879) | Reacher: a ping started before a disconnect is applied to the next connection | open | - | - |
+| [#887](https://github.com/crtahlin/wasp/issues/887) | fix(storer): bee db import reserve files chunks under the zero address instead of the node's overlay | open | - | - |
+| [#892](https://github.com/crtahlin/wasp/issues/892) | Refuse to open a split store whose chunk drive is missing (record files and start-up check) | open | - | - |
+| [#893](https://github.com/crtahlin/wasp/issues/893) | bee db nuke on a split node: keep the link or mount point and empty its target | open | - | - |
 | [#924](https://github.com/crtahlin/wasp/issues/924) | cmd: bee deploy refuses every chain because it passes chain ID 0 | open | - | - |
 
 #822 keeps its label on a reproduction, not only on reading the code.
