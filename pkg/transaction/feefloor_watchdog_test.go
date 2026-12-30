@@ -198,7 +198,7 @@ func TestWatchdogReplacementKeepsThePricing(t *testing.T) {
 func TestWatchdogReplacesAnEntryWithoutAMultipleAsBefore(t *testing.T) {
 	t.Parallel()
 
-	h := newHarness(t, harnessConfig{healthy: 1})
+	h := newHarness(t, harnessConfig{healthy: 1, opts: []transaction.Option{transaction.WithFeeCapBounds(gwei(100).Uint64(), 0)}})
 	recipient := common.HexToAddress("0x1234")
 	original, err := h.svc.Send(context.Background(), &transaction.TxRequest{
 		To: &recipient, Value: big.NewInt(1), GasLimit: 21_000, GasPrice: gwei(3), Description: "withdraw",
@@ -272,5 +272,208 @@ func TestWatchdogReplacementKeepsTheCancelReason(t *testing.T) {
 	}
 	if _, err := h.waitReceipt(original); !errors.Is(err, transaction.ErrCancelledForReveal) {
 		t.Fatalf("the original's caller got %v, want ErrCancelledForReveal", err)
+	}
+}
+
+const waitingLine = "pending transaction priced out above transaction-max-fee-cap; waiting for the base fee to fall below its fee cap"
+
+const fellLine = "the base fee fell below the fee cap of a pending transaction that waited above transaction-max-fee-cap"
+
+// withMaxFeeCap is a harness with one healthy endpoint, which holds what it
+// is sent and so answers a resend as accepted, and the given
+// transaction-max-fee-cap.
+func withMaxFeeCap(t *testing.T, maxFeeCap *big.Int) *harness {
+	t.Helper()
+	return newHarness(t, harnessConfig{healthy: 1, opts: []transaction.Option{transaction.WithFeeCapBounds(0, maxFeeCap.Uint64())}})
+}
+
+// notBlocked fails the test when txHash is marked blocked or a blocked
+// nonce is counted.
+func (h *harness) notBlocked(txHash common.Hash) {
+	h.t.Helper()
+	state, err := h.svc.PendingState(txHash)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	if state.State == transaction.StateBlocked {
+		h.t.Fatalf("state %+v, want not blocked", state)
+	}
+	if got := metricValue(h.t, transaction.WatchdogMetrics(h.svc).BlockedNonces); got != 0 {
+		h.t.Fatalf("blocked nonces %v, want 0", got)
+	}
+}
+
+// Test 16: with transaction-max-fee-cap set and the base fee above it, a
+// transaction priced out by the base fee is replaced once with a fee cap of
+// exactly the maximum, then waits: never blocked, sent again at every
+// check, one waiting line for the whole episode.
+func TestMaxFeeCapReplacesUpToTheMaximumAndWaits(t *testing.T) {
+	t.Parallel()
+
+	maxFeeCap := gwei(10)
+	h := withMaxFeeCap(t, maxFeeCap)
+	original, err := h.send(context.Background(), "withdraw", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.chain.SetBaseFee(gwei(20))
+	h.overdueCheck()
+	first := h.replacementOf(original)
+	if first == (common.Hash{}) {
+		t.Fatal("no replacement up to the maximum")
+	}
+	if got := h.stored(first).GasFeeCap; got.Cmp(maxFeeCap) != 0 {
+		t.Fatalf("replacement fee cap %s, want the maximum %s", got, maxFeeCap)
+	}
+	for range 4 {
+		h.overdueCheck()
+	}
+	if r := h.replacementOf(first); r != (common.Hash{}) {
+		t.Fatalf("a second replacement %s, above the maximum", r)
+	}
+	h.notBlocked(first)
+	if n := h.alreadyKnownSends(first); n < 4 {
+		t.Fatalf("the waiting replacement was sent again %d times in 4 checks, want 4", n)
+	}
+	if n := h.logs.count(waitingLine); n != 1 {
+		t.Fatalf("%d waiting lines, want 1 per episode", n)
+	}
+}
+
+// Test 17: with the stored fee cap already within 12 % of the maximum, no
+// replacement is signed; the entry waits as in test 16.
+func TestMaxFeeCapWaitsWithoutAReplacement(t *testing.T) {
+	t.Parallel()
+
+	h := withMaxFeeCap(t, big.NewInt(5_500_000_000))
+	original, err := h.send(context.Background(), "withdraw", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := h.stored(original).GasFeeCap; got.Cmp(gwei(5)) != 0 {
+		t.Fatalf("send fee cap %s, want 5 gwei", got)
+	}
+	h.chain.SetBaseFee(gwei(20))
+	for range 3 {
+		h.overdueCheck()
+	}
+	if r := h.replacementOf(original); r != (common.Hash{}) {
+		t.Fatalf("replacement %s signed, though the maximum allows no valid one", r)
+	}
+	h.notBlocked(original)
+	if n := h.alreadyKnownSends(original); n != 3 {
+		t.Fatalf("sent again %d times in 3 checks, want 3", n)
+	}
+	if n := h.logs.count(waitingLine); n != 1 {
+		t.Fatalf("%d waiting lines, want 1", n)
+	}
+}
+
+// Test 18: when the base fee falls below the waiting transaction's fee cap,
+// the episode ends with one line and the transaction is mined at its cap; a
+// later rise above the maximum starts a new episode.
+func TestMaxFeeCapEpisodeEndsWhenTheBaseFeeFalls(t *testing.T) {
+	t.Parallel()
+
+	maxFeeCap := gwei(10)
+	h := withMaxFeeCap(t, maxFeeCap)
+	original, err := h.send(context.Background(), "withdraw", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.chain.SetBaseFee(gwei(20))
+	h.overdueCheck()
+	first := h.replacementOf(original)
+	if first == (common.Hash{}) {
+		t.Fatal("no replacement up to the maximum")
+	}
+
+	h.chain.SetBaseFee(gwei(2))
+	h.overdueCheck()
+	if n := h.logs.count(fellLine); n != 1 {
+		t.Fatalf("%d lines for the base fee falling, want 1", n)
+	}
+	r, err := h.waitReceipt(original)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.TxHash != first {
+		t.Fatalf("mined %s, want the replacement at the maximum %s", r.TxHash, first)
+	}
+
+	second, err := h.send(context.Background(), "withdraw", 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.chain.SetBaseFee(gwei(20))
+	h.overdueCheck()
+	h.notBlocked(second)
+	if n := h.logs.count(waitingLine); n != 2 {
+		t.Fatalf("%d waiting lines after a second episode, want 2", n)
+	}
+}
+
+// Test 19: with transaction-max-fee-cap set, a run of underpriced refusals
+// at a base fee that does not rise stops at the maximum, and the entry is
+// blocked as without one.
+func TestMaxFeeCapFeeTooLowIsBlockedAtTheMaximum(t *testing.T) {
+	t.Parallel()
+
+	maxFeeCap := gwei(8)
+	h, _ := newRefusing(t, backendsimulation.RPCError{Msg: "transaction underpriced"}, transaction.WithFeeCapBounds(0, maxFeeCap.Uint64()))
+	original, _ := h.send(context.Background(), "withdraw", 1)
+
+	newest := original
+	for range 40 {
+		h.overdueCheck()
+		r := h.replacementOf(newest)
+		if r == (common.Hash{}) {
+			break
+		}
+		if h.stored(r).GasFeeCap.Cmp(maxFeeCap) > 0 {
+			t.Fatalf("replacement fee cap %s above the maximum %s", h.stored(r).GasFeeCap, maxFeeCap)
+		}
+		newest = r
+	}
+	if newest == original {
+		t.Fatal("no replacement after an underpriced refusal")
+	}
+	state, err := h.svc.PendingState(newest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.State != transaction.StateBlocked || state.BlockedReason != transaction.BlockedReasonFeeRaiseLimit {
+		t.Fatalf("state %+v, want blocked with %q", state, transaction.BlockedReasonFeeRaiseLimit)
+	}
+	if n := h.logs.count(waitingLine); n != 0 {
+		t.Fatalf("%d waiting lines for an underpriced refusal, want 0", n)
+	}
+}
+
+// Test 20: transaction-max-fee-cap does not limit a SelfReplacing
+// transaction, at its send or in ReplaceTransaction.
+func TestMaxFeeCapDoesNotLimitALotteryTransaction(t *testing.T) {
+	t.Parallel()
+
+	maxFeeCap := gwei(2)
+	h := withMaxFeeCap(t, maxFeeCap)
+	recipient := common.HexToAddress("0x1234")
+	reveal, err := h.svc.Send(context.Background(), &transaction.TxRequest{
+		To: &recipient, Value: big.NewInt(0), GasLimit: 21_000, Description: "reveal transaction",
+		MinBaseFeeMultiple: 4, TipFromHistory: true, SelfReplacing: true,
+	}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := h.stored(reveal).GasFeeCap; got.Cmp(gwei(5)) != 0 {
+		t.Fatalf("lottery send fee cap %s, want 5 gwei, not limited to the maximum", got)
+	}
+	h.chain.SetBaseFee(gwei(20))
+	replacement, err := h.svc.ReplaceTransaction(context.Background(), reveal, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := h.stored(replacement).GasFeeCap, floorOf(4, gwei(20), h.stored(replacement).GasTipCap); got.Cmp(want) < 0 {
+		t.Fatalf("lottery replacement fee cap %s, want at least %s, not limited to the maximum", got, want)
 	}
 }

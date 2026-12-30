@@ -341,6 +341,11 @@ type Options struct {
 	// Fee-Priority header of API transactions (Bee v2.8.4, #5695).
 	TransactionFeePriorityMin string
 	TransactionFeePriorityMax string
+	// TransactionMinFeeCap and TransactionMaxFeeCap are
+	// transaction-min-fee-cap and transaction-max-fee-cap, in wei; 0 is
+	// off (#936).
+	TransactionMinFeeCap uint64
+	TransactionMaxFeeCap uint64
 }
 
 const (
@@ -851,6 +856,9 @@ func NewBee(
 	if minFeePriority > maxFeePriority {
 		return nil, fmt.Errorf("transaction fee priority min %q is above max %q", transaction.FeePriorityName(minFeePriority), transaction.FeePriorityName(maxFeePriority))
 	}
+	if err = transaction.ValidateFeeCapBounds(o.TransactionMinFeeCap, o.TransactionMaxFeeCap); err != nil {
+		return nil, err
+	}
 
 	chainBackend, overlayEthAddress, chainID, transactionMonitor, transactionService, chainRefusal, err := InitChain(
 		ctx,
@@ -876,6 +884,7 @@ func NewBee(
 		o.BlockSyncInterval,
 		o.FeeHistoryBlockCount,
 		transaction.WithResetNonceFloor(o.TransactionResetNonceFloor),
+		transaction.WithFeeCapBounds(o.TransactionMinFeeCap, o.TransactionMaxFeeCap),
 	)
 	if errors.Is(err, ErrWrongNetwork) || chainRefusal != nil {
 		checkFailures.Fail(chaincheck.ChainID)

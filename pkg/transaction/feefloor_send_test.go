@@ -6,13 +6,18 @@ package transaction_test
 
 import (
 	"context"
+	"errors"
 	"math/big"
 	"reflect"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethersphere/bee/v2/pkg/crypto"
+	"github.com/ethersphere/bee/v2/pkg/log"
 	"github.com/ethersphere/bee/v2/pkg/statestore/mock"
 	"github.com/ethersphere/bee/v2/pkg/transaction"
+	"github.com/ethersphere/bee/v2/pkg/transaction/backendmock"
+	"github.com/ethersphere/bee/v2/pkg/transaction/monitormock"
 )
 
 // The send-side tests of docs/experiments/fee-floor-all-transactions/spec.md
@@ -67,7 +72,7 @@ func TestFixedGasPriceKeepsItsPrice(t *testing.T) {
 	c := &capChain{}
 	c.setRewards(big.NewInt(2_000_000))
 	c.setBaseFee(1000)
-	svc := newCapService(t, c, mock.NewStateStore())
+	svc := newCapService(t, c, mock.NewStateStore(), transaction.WithFeeCapBounds(1_000_000, 0))
 
 	request := defaultRequest()
 	request.GasPrice = big.NewInt(5000)
@@ -132,4 +137,118 @@ func TestOwnMultipleIsKeptAndRequestUnchanged(t *testing.T) {
 	if !reflect.DeepEqual(*request, before) {
 		t.Fatalf("the caller's default request changed: %+v, was %+v", *request, before)
 	}
+}
+
+// Test 14: transaction-min-fee-cap raises the fee cap of a default send
+// and of a lottery send, never the tip; 0 changes nothing.
+func TestMinFeeCapAtSend(t *testing.T) {
+	t.Parallel()
+
+	const minFeeCap = 1_000_000
+	for _, tc := range []struct {
+		name    string
+		min     uint64
+		request *transaction.TxRequest
+		wantCap int64
+	}{
+		{"default", minFeeCap, defaultRequest(), minFeeCap},
+		{"lottery", minFeeCap, capRequest(4, true), minFeeCap},
+		{"off", 0, defaultRequest(), transaction.DefaultBaseFeeMultiple*1000 + capTestTip},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			c := &capChain{}
+			c.setBaseFee(1000)
+			svc := newCapService(t, c, mock.NewStateStore(), transaction.WithFeeCapBounds(tc.min, 0))
+			if _, err := svc.Send(context.Background(), tc.request, 0); err != nil {
+				t.Fatal(err)
+			}
+			wantFees(t, tc.name, c.last(t), tc.wantCap, capTestTip)
+		})
+	}
+}
+
+// Test 15: transaction-max-fee-cap limits what the floor adds to a send
+// that is not SelfReplacing, never below the suggestion; a lottery send is
+// not limited.
+func TestMaxFeeCapAtSend(t *testing.T) {
+	t.Parallel()
+
+	const maxFeeCap = 3000
+	for _, tc := range []struct {
+		name    string
+		baseFee int64
+		request *transaction.TxRequest
+		wantCap int64
+	}{
+		{"floor limited", 1000, defaultRequest(), maxFeeCap},
+		{"suggestion above the maximum kept", 2000, defaultRequest(), 2*2000 + capTestTip},
+		{"lottery not limited", 1000, capRequest(4, false), 4*1000 + capTestTip},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			c := &capChain{}
+			c.setBaseFee(tc.baseFee)
+			svc := newCapService(t, c, mock.NewStateStore(), transaction.WithFeeCapBounds(0, maxFeeCap))
+			if _, err := svc.Send(context.Background(), tc.request, 0); err != nil {
+				t.Fatal(err)
+			}
+			wantFees(t, tc.name, c.last(t), tc.wantCap, capTestTip)
+		})
+	}
+}
+
+// Test 21: a minimum above the maximum, both on, is refused at start;
+// either at 0 is accepted.
+func TestFeeCapBoundsAreValidated(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		min, max uint64
+		refused  bool
+	}{
+		{5, 4, true},
+		{4, 5, false},
+		{4, 4, false},
+		{5, 0, false},
+		{0, 4, false},
+	} {
+		err := transaction.ValidateFeeCapBounds(tc.min, tc.max)
+		if got := errors.Is(err, transaction.ErrFeeCapBounds); got != tc.refused {
+			t.Fatalf("ValidateFeeCapBounds(%d, %d) = %v, want refused %v", tc.min, tc.max, err, tc.refused)
+		}
+	}
+
+	key, err := crypto.GenerateSecp256k1Key()
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err := transaction.NewService(log.Noop, common.HexToAddress("0xddff"), backendmock.New(), crypto.NewDefaultSigner(key),
+		mock.NewStateStore(), big.NewInt(5), monitormock.New(), 0, transaction.WithFeeCapBounds(5, 4))
+	if err == nil {
+		_ = svc.Close()
+	}
+	if !errors.Is(err, transaction.ErrFeeCapBounds) {
+		t.Fatalf("NewService with a minimum above the maximum returned %v, want ErrFeeCapBounds", err)
+	}
+}
+
+// Test 14, replacement: a transaction sent before transaction-min-fee-cap
+// was set is replaced with a fee cap of at least the minimum.
+func TestMinFeeCapAtReplacement(t *testing.T) {
+	t.Parallel()
+
+	const minFeeCap = 1_000_000
+	c := &capChain{}
+	c.setBaseFee(1000)
+	store := mock.NewStateStore()
+	txHash, err := newCapService(t, c, store).Send(context.Background(), defaultRequest(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := newCapService(t, c, store, transaction.WithFeeCapBounds(minFeeCap, 0))
+	if _, err := svc.ReplaceTransaction(context.Background(), txHash, nil); err != nil {
+		t.Fatal(err)
+	}
+	wantFees(t, "replacement", c.last(t), minFeeCap, 4)
 }

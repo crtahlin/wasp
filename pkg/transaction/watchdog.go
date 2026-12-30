@@ -41,6 +41,11 @@ const BlockedReasonFeeRaiseLimit = "fee raise limit reached"
 
 var errFeeRaiseLimit = errors.New(BlockedReasonFeeRaiseLimit)
 
+// errAboveMaxFeeCap: the price a replacement needs is above
+// transaction-max-fee-cap; the entry waits for the base fee to fall
+// (#936).
+var errAboveMaxFeeCap = errors.New("price above transaction-max-fee-cap")
+
 // Pending-transaction states, as GET /transactions shows them.
 const (
 	StatePending            = "pending"
@@ -71,6 +76,10 @@ type watchdogState struct {
 	overdueLogged map[common.Hash]time.Time
 	blockedLogged map[common.Hash]time.Time
 	resent        map[common.Hash]bool
+	// waiting holds the nonces priced out above transaction-max-fee-cap,
+	// one episode each, by nonce because a replacement changes the hash
+	// (#936).
+	waiting map[uint64]bool
 }
 
 func newWatchdogState() watchdogState {
@@ -78,6 +87,41 @@ func newWatchdogState() watchdogState {
 		overdueLogged: make(map[common.Hash]time.Time),
 		blockedLogged: make(map[common.Hash]time.Time),
 		resent:        make(map[common.Hash]bool),
+		waiting:       make(map[uint64]bool),
+	}
+}
+
+// startWaiting records nonce as waiting and reports whether its episode is
+// new.
+func (w *watchdogState) startWaiting(nonce uint64) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.waiting[nonce] {
+		return false
+	}
+	w.waiting[nonce] = true
+	return true
+}
+
+// stopWaiting ends nonce's episode and reports whether it had one.
+func (w *watchdogState) stopWaiting(nonce uint64) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !w.waiting[nonce] {
+		return false
+	}
+	delete(w.waiting, nonce)
+	return true
+}
+
+// forgetWaitingBelow ends the episodes of the nonces the chain used.
+func (w *watchdogState) forgetWaitingBelow(chainNonce uint64) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for n := range w.waiting {
+		if n < chainNonce {
+			delete(w.waiting, n)
+		}
 	}
 }
 
@@ -154,6 +198,7 @@ func (t *transactionService) checkPending(ctx context.Context) {
 		return
 	}
 	t.pruneResetTransfers(chainNonce)
+	t.watchdog.forgetWaitingBelow(chainNonce)
 	entries, err := t.pendingEntries()
 	if err != nil {
 		t.logger.Debug("watchdog: pending transactions unavailable", "error", err)
@@ -287,6 +332,10 @@ func (t *transactionService) resendOverdue(ctx context.Context, e pendingEntry, 
 			"age_blocks", int64(age/t.blockTime()), "gas_fee_cap", e.stored.GasFeeCap,
 			"gas_tip_cap", e.stored.GasTipCap, "base_fee", baseFee, "answers", answerSummary(answers))
 	}
+	if baseFee != nil && !belowBaseFee && t.watchdog.stopWaiting(e.stored.Nonce) {
+		t.logger.Info("the base fee fell below the fee cap of a pending transaction that waited above transaction-max-fee-cap",
+			"tx", e.hash, "nonce", e.stored.Nonce, "gas_fee_cap", e.stored.GasFeeCap, "base_fee", baseFee)
+	}
 
 	// the storage incentives replace their own commits, reveals and
 	// claims (#793, #796)
@@ -327,14 +376,30 @@ func answerSummary(answers []SendAnswer) string {
 // raiseFee replaces an entry with raised fees. The fee cap is limited to
 // the larger of maxFeeRaise times its original's fee cap and the price at
 // the latest base fee, so a rise of the base fee never blocks it (#936);
-// past the limit, the entry is blocked.
+// past the limit, the entry is blocked. With transaction-max-fee-cap set,
+// the limit is never above it, and an entry priced out by the base fee
+// above it is replaced at most up to it and waits, never blocked.
 func (t *transactionService) raiseFee(ctx context.Context, e pendingEntry, reason string, baseFee *big.Int) {
 	_, orig, err := t.original(e.hash)
 	if err != nil || orig.GasFeeCap == nil {
 		return
 	}
-	r, err := t.replaceWithin(ctx, e.hash, orig.GasFeeCap)
+	r, err := t.replaceWithin(ctx, e.hash, orig.GasFeeCap, reason == "below_base_fee")
 	switch {
+	case errors.Is(err, errAboveMaxFeeCap):
+		if r.hash != (common.Hash{}) {
+			t.metrics.Replacements.WithLabelValues(reason).Inc()
+			t.logReplaced(e, r, reason, baseFee)
+		}
+		if t.watchdog.startWaiting(e.stored.Nonce) {
+			feeCap := e.stored.GasFeeCap
+			if r.hash != (common.Hash{}) {
+				feeCap = r.feeCap
+			}
+			t.logger.Warning("pending transaction priced out above transaction-max-fee-cap; waiting for the base fee to fall below its fee cap",
+				"tx", e.hash, "nonce", e.stored.Nonce, "gas_fee_cap", feeCap, "max_fee_cap", t.maxFeeCap, "base_fee", baseFee)
+		}
+		return
 	case errors.Is(err, errFeeRaiseLimit):
 		t.markBlocked(e, BlockedReasonFeeRaiseLimit)
 		return
@@ -361,11 +426,16 @@ type replaced struct {
 // replaceWithin signs a replacement of txHash with the same recipient,
 // value, data and gas limit at the same nonce, priced by priceReplacement
 // without a fixed gas price. Its fee cap is limited to the larger of
-// maxFeeRaise times origFeeCap and the price at the latest base fee; above
-// the limit it returns errFeeRaiseLimit. The replacement is stored, with
-// Replaces set, under t.lock before it is sent; it is sent to every
-// endpoint outside the lock.
-func (t *transactionService) replaceWithin(ctx context.Context, txHash common.Hash, origFeeCap *big.Int) (replaced, error) {
+// maxFeeRaise times origFeeCap and the price at the latest base fee, and
+// to transaction-max-fee-cap when set; above the limit it returns
+// errFeeRaiseLimit. For an entry priced out by the base fee
+// (belowBaseFee) with transaction-max-fee-cap set, a price above the
+// maximum is signed at the maximum when that still raises the fee cap and
+// the tip by ReplacementBumpPercent, and errAboveMaxFeeCap is returned,
+// with or without a replacement. The replacement is stored, with Replaces
+// set, under t.lock before it is sent; it is sent to every endpoint
+// outside the lock.
+func (t *transactionService) replaceWithin(ctx context.Context, txHash common.Hash, origFeeCap *big.Int, belowBaseFee bool) (replaced, error) {
 	t.lock.Lock()
 	stored, err := t.StoredTransaction(txHash)
 	if err != nil {
@@ -378,10 +448,28 @@ func (t *transactionService) replaceWithin(ctx context.Context, txHash common.Ha
 		return replaced{}, err
 	}
 	gasFeeCap, gasTipCap := price.feeCap, price.tipCap
+	var aboveMax error
 	limit := bigMax(new(big.Int).Mul(origFeeCap, big.NewInt(maxFeeRaise)), price.atBaseFee)
-	if gasFeeCap.Cmp(limit) > 0 {
-		t.lock.Unlock()
-		return replaced{}, errFeeRaiseLimit
+	if t.maxFeeCap != nil && gasFeeCap.Cmp(t.maxFeeCap) > 0 && belowBaseFee {
+		// wait for the base fee to fall; replace once up to the maximum
+		// when that is still a valid replacement
+		aboveMax = errAboveMaxFeeCap
+		if t.maxFeeCap.Cmp(bumped(stored.GasFeeCap)) < 0 || t.maxFeeCap.Cmp(bumped(stored.GasTipCap)) < 0 {
+			t.lock.Unlock()
+			return replaced{}, aboveMax
+		}
+		gasFeeCap = new(big.Int).Set(t.maxFeeCap)
+		if gasTipCap.Cmp(gasFeeCap) > 0 {
+			gasTipCap = new(big.Int).Set(gasFeeCap)
+		}
+	} else {
+		if t.maxFeeCap != nil && limit.Cmp(t.maxFeeCap) > 0 {
+			limit = new(big.Int).Set(t.maxFeeCap)
+		}
+		if gasFeeCap.Cmp(limit) > 0 {
+			t.lock.Unlock()
+			return replaced{}, errFeeRaiseLimit
+		}
 	}
 	signedTx, err := t.signer.SignTx(types.NewTx(&types.DynamicFeeTx{
 		Nonce:     stored.Nonce,
@@ -414,7 +502,7 @@ func (t *transactionService) replaceWithin(ctx context.Context, txHash common.Ha
 	newHash := signedTx.Hash()
 	t.waitForPendingTx(newHash)
 	t.broadcast(ctx, signedTx)
-	return replaced{hash: newHash, feeCap: gasFeeCap, tipCap: gasTipCap}, nil
+	return replaced{hash: newHash, feeCap: gasFeeCap, tipCap: gasTipCap}, aboveMax
 }
 
 // markBlocked marks an entry blocked with the endpoint's answer.
