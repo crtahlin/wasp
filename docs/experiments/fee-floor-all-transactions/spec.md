@@ -703,4 +703,29 @@ receive one more replacement per priced-out transaction.
   the costs above, next to `minimum-gas-tip-cap`.
 - The flag help text in `cmd/bee/cmd/cmd.go` states the same costs.
 
+## Changes after review
+
+Made during implementation, after review round 1 of
+[#1091](https://github.com/crtahlin/wasp/pull/1091). Points 2 and 3 are
+deviations from the merged design above.
+
+1. **The raise limit includes the minimum fee cap.** Part 3's price at the
+   latest base fee is raised to `transaction-min-fee-cap` too. Without
+   this, a transaction sent before the minimum was set, and priced out by
+   the base fee, was marked blocked instead of replaced at the minimum (a
+   bug, not a change of design).
+2. **Cancellations that protect a reveal are not limited by
+   `transaction-max-fee-cap`.** Part 5 exempted only lottery transactions.
+   A cancellation with `CancelReasonReveal` frees the nonce a reveal waits
+   behind, so limiting it can make the reveal miss its phase, and a missed
+   reveal freezes the stake for days: the same reason the lottery is
+   exempt. The cancellation of a lottery transaction whose phase is over
+   (`CancelReasonLate`) is still limited, because no reveal waits on it.
+3. **The lottery exemption uses the rule of `IsLotteryTransaction`**: sent
+   to a listed lottery contract, marked `SelfReplacing`, or described as a
+   commit, reveal or claim. Part 5 named only `SelfReplacing`. A lottery
+   transaction stored by an older build carries no such mark and can be
+   pending across the upgrade; with the mark alone it would have been
+   limited.
+
 Generated with help of AI.

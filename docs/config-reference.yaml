@@ -511,16 +511,24 @@
 ## 800000 gas), and a transfer of nearly the whole native balance fails sooner.
 ## Lowering it, or 0, leaves a transaction includable only while the base fee
 ## stays below four times the base fee at signing plus the tip; after a larger
-## rise it waits 12 to 18 blocks for the pending-transaction watchdog, and
-## every later transaction of the node, lottery commits included, waits with
-## it. It costs other nodes nothing. Must not be above transaction-max-fee-cap.
+## rise a non-lottery transaction waits 12 to 18 blocks for the
+## pending-transaction watchdog, and every later transaction of the node,
+## lottery commits included, waits with it; a lottery transaction waits for
+## the storage incentives' own replacement within its phase, as the watchdog
+## never replaces one. It costs other nodes nothing. Must not be above transaction-max-fee-cap.
 ## An older wasp release refuses to start with this key set.
 # transaction-min-fee-cap: 0
 
 ## highest fee cap, in wei, the node gives a transaction through its base-fee
 ## floor and the pending-transaction watchdog's replacements; 0 means no
 ## absolute bound. It never limits the storage lottery's commits, reveals and
-## claims, or a transaction sent with a Gas-Price header. When the base fee
+## claims (also those stored by an older build), or cancellations that protect
+## a reveal, because a missed reveal freezes the stake, nor the first send of
+## a transaction with a Gas-Price header. It does limit every other
+## transaction, late cancellations of a lottery transaction whose phase is
+## over included, and the watchdog's replacement of a transaction first sent
+## with a Gas-Price header, which is priced without that gas price. When the
+## base fee
 ## rises above it, the watchdog replaces a transaction at most up to it, keeps
 ## it pending and sends it again at each check, never marks it blocked, and
 ## logs once that it waits for the base fee to fall below its fee cap. Raising

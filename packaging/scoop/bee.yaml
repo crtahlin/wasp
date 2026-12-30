@@ -335,9 +335,11 @@ password-file: "./password"
 ## transaction-max-fee-cap. See docs/config-reference.yaml for the costs
 # transaction-min-fee-cap: 0
 ## highest fee cap in wei the base-fee floor and the watchdog's replacements
-## give a transaction, never for lottery transactions; 0 means no bound. Above
-## it the transaction waits for the base fee to fall instead of being blocked.
-## See docs/config-reference.yaml for the costs
+## give a transaction; 0 means no bound. Never for lottery transactions or
+## cancellations that protect a reveal; it does limit late cancellations and
+## the watchdog's replacement of a transaction first sent with a Gas-Price
+## header. Above it the transaction waits for the base fee to fall instead of
+## being blocked. See docs/config-reference.yaml for the costs
 # transaction-max-fee-cap: 0
 ## a one-time start action, not a tuning value (default false): delete the
 ## transaction nonce floor at start, log the deleted value, and seed the
