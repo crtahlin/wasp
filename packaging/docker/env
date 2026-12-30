@@ -145,6 +145,10 @@
 # BEE_TRANSACTION_FEE_PRIORITY_MIN=low
 ## maximum Fee-Priority header on API requests (low, market, aggressive); does not apply to redistribution (default aggressive)
 # BEE_TRANSACTION_FEE_PRIORITY_MAX=aggressive
+## lowest fee cap in wei of every transaction the node prices itself, lottery transactions included; 0 turns it off (default 0)
+# BEE_TRANSACTION_MIN_FEE_CAP=0
+## highest fee cap in wei the base-fee floor and the watchdog's replacements give a transaction, never lottery ones; 0 means no bound (default 0)
+# BEE_TRANSACTION_MAX_FEE_CAP=0
 ## enable tracing (default false)
 # BEE_TRACING_ENABLE=false
 ## endpoint to send tracing data (default 127.0.0.1:6831)
