@@ -3,7 +3,7 @@ version: "3"
 services:
   bee-1:
     # wasp's image, pinned to a release: there is no stable tag (issue #1053)
-    image: ghcr.io/crtahlin/wasp:0.1.5
+    image: ghcr.io/crtahlin/wasp:0.1.6-rc.4
     restart: unless-stopped
     # Docker's default kills the container 10 s after SIGTERM. A stop waits
     # for a pending storage-lottery reveal, up to 415 s at 5 s blocks, and a
