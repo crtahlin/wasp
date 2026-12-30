@@ -22,8 +22,9 @@ import (
 )
 
 // A request with MinBaseFeeMultiple is signed with a fee cap of at least
-// that many times the latest base fee plus the tip; a request without it,
-// or with a fixed gas price, keeps the suggested cap (#793 test 5).
+// that many times the latest base fee plus the tip; a request without it
+// gets DefaultBaseFeeMultiple (#936); with a fixed gas price the suggested
+// cap is kept (#793 test 5).
 func TestSendMinBaseFeeMultiple(t *testing.T) {
 	t.Parallel()
 
@@ -36,7 +37,7 @@ func TestSendMinBaseFeeMultiple(t *testing.T) {
 		gasPrice *big.Int
 		wantCap  *big.Int
 	}{
-		{"none", 0, nil, suggestedCap},
+		{"none", 0, nil, big.NewInt(transaction.DefaultBaseFeeMultiple*base + tip)},
 		{"four", 4, nil, big.NewInt(4*base + tip)},
 		{"below the suggestion", 1, nil, suggestedCap},
 		{"fixed gas price", 4, big.NewInt(5000), big.NewInt(5000)},

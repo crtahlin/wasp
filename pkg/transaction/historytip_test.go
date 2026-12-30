@@ -189,8 +189,9 @@ func atLeastPercent(t *testing.T, what string, got, base *big.Int, percent int64
 }
 
 // A lottery request is sent with the history tip, the median 10th-percentile
-// tip plus 10 %, when the endpoint suggests 1 wei; a request without
-// TipFromHistory keeps the suggestion (#796 and #846, test 1).
+// tip plus 10 %, when the endpoint suggests 1 wei; so is a request without
+// TipFromHistory and without a fixed gas price, which gets it by default
+// (#796 and #846, test 1; #936).
 func TestTipFromHistoryAtFirstSend(t *testing.T) {
 	t.Parallel()
 
@@ -212,8 +213,8 @@ func TestTipFromHistoryAtFirstSend(t *testing.T) {
 	if _, err := svc.Send(context.Background(), historyRequest(false), 0); err != nil {
 		t.Fatal(err)
 	}
-	if tip := c.last(t).GasTipCap(); tip.Cmp(big.NewInt(1)) != 0 {
-		t.Fatalf("tip of a request without TipFromHistory %s, want the suggested 1 wei", tip)
+	if tip := c.last(t).GasTipCap(); tip.Cmp(big.NewInt(2_200_000)) < 0 {
+		t.Fatalf("tip of a request without TipFromHistory %s, want the history tip by default, at least 2200000", tip)
 	}
 }
 
