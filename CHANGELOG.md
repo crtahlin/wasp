@@ -4,6 +4,65 @@ Changes this fork makes to upstream Bee. Upstream's own changes are absorbed as
 single `chore(upstream)` entries — see `.upstream-base` for the release this
 build derives from, and upstream's release notes for what it contains.
 
+## [0.1.6-rc.4](https://github.com/crtahlin/wasp/releases/tag/v0.1.6-rc.4) - 2026-12-30
+
+### Bug fixes
+- drop pending transactions above a gap at a nonce floor reset ([#1014](https://github.com/crtahlin/wasp/pull/1014))
+- warn, do not refuse, on a different staking oracle ([#1044](https://github.com/crtahlin/wasp/pull/1044))
+- give a stop 600 s and say what a long stop waits on ([#1055](https://github.com/crtahlin/wasp/pull/1055))
+- send the reveal at the last commit block ([#1062](https://github.com/crtahlin/wasp/pull/1062))
+- keep wasp-only labels out of the status snapshot ([#1077](https://github.com/crtahlin/wasp/pull/1077))
+- commit cache and upload chunk puts without a wal sync ([#1073](https://github.com/crtahlin/wasp/pull/1073))
+
+### CI
+- decide on code changes before asking for a macOS runner ([#1051](https://github.com/crtahlin/wasp/pull/1051))
+
+### Documentation
+- ledger row for #985 ([#1016](https://github.com/crtahlin/wasp/pull/1016))
+- name the merge of #922 in the playbook ([#1018](https://github.com/crtahlin/wasp/pull/1018))
+- anchor probe runs 2 and 3 for #933 ([#1019](https://github.com/crtahlin/wasp/pull/1019))
+- spec for a funds check from the gas the node used ([#1021](https://github.com/crtahlin/wasp/pull/1021))
+- spec for an API showing the chain the node is on ([#1023](https://github.com/crtahlin/wasp/pull/1023))
+- spec for staking, postage and round-length switches ([#1022](https://github.com/crtahlin/wasp/pull/1022))
+- ledger rows for #916, #1026 and #910 ([#1036](https://github.com/crtahlin/wasp/pull/1036))
+- ledger row for #1025 and spec corrections for #914 ([#1037](https://github.com/crtahlin/wasp/pull/1037))
+- swap and postage gas on Sepolia after Glamsterdam ([#1039](https://github.com/crtahlin/wasp/pull/1039))
+- staking oracle rule and harness names for #914 ([#1043](https://github.com/crtahlin/wasp/pull/1043))
+- ledger rows for #1028 and #1042, compare with Bee v2.8.5 ([#1045](https://github.com/crtahlin/wasp/pull/1045))
+- contract set switch measurements on the local chain ([#1050](https://github.com/crtahlin/wasp/pull/1050))
+- spec for stop timeouts and kills during a stop ([#1054](https://github.com/crtahlin/wasp/pull/1054))
+- measure index loss after SIGKILL and spec a fix ([#1052](https://github.com/crtahlin/wasp/pull/1052))
+- spec for landing the reveal in the first block ([#1061](https://github.com/crtahlin/wasp/pull/1061))
+- ledger row for #1060 ([#1063](https://github.com/crtahlin/wasp/pull/1063))
+- one worktree per session, never open a credentials file ([#1064](https://github.com/crtahlin/wasp/pull/1064))
+- name the v2.8.5 sync merge commit ([#1068](https://github.com/crtahlin/wasp/pull/1068))
+- spec for reporting the Bee version on the wire ([#1069](https://github.com/crtahlin/wasp/pull/1069))
+- ledger row for #1058 ([#1071](https://github.com/crtahlin/wasp/pull/1071))
+- selective sync for the index store after the bench gate ([#1072](https://github.com/crtahlin/wasp/pull/1072))
+- first fleet results for #1060 ([#1074](https://github.com/crtahlin/wasp/pull/1074))
+- spec for keeping wasp labels out of status ([#1076](https://github.com/crtahlin/wasp/pull/1076))
+- ledger row for #1075 ([#1079](https://github.com/crtahlin/wasp/pull/1079))
+- ledger row for #1053 ([#1081](https://github.com/crtahlin/wasp/pull/1081))
+- remaining v2.8.5 sync gate conditions ([#1083](https://github.com/crtahlin/wasp/pull/1083))
+- ledger row for #1046 and the operator page after its fix ([#1085](https://github.com/crtahlin/wasp/pull/1085))
+
+### Features
+- add GET /chain, which shows the chain the node is on ([#1031](https://github.com/crtahlin/wasp/pull/1031))
+- round schedule with a round length per contract version ([#1034](https://github.com/crtahlin/wasp/pull/1034))
+- funds check from the gas the node used ([#1035](https://github.com/crtahlin/wasp/pull/1035))
+- switch the staking contract with the contract version ([#1033](https://github.com/crtahlin/wasp/pull/1033))
+- report the Bee release on the wire, not wasp ([#1070](https://github.com/crtahlin/wasp/pull/1070))
+
+### Miscellaneous
+- mine per transaction in setup, settings from run.json ([#1017](https://github.com/crtahlin/wasp/pull/1017))
+- second contract set for the switch measurements ([#1041](https://github.com/crtahlin/wasp/pull/1041))
+
+### Other
+- sync bee v2.8.5
+
+### Upstream
+- sync bee v2.8.5 ([#1065](https://github.com/crtahlin/wasp/pull/1065))
+
 ## [0.1.6-rc.3](https://github.com/crtahlin/wasp/releases/tag/v0.1.6-rc.3) - 2026-12-18
 
 ### Bug fixes
