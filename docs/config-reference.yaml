@@ -502,9 +502,13 @@
 # transaction-fee-priority-min: "low"
 # transaction-fee-priority-max: "aggressive"
 
-## lowest fee cap, in wei, of every transaction the node prices itself, the
-## storage lottery's included; 0 turns it off. It does not apply to a
-## transaction sent with a Gas-Price header. The fee cap is a ceiling: the fee
+## lowest fee cap, in wei, of every transaction the node sends through its
+## base-fee floor, the storage lottery's included, and of their replacements;
+## 0 turns it off. It does not apply to a transaction sent with a Gas-Price
+## header, to cancellations (DELETE /transactions/{hash}, the cancellation
+## that protects a reveal, the late cancellation of a lottery transaction) or
+## their watchdog replacements, or to the transfers of
+## transaction-reset-nonce-floor. The fee cap is a ceiling: the fee
 ## paid stays the base fee plus the tip, so raising it costs no fee, only a
 ## higher balance the endpoint requires before it accepts a transaction (gas
 ## limit x fee cap + value; at 100000000 wei, 0.1 gwei, about 0.00008 xDAI for

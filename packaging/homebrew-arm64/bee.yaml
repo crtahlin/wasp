@@ -329,8 +329,10 @@ password-file: "/opt/homebrew/var/lib/swarm-bee/password"
 # transaction-fee-priority-min: low
 ## maximum Fee-Priority header on API requests (low, market, aggressive); does not apply to redistribution
 # transaction-fee-priority-max: aggressive
-## lowest fee cap in wei of every transaction the node prices itself, lottery
-## transactions included; 0 turns it off. Costs no fee, only a higher balance
+## lowest fee cap in wei of every transaction sent through the base-fee floor,
+## lottery transactions included, and of their replacements; not of
+## cancellations or the transaction-reset-nonce-floor transfers; 0 turns it
+## off. Costs no fee, only a higher balance
 ## the endpoint requires (gas limit x fee cap + value). Must not be above
 ## transaction-max-fee-cap. See docs/config-reference.yaml for the costs
 # transaction-min-fee-cap: 0

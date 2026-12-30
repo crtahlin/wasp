@@ -394,7 +394,9 @@ The watchdog with a maximum set, for an overdue entry that is not
 3. **N above the maximum, and the reason is `below_base_fee`**:
    - if the maximum is at least the stored cap plus 12 % (and the tip can be
      raised by 12 % within it), it replaces once with a fee cap equal to the
-     maximum, the tip raised by 12 % but never above the maximum;
+     maximum and the priced tip (the history tip or the suggestion, at least
+     the stored tip plus 12 %), lowered to the maximum when it is above it
+     (corrected after review, see "Changes after review");
    - otherwise it signs nothing;
    - in both cases the entry is **not** marked blocked. It stays pending, and
      the watchdog keeps sending its newest bytes to every endpoint at each
@@ -727,5 +729,11 @@ deviations from the merged design above.
    transaction stored by an older build carries no such mark and can be
    pending across the upgrade; with the mark alone it would have been
    limited.
+4. **The tip of a replacement at the maximum** (Part 5, step 3) is the
+   priced tip, the history tip or the suggestion, at least the stored tip
+   plus 12 %, lowered to the maximum when it is above it. The text said
+   "the tip raised by 12 % but never above the maximum", which describes
+   only the lowest value the priced tip can take. Wording only; the code
+   did this from the start.
 
 Generated with help of AI.
