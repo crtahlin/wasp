@@ -329,6 +329,20 @@ password-file: "/opt/homebrew/var/lib/swarm-bee/password"
 # transaction-fee-priority-min: low
 ## maximum Fee-Priority header on API requests (low, market, aggressive); does not apply to redistribution
 # transaction-fee-priority-max: aggressive
+## lowest fee cap in wei of every transaction sent through the base-fee floor,
+## lottery transactions included, and of their replacements; not of
+## cancellations or the transaction-reset-nonce-floor transfers; 0 turns it
+## off. Costs no fee, only a higher balance
+## the endpoint requires (gas limit x fee cap + value). Must not be above
+## transaction-max-fee-cap. See docs/config-reference.yaml for the costs
+# transaction-min-fee-cap: 0
+## highest fee cap in wei the base-fee floor and the watchdog's replacements
+## give a transaction; 0 means no bound. Never for lottery transactions or
+## cancellations that protect a reveal; it does limit late cancellations and
+## the watchdog's replacement of a transaction first sent with a Gas-Price
+## header. Above it the transaction waits for the base fee to fall instead of
+## being blocked. See docs/config-reference.yaml for the costs
+# transaction-max-fee-cap: 0
 ## a one-time start action, not a tuning value (default false): delete the
 ## transaction nonce floor at start, log the deleted value, and seed the
 ## floor again from the active endpoint's chain nonce.

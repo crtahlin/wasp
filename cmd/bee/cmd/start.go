@@ -439,6 +439,8 @@ func buildBeeNode(ctx context.Context, c *command, cmd *cobra.Command, logger lo
 		TracingServiceName:              c.config.GetString(configKeyTracingServiceName),
 		TrxDebugMode:                    c.config.GetBool(optionNameTransactionDebugMode),
 		TransactionResetNonceFloor:      c.config.GetBool(optionNameTransactionResetNonceFloor),
+		TransactionMinFeeCap:            c.config.GetUint64(optionNameTransactionMinFeeCap),
+		TransactionMaxFeeCap:            c.config.GetUint64(optionNameTransactionMaxFeeCap),
 		WarmupTime:                      c.config.GetDuration(optionWarmUpTime),
 		WelcomeMessage:                  c.config.GetString(optionWelcomeMessage),
 		SamplerReadConcurrency:          c.config.GetInt(optionNameSamplerReadConcurrency),

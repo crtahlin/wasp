@@ -31,6 +31,9 @@ import (
 
 const capTestTip = 3
 
+// capTestPriorityTip is the tip capChain gives a fee priority.
+const capTestPriorityTip = 77
+
 // capChain is a backend whose base fee the test changes. It suggests a
 // fee cap of twice the base fee plus a tip of 3 wei, as the wrapped
 // backend does, answers the fee history the test sets, and records every
@@ -81,7 +84,7 @@ func (c *capChain) sends() int {
 	return c.sent
 }
 
-func newCapService(t *testing.T, c *capChain, store storage.StateStorer) transaction.Service {
+func newCapService(t *testing.T, c *capChain, store storage.StateStorer, opts ...transaction.Option) transaction.Service {
 	t.Helper()
 	svc, err := transaction.NewService(log.Noop, common.HexToAddress("0xddff"),
 		backendmock.New(
@@ -104,6 +107,11 @@ func newCapService(t *testing.T, c *capChain, store storage.StateStorer) transac
 				c.mu.Lock()
 				defer c.mu.Unlock()
 				return big.NewInt(2*c.baseFee + capTestTip), big.NewInt(capTestTip), nil
+			}),
+			backendmock.WithSuggestFeeHistoryFunc(func(context.Context, int) (*big.Int, *big.Int, error) {
+				c.mu.Lock()
+				defer c.mu.Unlock()
+				return big.NewInt(2*c.baseFee + capTestPriorityTip), big.NewInt(capTestPriorityTip), nil
 			}),
 			backendmock.WithFeeHistoryFunc(func(context.Context, uint64, *big.Int, []float64) (*ethereum.FeeHistory, error) {
 				c.mu.Lock()
@@ -138,6 +146,7 @@ func newCapService(t *testing.T, c *capChain, store storage.StateStorer) transac
 			return nil, nil, nil
 		})),
 		0,
+		opts...,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -326,20 +335,22 @@ func TestReplacementOfATransactionFromAnOlderBuild(t *testing.T) {
 	wantFees(t, "replacement", c.last(t), 4484, 4)
 }
 
-// Test 6 (guard): a transaction without a multiple is replaced at the
-// larger of the suggestion and the stored cap plus 12 %, as today.
+// Test 6: a request without a multiple gets DefaultBaseFeeMultiple at the
+// first send (#936), and its replacement keeps it. A stored transaction
+// without a multiple, from an older build, is still replaced as before
+// (test 5).
 func TestReplacementWithoutAMultiple(t *testing.T) {
 	t.Parallel()
 
 	c := &capChain{}
 	svc := newCapService(t, c, mock.NewStateStore())
-	original := sendAt(t, c, svc, capRequest(0, false), 2*1000+capTestTip)
+	original := sendAt(t, c, svc, capRequest(0, false), transaction.DefaultBaseFeeMultiple*1000+capTestTip)
 
 	c.setBaseFee(2000)
 	if _, err := svc.ReplaceTransaction(context.Background(), original, nil); err != nil {
 		t.Fatal(err)
 	}
-	wantFees(t, "replacement", c.last(t), 2*2000+capTestTip, 4)
+	wantFees(t, "replacement", c.last(t), transaction.DefaultBaseFeeMultiple*2000+4, 4)
 }
 
 // Test 7 (guard): with a fixed gas price the multiple is not applied.
@@ -379,15 +390,27 @@ func TestReplacementWithoutABaseFee(t *testing.T) {
 	}
 }
 
-// Test 9: the multiple is stored at the first send, and 0 without one.
+// Test 9: the multiple is stored at the first send; without one,
+// DefaultBaseFeeMultiple (#936), and 0 with a fixed gas price.
 func TestMultipleIsStoredAtTheFirstSend(t *testing.T) {
 	t.Parallel()
 
-	for _, multiple := range []uint64{4, 0} {
+	for _, tc := range []struct {
+		multiple uint64
+		gasPrice *big.Int
+		want     uint64
+	}{
+		{4, nil, 4},
+		{6, nil, 6},
+		{0, nil, transaction.DefaultBaseFeeMultiple},
+		{0, big.NewInt(5000), 0},
+	} {
 		c := &capChain{}
 		c.setBaseFee(1000)
 		svc := newCapService(t, c, mock.NewStateStore())
-		txHash, err := svc.SendWithHook(context.Background(), capRequest(multiple, false), 0, nil)
+		request := capRequest(tc.multiple, false)
+		request.GasPrice = tc.gasPrice
+		txHash, err := svc.SendWithHook(context.Background(), request, 0, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -395,8 +418,8 @@ func TestMultipleIsStoredAtTheFirstSend(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if stored.MinBaseFeeMultiple != multiple {
-			t.Fatalf("stored multiple %d, want %d", stored.MinBaseFeeMultiple, multiple)
+		if stored.MinBaseFeeMultiple != tc.want {
+			t.Fatalf("multiple %d, gas price %v: stored multiple %d, want %d", tc.multiple, tc.gasPrice, stored.MinBaseFeeMultiple, tc.want)
 		}
 	}
 }

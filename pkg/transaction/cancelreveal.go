@@ -36,22 +36,38 @@ func (t *transactionService) IsLotteryTransaction(txHash common.Hash) bool {
 	if err != nil {
 		return true
 	}
-	if addrs := t.lotteryContracts.Load(); addrs != nil && stored.To != nil {
+	return t.isLottery(stored.To, stored.SelfReplacing, stored.Description)
+}
+
+// isLottery is IsLotteryTransaction's rule for a transaction to to, with
+// its SelfReplacing mark and description.
+func (t *transactionService) isLottery(to *common.Address, selfReplacing bool, description string) bool {
+	if addrs := t.lotteryContracts.Load(); addrs != nil && to != nil {
 		for _, addr := range *addrs {
-			if *stored.To == addr {
+			if *to == addr {
 				return true
 			}
 		}
 	}
-	if stored.SelfReplacing {
+	if selfReplacing {
 		return true
 	}
 	for _, d := range lotteryDescriptions {
-		if strings.HasPrefix(stored.Description, d) {
+		if strings.HasPrefix(description, d) {
 			return true
 		}
 	}
 	return false
+}
+
+// exemptFromMaxFeeCap reports whether transaction-max-fee-cap leaves a
+// stored transaction unlimited: a lottery transaction (isLottery, so also
+// one stored by an older build without the SelfReplacing mark) and a
+// cancellation that protects a reveal, because a missed reveal freezes the
+// stake for days, which costs far more than any fee (#936). A late
+// cancellation (CancelReasonLate), whose phase is over, is limited.
+func (t *transactionService) exemptFromMaxFeeCap(stored *StoredTransaction) bool {
+	return stored.CancelReason == CancelReasonReveal || t.isLottery(stored.To, stored.SelfReplacing, stored.Description)
 }
 
 // CancelForRevealGas is the gas limit of a cancellation that protects a

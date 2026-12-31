@@ -70,6 +70,12 @@ func (b *logBuffer) Write(p []byte) (int, error) {
 	return b.buf.Write(p)
 }
 
+func (b *logBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
 func (b *logBuffer) count(s string) int {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -129,6 +135,8 @@ type harnessConfig struct {
 	backend func(*backendsimulation.Chain) transaction.Backend
 	// store, when set, wraps the harness's state store.
 	store func(storage.StateStorer) storage.StateStorer
+	// opts are added to the service's options.
+	opts []transaction.Option
 }
 
 func newHarness(t *testing.T, cfg harnessConfig) *harness {
@@ -150,6 +158,7 @@ func newHarness(t *testing.T, cfg harnessConfig) *harness {
 		sender: sender,
 		clock:  newTestClock(),
 		logs:   &logBuffer{},
+		opts:   cfg.opts,
 	}
 	h.logger = log.NewLogger(t.Name(), log.WithSink(h.logs), log.WithVerbosity(log.VerbosityAll)).Build()
 	if cfg.store != nil {
@@ -697,18 +706,21 @@ func (r *refusingBackend) SendTransaction(ctx context.Context, tx *types.Transac
 	return r.Backend.SendTransaction(ctx, tx)
 }
 
-func newRefusing(t *testing.T, err error) (*harness, *refusingBackend) {
+func newRefusing(t *testing.T, err error, opts ...transaction.Option) (*harness, *refusingBackend) {
 	t.Helper()
 	var r *refusingBackend
 	h := newHarness(t, harnessConfig{backend: func(c *backendsimulation.Chain) transaction.Backend {
 		r = &refusingBackend{Backend: c.Endpoint("only"), err: err}
 		return r
-	}})
+	}, opts: opts})
 	return h, r
 }
 
-// Test 11: a fee cap below the base fee is replaced, and the fee raise
-// stops at maxFeeRaise times the original's fee cap: the entry is blocked.
+// Test 11: a fee cap below the base fee is replaced, and a replacement
+// priced out again by a further rise is replaced again: the raise limit is
+// never below the price at the latest base fee, so a rise of the base fee
+// does not block the entry (#936). The limit for a run of underpriced
+// refusals is TestWatchdogFeeTooLowStillStopsAtTheLimit.
 func TestReplacementBelowTheBaseFeeAndTheRaiseLimit(t *testing.T) {
 	t.Parallel()
 
@@ -730,27 +742,33 @@ func TestReplacementBelowTheBaseFeeAndTheRaiseLimit(t *testing.T) {
 		t.Fatalf("replacements{below_base_fee} = %v, want 1", got)
 	}
 
-	h.chain.SetBaseFee(new(big.Int).Add(h.stored(first).GasFeeCap, big.NewInt(1)))
+	baseFee := new(big.Int).Add(h.stored(first).GasFeeCap, big.NewInt(1))
+	h.chain.SetBaseFee(baseFee)
 	h.clock.advanceBlocks(transaction.OverdueBlocks + 1)
 	h.check()
-	if h.replacementOf(first) != (common.Hash{}) {
-		t.Fatalf("a replacement above %d times the original fee cap was signed", transaction.MaxFeeRaise)
+	second := h.replacementOf(first)
+	if second == (common.Hash{}) {
+		state, _ := h.svc.PendingState(first)
+		t.Fatalf("a replacement priced out by a further rise was not replaced; state %+v", state)
 	}
-	state, err := h.svc.PendingState(first)
+	if limit := new(big.Int).Mul(orig.GasFeeCap, big.NewInt(transaction.MaxFeeRaise)); h.stored(second).GasFeeCap.Cmp(limit) <= 0 {
+		t.Fatalf("second replacement fee cap %s, want above %d times the original's, %s", h.stored(second).GasFeeCap, transaction.MaxFeeRaise, limit)
+	}
+	if want := floorOf(transaction.DefaultBaseFeeMultiple, baseFee, h.stored(second).GasTipCap); h.stored(second).GasFeeCap.Cmp(want) < 0 {
+		t.Fatalf("second replacement fee cap %s, want at least %s", h.stored(second).GasFeeCap, want)
+	}
+	state, err := h.svc.PendingState(second)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if state.State != transaction.StateBlocked || state.BlockedReason != transaction.BlockedReasonFeeRaiseLimit {
-		t.Fatalf("state %+v, want blocked with %q", state, transaction.BlockedReasonFeeRaiseLimit)
+	if state.State == transaction.StateBlocked {
+		t.Fatalf("state %+v, want not blocked", state)
 	}
-
-	h.clock.advanceBlocks(10 * transaction.OverdueBlocks)
-	h.check()
-	if got := metricValue(t, replacements.WithLabelValues("below_base_fee")); got != 1 {
-		t.Fatalf("replacements %v after the limit, want 1", got)
+	if got := metricValue(t, replacements.WithLabelValues("below_base_fee")); got != 2 {
+		t.Fatalf("replacements{below_base_fee} = %v, want 2", got)
 	}
-	if got := metricValue(t, blocked); got != 1 {
-		t.Fatalf("blocked nonces %v, want 1", got)
+	if got := metricValue(t, blocked); got != 0 {
+		t.Fatalf("blocked nonces %v, want 0", got)
 	}
 }
 

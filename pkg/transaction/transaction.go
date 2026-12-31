@@ -120,6 +120,13 @@ func (e *ReceiptTimeoutError) cause() error {
 	return ErrReceiptTimeout
 }
 
+// DefaultBaseFeeMultiple is the base-fee multiple of every transaction
+// whose request sets none and gives no gas price: its fee cap is at least
+// this many times the latest base fee plus the tip. It equals the
+// lottery's RevealBaseFeeMultiple (#793). The fee paid is still the base
+// fee plus the tip (#936).
+const DefaultBaseFeeMultiple = 4
+
 // ReplacementBumpPercent is how much a same-nonce replacement raises the
 // stored fee cap and tip at least; nodes accept a replacement only with
 // both raised by 10 % or more.
@@ -464,6 +471,11 @@ type transactionService struct {
 	gapWarned   bool
 	gapWarnedAt time.Time
 
+	// minFeeCap and maxFeeCap are transaction-min-fee-cap and
+	// transaction-max-fee-cap; nil when off (#936).
+	minFeeCap *big.Int
+	maxFeeCap *big.Int
+
 	// resetMu guards resetTransfers, the replacement transfers sent by
 	// transaction-reset-nonce-floor whose nonce the chain has not passed
 	// (#985).
@@ -482,6 +494,34 @@ func WithBlockTime(d time.Duration) Option {
 			t.blockTime = ObservedBlockTime(t.backend, d)
 		}
 	}
+}
+
+// WithFeeCapBounds sets transaction-min-fee-cap and
+// transaction-max-fee-cap, in wei; 0 turns each off. See
+// docs/experiments/fee-floor-all-transactions/spec.md, part 5. NewService
+// refuses a minimum above the maximum (ValidateFeeCapBounds).
+func WithFeeCapBounds(minFeeCap, maxFeeCap uint64) Option {
+	return func(t *transactionService) {
+		if minFeeCap > 0 {
+			t.minFeeCap = new(big.Int).SetUint64(minFeeCap)
+		}
+		if maxFeeCap > 0 {
+			t.maxFeeCap = new(big.Int).SetUint64(maxFeeCap)
+		}
+	}
+}
+
+// ErrFeeCapBounds is returned for a transaction-min-fee-cap above
+// transaction-max-fee-cap.
+var ErrFeeCapBounds = errors.New("transaction-min-fee-cap is above transaction-max-fee-cap")
+
+// ValidateFeeCapBounds returns ErrFeeCapBounds when both bounds are on and
+// the minimum is above the maximum.
+func ValidateFeeCapBounds(minFeeCap, maxFeeCap uint64) error {
+	if minFeeCap > 0 && maxFeeCap > 0 && minFeeCap > maxFeeCap {
+		return fmt.Errorf("%w: %d > %d wei", ErrFeeCapBounds, minFeeCap, maxFeeCap)
+	}
+	return nil
 }
 
 // DefaultBlockTime is the block time assumed without WithBlockTime: Gnosis
@@ -521,6 +561,10 @@ func NewService(logger log.Logger, overlayEthAddress common.Address, backend Bac
 	t.blockTime = ObservedBlockTime(backend, DefaultBlockTime)
 	for _, opt := range opts {
 		opt(t)
+	}
+	if t.minFeeCap != nil && t.maxFeeCap != nil && t.minFeeCap.Cmp(t.maxFeeCap) > 0 {
+		cancel()
+		return nil, ValidateFeeCapBounds(t.minFeeCap.Uint64(), t.maxFeeCap.Uint64())
 	}
 
 	if err = t.prepareFloor(t.ctx); err != nil {
@@ -572,6 +616,8 @@ func (t *transactionService) Send(ctx context.Context, request *TxRequest, boost
 // SendWithHook creates and signs a transaction based on the request, stores
 // it, calls beforeBroadcast and sends it.
 func (t *transactionService) SendWithHook(ctx context.Context, request *TxRequest, boostPercent int, beforeBroadcast BeforeBroadcastFunc) (txHash common.Hash, err error) {
+	request = defaultPricing(request)
+
 	t.lock.Lock()
 	defer t.lock.Unlock()
 
@@ -606,6 +652,24 @@ func (t *transactionService) SendWithHook(ctx context.Context, request *TxReques
 		// signing, as in prepareTransaction
 		minBaseFeeMultiple: request.MinBaseFeeMultiple,
 	}, beforeBroadcast)
+}
+
+// defaultPricing returns a copy of request with the pricing every
+// transaction gets unless its caller gives a gas price (#936): the
+// base-fee multiple DefaultBaseFeeMultiple when it sets none, and the
+// history tip when it sets no fee priority, whose tip is the operator's
+// choice. The caller's request is not changed.
+func defaultPricing(request *TxRequest) *TxRequest {
+	r := *request
+	if r.GasPrice == nil {
+		if r.MinBaseFeeMultiple == 0 {
+			r.MinBaseFeeMultiple = DefaultBaseFeeMultiple
+		}
+		if r.FeePriority == 0 {
+			r.TipFromHistory = true
+		}
+	}
+	return &r
 }
 
 // storeMeta is what storeTransaction keeps with a signed transaction
@@ -964,8 +1028,13 @@ func (t *transactionService) prepareTransaction(ctx context.Context, request *Tx
 		gasFeeCap = addToFeeCap(gasFeeCap, gasTipCap, request.MinTipCap)
 		gasTipCap = new(big.Int).Set(request.MinTipCap)
 	}
+	suggestedFeeCap := gasFeeCap
 	if request.GasPrice == nil && request.MinBaseFeeMultiple > 0 {
 		gasFeeCap = t.raiseFeeCap(ctx, gasFeeCap, gasTipCap, request.MinBaseFeeMultiple)
+		gasFeeCap = t.raiseToMinFeeCap(gasFeeCap)
+	}
+	if request.GasPrice == nil && !t.isLottery(request.To, request.SelfReplacing, request.Description) {
+		gasFeeCap = t.limitFloorToMaxFeeCap(gasFeeCap, suggestedFeeCap)
 	}
 	// above a replacement transfer of transaction-reset-nonce-floor at
 	// this nonce, which another pool may still hold (#985)
@@ -992,6 +1061,26 @@ func (t *transactionService) prepareTransaction(ctx context.Context, request *Tx
 		GasTipCap: gasTipCap,
 		Data:      request.Data,
 	}), nil
+}
+
+// raiseToMinFeeCap returns gasFeeCap raised to transaction-min-fee-cap,
+// when it is set. It applies where the base-fee floor applies (#936).
+func (t *transactionService) raiseToMinFeeCap(gasFeeCap *big.Int) *big.Int {
+	if t.minFeeCap == nil {
+		return gasFeeCap
+	}
+	return bigMax(gasFeeCap, t.minFeeCap)
+}
+
+// limitFloorToMaxFeeCap returns gasFeeCap lowered to
+// transaction-max-fee-cap, when it is set, but never below suggested, the
+// fee cap before the floors: the maximum limits what the floors add, and
+// never prices a send below the endpoint's suggestion (#936).
+func (t *transactionService) limitFloorToMaxFeeCap(gasFeeCap, suggested *big.Int) *big.Int {
+	if t.maxFeeCap == nil || gasFeeCap.Cmp(t.maxFeeCap) <= 0 {
+		return gasFeeCap
+	}
+	return bigMax(new(big.Int).Set(t.maxFeeCap), suggested)
 }
 
 // raiseFeeCap returns gasFeeCap raised to at least multiple times the
@@ -1143,27 +1232,11 @@ func (t *transactionService) ReplaceTransaction(ctx context.Context, txHash comm
 		return common.Hash{}, notBroadcast(ErrDroppedAtReset)
 	}
 
-	gasPrice := sctx.GetGasPrice(ctx)
-	gasFeeCap, gasTipCap, err := t.backend.SuggestedFeeAndTip(ctx, gasPrice, stored.GasTipBoost)
+	fees, err := t.priceReplacement(ctx, stored, sctx.GetGasPrice(ctx))
 	if err != nil {
 		return common.Hash{}, notBroadcast(err)
 	}
-	if stored.TipFromHistory && gasPrice == nil {
-		// the history, and the recent tip, can only raise the tip above
-		// the suggestion and the bumped stored tip, never lower it below
-		// them
-		tip := t.raiseTipFromHistory(ctx, bigMax(gasTipCap, bumped(stored.GasTipCap)), true)
-		gasFeeCap = addToFeeCap(gasFeeCap, gasTipCap, tip)
-		gasTipCap = tip
-	}
-	gasFeeCap = bigMax(gasFeeCap, bumped(stored.GasFeeCap))
-	gasTipCap = bigMax(gasTipCap, bumped(stored.GasTipCap))
-	if gasPrice == nil && stored.MinBaseFeeMultiple > 0 {
-		// keep the original's headroom over the latest base fee, with
-		// the tip that is signed (#854)
-		gasFeeCap = t.raiseFeeCap(ctx, gasFeeCap, gasTipCap, stored.MinBaseFeeMultiple)
-	}
-	gasFeeCap = bigMax(gasFeeCap, gasTipCap)
+	gasFeeCap, gasTipCap := fees.feeCap, fees.tipCap
 
 	signedTx, err := t.signer.SignTx(types.NewTx(&types.DynamicFeeTx{
 		Nonce:     stored.Nonce,
@@ -1188,6 +1261,65 @@ func (t *transactionService) ReplaceTransaction(ctx context.Context, txHash comm
 		// a replacement of a replacement keeps it too
 		minBaseFeeMultiple: stored.MinBaseFeeMultiple,
 	}, beforeBroadcast)
+}
+
+// replacementPrice is the price of a same-nonce replacement.
+type replacementPrice struct {
+	// feeCap and tipCap are what the replacement is signed with.
+	feeCap, tipCap *big.Int
+	// atBaseFee is the fee cap the replacement would have from the latest
+	// base fee alone, before the bump of the stored values: the
+	// suggestion, raised by the history tip, to the floor and to the
+	// minimum fee cap where they apply. The watchdog's raise limit is never
+	// below it (#936).
+	atBaseFee *big.Int
+	// baseFee is the latest base fee read for the floor, or nil.
+	baseFee *big.Int
+}
+
+// priceReplacement prices a replacement of stored, for ReplaceTransaction
+// and the watchdog alike: the fee cap and the tip each the larger of the
+// current suggestion and the stored value plus ReplacementBumpPercent; with
+// TipFromHistory, the tip raised by the history and the recent tip (#796,
+// #846); with a base-fee multiple, the fee cap raised to that multiple of
+// the latest base fee plus the signed tip (#854) and to
+// transaction-min-fee-cap (#936). gasPrice is a fixed gas price, or nil;
+// with one, neither the history tip nor the floor applies.
+func (t *transactionService) priceReplacement(ctx context.Context, stored *StoredTransaction, gasPrice *big.Int) (replacementPrice, error) {
+	gasFeeCap, gasTipCap, err := t.backend.SuggestedFeeAndTip(ctx, gasPrice, stored.GasTipBoost)
+	if err != nil {
+		return replacementPrice{}, err
+	}
+	if stored.TipFromHistory && gasPrice == nil {
+		// the history, and the recent tip, can only raise the tip above
+		// the suggestion and the bumped stored tip, never lower it below
+		// them
+		tip := t.raiseTipFromHistory(ctx, bigMax(gasTipCap, bumped(stored.GasTipCap)), true)
+		gasFeeCap = addToFeeCap(gasFeeCap, gasTipCap, tip)
+		gasTipCap = tip
+	}
+	atBaseFee := gasFeeCap
+	gasFeeCap = bigMax(gasFeeCap, bumped(stored.GasFeeCap))
+	gasTipCap = bigMax(gasTipCap, bumped(stored.GasTipCap))
+	var baseFee *big.Int
+	if gasPrice == nil && stored.MinBaseFeeMultiple > 0 {
+		// keep the original's headroom over the latest base fee, with
+		// the tip that is signed (#854)
+		if header, err := t.backend.HeaderByNumber(ctx, nil); err == nil && header != nil && header.BaseFee != nil {
+			baseFee = header.BaseFee
+			floor := new(big.Int).Mul(baseFee, new(big.Int).SetUint64(stored.MinBaseFeeMultiple))
+			floor.Add(floor, gasTipCap)
+			gasFeeCap = bigMax(gasFeeCap, floor)
+			atBaseFee = bigMax(atBaseFee, floor)
+		} else {
+			t.logger.Debug("base fee unavailable; keeping the suggested fee cap", "error", err)
+		}
+		gasFeeCap = t.raiseToMinFeeCap(gasFeeCap)
+		// the limit of the watchdog is never below the minimum it signs
+		atBaseFee = t.raiseToMinFeeCap(atBaseFee)
+	}
+	gasFeeCap = bigMax(gasFeeCap, gasTipCap)
+	return replacementPrice{feeCap: gasFeeCap, tipCap: gasTipCap, atBaseFee: atBaseFee, baseFee: baseFee}, nil
 }
 
 // replacementDescription names a replacement after the original's

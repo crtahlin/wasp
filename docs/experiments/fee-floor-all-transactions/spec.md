@@ -394,7 +394,9 @@ The watchdog with a maximum set, for an overdue entry that is not
 3. **N above the maximum, and the reason is `below_base_fee`**:
    - if the maximum is at least the stored cap plus 12 % (and the tip can be
      raised by 12 % within it), it replaces once with a fee cap equal to the
-     maximum, the tip raised by 12 % but never above the maximum;
+     maximum and the priced tip (the history tip or the suggestion, at least
+     the stored tip plus 12 %), lowered to the maximum when it is above it
+     (corrected after review, see "Changes after review");
    - otherwise it signs nothing;
    - in both cases the entry is **not** marked blocked. It stays pending, and
      the watchdog keeps sending its newest bytes to every endpoint at each
@@ -587,12 +589,19 @@ logic) have no such switch.
 Part 5 is off by default. An operator turns it on with
 `transaction-min-fee-cap` and `transaction-max-fee-cap` in `bee.yaml` (the
 operator's Gnosis nodes: 100000000 and 2000000000) and turns it off by
-setting them back to 0 or removing them; a restart applies the change. On a
-downgrade, an older build does not know the settings. No check for unknown
-`bee.yaml` keys was found in `cmd/bee/cmd` (read, not run), so in `bee.yaml`
-they are expected to be ignored, and the node falls back to today's pricing;
-given as command-line flags they would fail to parse. The implementation
-confirms which, and the release notes say it.
+setting them back to 0 or removing them; a restart applies the change.
+
+**Correction made during implementation.** An earlier version of this
+section said that an older build was expected to ignore the two keys in
+`bee.yaml`. That is wrong. The start command checks every configuration
+key against its flags (`CheckUnknownParams`, `cmd/bee/cmd/cmd.go:728`), so
+an older build refuses to start with `unknown parameters` when
+`transaction-min-fee-cap` or `transaction-max-fee-cap` is in `bee.yaml`,
+and as command-line flags they fail to parse. Before rolling back to a
+release without them, an operator must remove both keys from `bee.yaml`,
+or unset the flags. An older build does not read
+`BEE_TRANSACTION_MIN_FEE_CAP` or `BEE_TRANSACTION_MAX_FEE_CAP`; whether it
+refuses them was not checked, so remove those too.
 
 Rollback is the previous release. The state store keeps `StoredTransaction`
 as JSON; `MinBaseFeeMultiple` and `TipFromHistory` already exist in the
@@ -695,5 +704,36 @@ receive one more replacement per priced-out transaction.
   packaging copies of it): both settings with their default 0, unit wei, and
   the costs above, next to `minimum-gas-tip-cap`.
 - The flag help text in `cmd/bee/cmd/cmd.go` states the same costs.
+
+## Changes after review
+
+Made during implementation, after review round 1 of
+[#1091](https://github.com/crtahlin/wasp/pull/1091). Points 2 and 3 are
+deviations from the merged design above.
+
+1. **The raise limit includes the minimum fee cap.** Part 3's price at the
+   latest base fee is raised to `transaction-min-fee-cap` too. Without
+   this, a transaction sent before the minimum was set, and priced out by
+   the base fee, was marked blocked instead of replaced at the minimum (a
+   bug, not a change of design).
+2. **Cancellations that protect a reveal are not limited by
+   `transaction-max-fee-cap`.** Part 5 exempted only lottery transactions.
+   A cancellation with `CancelReasonReveal` frees the nonce a reveal waits
+   behind, so limiting it can make the reveal miss its phase, and a missed
+   reveal freezes the stake for days: the same reason the lottery is
+   exempt. The cancellation of a lottery transaction whose phase is over
+   (`CancelReasonLate`) is still limited, because no reveal waits on it.
+3. **The lottery exemption uses the rule of `IsLotteryTransaction`**: sent
+   to a listed lottery contract, marked `SelfReplacing`, or described as a
+   commit, reveal or claim. Part 5 named only `SelfReplacing`. A lottery
+   transaction stored by an older build carries no such mark and can be
+   pending across the upgrade; with the mark alone it would have been
+   limited.
+4. **The tip of a replacement at the maximum** (Part 5, step 3) is the
+   priced tip, the history tip or the suggestion, at least the stored tip
+   plus 12 %, lowered to the maximum when it is above it. The text said
+   "the tip raised by 12 % but never above the maximum", which describes
+   only the lowest value the priced tip can take. Wording only; the code
+   did this from the start.
 
 Generated with help of AI.

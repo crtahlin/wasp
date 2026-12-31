@@ -38,9 +38,10 @@ func TestSendMinTipCap(t *testing.T) {
 		wantTip  *big.Int
 		wantCap  *big.Int
 	}{
-		{"none", nil, nil, 0, big.NewInt(tip), suggestedCap},
-		{"raised", big.NewInt(500), nil, 0, big.NewInt(500), big.NewInt(2*base + 500)},
-		{"below the suggestion", big.NewInt(2), nil, 0, big.NewInt(tip), suggestedCap},
+		// without a multiple, a send gets DefaultBaseFeeMultiple (#936)
+		{"none", nil, nil, 0, big.NewInt(tip), big.NewInt(transaction.DefaultBaseFeeMultiple*base + tip)},
+		{"raised", big.NewInt(500), nil, 0, big.NewInt(500), big.NewInt(transaction.DefaultBaseFeeMultiple*base + 500)},
+		{"below the suggestion", big.NewInt(2), nil, 0, big.NewInt(tip), big.NewInt(transaction.DefaultBaseFeeMultiple*base + tip)},
 		{"raised, with the fee cap multiple", big.NewInt(500), nil, 4, big.NewInt(500), big.NewInt(4*base + 500)},
 		{"fixed gas price", big.NewInt(500), big.NewInt(5000), 0, big.NewInt(5000 - base), big.NewInt(5000)},
 	} {
